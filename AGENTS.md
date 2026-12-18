@@ -2,14 +2,20 @@
 
 This repository is **Finality**, a standalone private engine repo based on [`horizon-rust/horizon`](https://github.com/horizon-rust/horizon) (current upstream base tracked in [`finality/UPSTREAM.md`](finality/UPSTREAM.md)).
 
+Finality extends Horizon with:
+- **`crates/finality-lua/`** — sandboxed Luau scripting runtime (hot-reloadable mob AI goals, senses, events, commands, native NBT state)
+- **`crates/finality-ui/`** — standalone `egui` overlay, dev tools (`/inspect` NBT inspector), and foundation for complex in-game/multiplayer UIs (independent of Lua)
+- **Blank-AI mob templates** — `horizon:mob`, `horizon:flying_mob`, `horizon:swimming_mob`
+
 `CLAUDE.md` is a symlink to this file.
 
 ## Which docs to trust
 
 - **Authoritative Finality docs (read and update these):**
   - `finality/UPSTREAM.md` — upstream base commit, list of modified upstream files, sync checklist
-  - `finality/docs/` — Finality-specific features (`lua-api.md`, `mob-templates.md`, etc.)
-  - `crates/horizon-ai-lua/types.luau` — single source of truth for the Luau scripting API
+  - `finality/docs/` — Finality-owned feature docs (`scripting.md`, `ui-devtools.md`, `mob-templates.md`)
+  - `finality/examples/` — example/test mods (e.g. `inspector_stick`)
+  - `crates/finality-lua/types.luau` — single source of truth for the Luau scripting API
 - **Upstream Horizon reference only (do NOT edit; ignore its workflow rules):**
   - `docs/`, `CONTRIBUTING.md`, `GOVERNANCE.md`, `ROADMAP.md`, `README.md`, `finality/UPSTREAM_AGENTS.md`
   - Technical docs in `docs/` (e.g. `docs/architecture.md`, `docs/layers.md`, `docs/forking.md`) are useful read-only references for vanilla/Horizon internals.
@@ -17,23 +23,24 @@ This repository is **Finality**, a standalone private engine repo based on [`hor
 
 ## Architecture rules
 
-- **Isolate new features** in dedicated crates (e.g. `crates/horizon-ai-lua/`, future UI crates) rather than spreading logic through upstream crates.
+- **Keep Finality subsystems isolated and decoupled:**
+  - `finality-lua` must stay headless (no `egui`, `wgpu`, or `winit` dependency).
+  - `finality-ui` must stay independent of `finality-lua` (no `mlua` / Luau dependency).
+  - Optional bridges between them (e.g. `horizon.inspect_entity`) are registered once in `crates/horizon-game/src/lib.rs`.
 - **Minimize upstream diffs:** keep edits to existing Horizon files as small and self-contained as possible, and record every touched upstream file in `finality/UPSTREAM.md`.
-- **Keep Luau types in sync:** whenever you change globals, `mob:*` methods, events, or return shapes in `crates/horizon-ai-lua/`, update `crates/horizon-ai-lua/types.luau` and `finality/docs/lua-api.md` in the same commit.
+- **Keep Luau types in sync:** whenever you change globals, `mob:*` methods, events, or return shapes in `crates/finality-lua/`, update `crates/finality-lua/types.luau` and `finality/docs/scripting.md` in the same commit.
 - **Never commit game assets or build artifacts:** no Mojang jars, prepared resources, `.local/`, `target/`, or `test-server*` directories.
-- **Microsoft sign-in:** never reuse Horizon's `HORIZON_MSA_CLIENT_ID` (see `docs/forking.md`).
 
 ## Verification commands
 
-Run targeted checks while iterating, and the full relevant set before finishing a task:
-
 ```sh
-cargo test -p horizon-ai-lua
+cargo test -p finality-lua
+cargo test -p horizon-client-input keybinds
 cargo test -p horizon-mod-package content::entity_type
 cargo build --profile fast -p horizon-game
 ```
 
-Live dedicated server check (inside the dev environment with prepared 26.3 resources):
+Live dedicated server check (with prepared 26.3 resources):
 
 ```sh
 ./target/fast/horizon-client --dedicated --nogui --port 25599 --resources <prepared-dir>
@@ -43,5 +50,5 @@ Do not poll builds in loops or grab the user's display unnecessarily (prefer `--
 
 ## Testing notes
 
-- Prefer testing observable behavior (unit tests in `crates/horizon-ai-lua/tests/` and live `--dedicated --nogui` runs) over mocking internals.
-- Keep `Cargo.lock` clean; resolve sync conflicts by taking upstream's `Cargo.lock` and regenerating with Cargo.
+- Prefer testing observable behavior (unit tests and live `--dedicated --nogui` runs) over mocking internals.
+- Sync upstream via `git merge upstream/main` on a `sync/horizon-<sha>` branch; regenerate `Cargo.lock` with Cargo instead of hand-merging it.

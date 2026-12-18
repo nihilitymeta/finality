@@ -1,11 +1,11 @@
 [package]
-name = "horizon-ai-lua"
+name = "finality-lua"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish = false
-description = "Sandboxed Luau AI scripting runtime for Horizon (mod-bundled scripts, EntityPart goals, native NBT state)"
+description = "Sandboxed Luau scripting runtime for Finality (mod-bundled scripts, mob AI goals, events, commands, native NBT state)"
 
 [dependencies]
 horizon-core = { path = "../horizon-core" }

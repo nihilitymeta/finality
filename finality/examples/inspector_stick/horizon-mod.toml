@@ -1,0 +1,7 @@
+id = "finality_inspector_stick"
+name = "Finality Inspector Stick"
+version = "0.1.0"
+description = "Test mod adding an Inspector Stick that opens the Finality egui NBT inspector on any clicked entity."
+api = "0.2"
+side = "both"
+capabilities = ["registries"]

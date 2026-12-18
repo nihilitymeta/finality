@@ -28,11 +28,11 @@ use mod_api::{
 };
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// Manifest for registering `horizon_ai_lua` as a built-in mod in `horizon-mod-host`.
-pub const MANIFEST_TOML: &str = r#"id = "horizon_ai_lua"
-name = "Horizon AI Luau Runtime"
+/// Manifest for registering `finality_lua` as a built-in mod in `horizon-mod-host`.
+pub const MANIFEST_TOML: &str = r#"id = "finality_lua"
+name = "Finality Luau Scripting Runtime"
 version = "0.1.0"
-description = "Sandboxed Luau runtime for hot-reloadable mob AI goals and senses"
+description = "Sandboxed Luau runtime for hot-reloadable mod scripts, mob AI goals, senses, and commands"
 api = "0.2"
 side = "both"
 capabilities = ["registries"]
@@ -42,6 +42,19 @@ default_enabled = true
 
 static PACKAGES: OnceLock<Mutex<Vec<ScriptPackage>>> = OnceLock::new();
 static RUNTIME: OnceLock<Arc<Mutex<LuauRuntime>>> = OnceLock::new();
+static INSPECT_ENTITY_CB: OnceLock<fn(u32, String)> = OnceLock::new();
+
+/// Registers a host-provided callback allowing scripts (e.g. dev sticks) to open an entity inspector.
+pub fn set_inspect_entity_handler(cb: fn(u32, String)) {
+    let _ = INSPECT_ENTITY_CB.set(cb);
+}
+
+/// Forwards an entity inspection request to the registered host callback, if any.
+pub fn request_inspect_entity(id: u32, label: String) {
+    if let Some(cb) = INSPECT_ENTITY_CB.get() {
+        cb(id, label);
+    }
+}
 
 fn package_store() -> &'static Mutex<Vec<ScriptPackage>> {
     PACKAGES.get_or_init(|| Mutex::new(Vec::new()))
@@ -76,7 +89,7 @@ pub fn reload() -> Result<u64, String> {
 
 /// Returns the `ModEntry` installed by `horizon-mod-host`.
 pub fn mod_entry() -> mod_api::ModEntry {
-    mod_api::ModEntry::new("horizon_ai_lua", Box::new(HorizonAiLua))
+    mod_api::ModEntry::new("finality_lua", Box::new(FinalityLua))
 }
 
 /// Horizon `EntityPart` bound to every entity type registered by a Luau script.
@@ -103,7 +116,7 @@ impl EntityPart for LuauEntityPart {
                 .unwrap_or_default()
         };
         for (mod_id, priority, name, flags) in entries {
-            log::info!("[horizon_ai_lua] attached goal {name} (prio {priority}) to {}", self.kind);
+            log::info!("[finality_lua] attached goal {name} (prio {priority}) to {}", self.kind);
             goals.add_goal(
                 priority,
                 LuauGoal::new(self.runtime.clone(), mod_id, self.kind.clone(), name, flags),
@@ -211,15 +224,15 @@ impl EntityPartState for LuauEntityPart {
 
 /// Top-level `Hooks` implementation installed by `horizon-mod-host`.
 #[derive(Default)]
-pub struct HorizonAiLua;
+pub struct FinalityLua;
 
 #[mod_api::horizon_mod]
-impl Hooks for HorizonAiLua {
+impl Hooks for FinalityLua {
     fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
         let rt = match runtime() {
             Ok(rt) => rt,
             Err(err) => {
-                log::error!("[horizon_ai_lua] failed to initialize Luau runtime: {err}");
+                log::error!("[finality_lua] failed to initialize Luau runtime: {err}");
                 return;
             }
         };
@@ -230,7 +243,7 @@ impl Hooks for HorizonAiLua {
                 kind: kind.clone(),
             };
             if let Err(err) = r.entity_part_with_state(&kind, part) {
-                log::warn!("[horizon_ai_lua] could not attach state to {kind}: {err}");
+                log::warn!("[finality_lua] could not attach state to {kind}: {err}");
                 r.entity_part(
                     &kind.clone(),
                     LuauEntityPart {
@@ -284,7 +297,7 @@ impl Hooks for HorizonAiLua {
             // Check unpacked dev mod folders for edits once per second (every 20 ticks).
             if tick % 20 == 0 {
                 if let Err(err) = rt.reload_if_changed() {
-                    log::warn!("[horizon_ai_lua] hot-reload skipped: {err}");
+                    log::warn!("[finality_lua] hot-reload skipped: {err}");
                 }
             }
             rt.tick_scheduler(Some(tick))
@@ -690,7 +703,7 @@ fn flush_dirty_states(host: &mut dyn ServerHost, rt: &Arc<Mutex<LuauRuntime>>) {
             Ok(()) => {}
             Err(mod_api::PartStateError::HolderBusy) => retry.push(id),
             Err(mod_api::PartStateError::Stale) => {}
-            Err(err) => log::warn!("[horizon_ai_lua] could not persist state for entity {id}: {err}"),
+            Err(err) => log::warn!("[finality_lua] could not persist state for entity {id}: {err}"),
         }
     }
     if !retry.is_empty() {

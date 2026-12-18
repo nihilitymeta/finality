@@ -32,3 +32,8 @@ pub use mod_api::__private::native::SlotListener;
 #[path = "../build_identity.rs"]
 #[allow(dead_code)] // `resolve` runs `git`; only build.rs calls it, the tests stay off processes
 mod build_identity;
+
+/// Finality: registers the host callback allowing scripts to trigger the entity inspector.
+pub fn set_inspect_entity_handler(cb: fn(u32, String)) {
+    finality_lua::set_inspect_entity_handler(cb);
+}

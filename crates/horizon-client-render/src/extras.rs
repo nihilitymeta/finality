@@ -15,6 +15,7 @@ const SKIN_LAYERS_KEY: &str = "threeDSkinLayers";
 const EMOTE_KEY: &str = "emoteKey";
 /// The fullbright toggle's key (`key.fullbright`), which vanilla has no line for at all.
 const FULLBRIGHT_KEY: &str = "fullbrightKey";
+const FINALITY_UI_FOCUS_KEY: &str = "finalityUiFocusKey";
 const BETTER_GRASS_KEY: &str = "betterGrass";
 const OLD_EMOTE_LINE: &str = "key_key.emote";
 
@@ -136,6 +137,8 @@ pub struct Extras {
     /// Fullbright's key (`key.fullbright`), kept here like `emote_key`: unbound by default, so
     /// the switch in the Video settings is the only way to it until a player picks a key.
     pub fullbright_key: String,
+    /// Finality egui inspector mouse-focus toggle key (`key.finality.ui_focus`).
+    pub finality_ui_focus_key: String,
     /// A new chat line slides in from the left while it fades in (`Chat::layout`).
     pub chat_animation: bool,
     /// The indicator bar at the left of a chat line (on by default, as vanilla).
@@ -221,6 +224,7 @@ impl Default for Extras {
             last_shader_pack: String::new(),
             emote_key: crate::keybinds::KeyBinds::default_of("key.emote").into(),
             fullbright_key: crate::keybinds::KeyBinds::default_of("key.fullbright").into(),
+            finality_ui_focus_key: crate::keybinds::KeyBinds::default_of("key.finality.ui_focus").into(),
             chat_animation: false,
             chat_indicator: true,
             no_ai: false,
@@ -390,6 +394,7 @@ impl Extras {
                 "lastShaderPack" => e.last_shader_pack = untrimmed.to_owned(),
                 EMOTE_KEY if value.starts_with("key.") => e.emote_key = value.to_owned(),
                 FULLBRIGHT_KEY if value.starts_with("key.") => e.fullbright_key = value.to_owned(),
+                FINALITY_UI_FOCUS_KEY if value.starts_with("key.") => e.finality_ui_focus_key = value.to_owned(),
                 "chatAnimation" => e.chat_animation = flag(e.chat_animation),
                 "chatIndicator" => e.chat_indicator = flag(e.chat_indicator),
                 horizon_core::no_ai::KEY => e.no_ai = flag(e.no_ai),
@@ -486,6 +491,7 @@ impl Extras {
         );
         text.push_str(&format!("{EMOTE_KEY}:{}\n", self.emote_key));
         text.push_str(&format!("{FULLBRIGHT_KEY}:{}\n", self.fullbright_key));
+        text.push_str(&format!("{FINALITY_UI_FOCUS_KEY}:{}\n", self.finality_ui_focus_key));
         text.push_str(&format!("shaderPackKey:{}\n", self.shader_pack_key));
         text.push_str(&format!("lastShaderPack:{}\n", self.last_shader_pack));
         self.pvp.serialize(&mut text);

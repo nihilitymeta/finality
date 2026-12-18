@@ -1599,6 +1599,11 @@ impl Game<'_> {
             self.profiler_chat(args);
             return;
         }
+        if message == "/inspect" || message.starts_with("/inspect ") {
+            let rest = message.strip_prefix("/inspect").unwrap_or("").trim();
+            self.finality_ui_handle_command(rest);
+            return;
+        }
         // On a server (single player's own included) the server runs it,
         // unless a client mod owns the command.
         if self.remote.is_some() {

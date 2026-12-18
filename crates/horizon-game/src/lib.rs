@@ -57,6 +57,7 @@ pub fn main() {
     horizon_gamecontroller::register();
     horizon_guest_stack::prepare_main();
     horizon_mod_host::exit_if_compile_child();
+    horizon_mod_host::set_inspect_entity_handler(horizon_client::request_inspect_entity);
     let startup = horizon_client::entry::prepare();
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     std::hint::black_box(&horizon_mod_package::holder::CAPABILITY);

@@ -1,5 +1,5 @@
 --!strict
--- Luau type definitions for Horizon's `horizon-ai-lua` scripting runtime.
+-- Luau type definitions for Horizon's `finality-lua` scripting runtime.
 -- Drop this file into your mod's workspace and point Luau LSP at it for autocomplete.
 
 export type GoalFlag = "move" | "look" | "jump" | "target"

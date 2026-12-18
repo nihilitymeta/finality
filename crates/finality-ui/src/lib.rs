@@ -1,0 +1,362 @@
+//! Finality egui UI shell and developer tools.
+//!
+//! Independent of `finality-lua`: hosts the `/data` NBT inspector and provides
+//! the foundation for future custom in-game and multiplayer UIs.
+
+pub mod nbt_tree;
+pub mod painter;
+
+use std::sync::{Mutex, OnceLock};
+
+use egui::{Context, RichText, ViewportId};
+use egui_winit::State as EguiWinitState;
+use horizon_core::nbt::Tag;
+use winit::event::WindowEvent;
+use winit::window::Window;
+
+pub use nbt_tree::{NbtEdit, NbtTreeState};
+use painter::EguiPainter;
+
+/// What the NBT inspector is currently viewing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InspectTarget {
+    Entity { id: u32, label: String },
+    Block { pos: [i32; 3] },
+    Storage { id: String },
+}
+
+impl InspectTarget {
+    pub fn display_label(&self) -> String {
+        match self {
+            Self::Entity { id, label } => format!("Entity #{id} ({label})"),
+            Self::Block { pos } => format!("Block [{}, {}, {}]", pos[0], pos[1], pos[2]),
+            Self::Storage { id } => format!("Storage {id}"),
+        }
+    }
+}
+
+/// Requests sent by commands, test tools, or mods to open/close the inspector.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UiRequest {
+    Open(InspectTarget),
+    OpenLastOrToggle,
+    Close,
+    ToggleFocus,
+}
+
+static PENDING_REQUESTS: OnceLock<Mutex<Vec<UiRequest>>> = OnceLock::new();
+
+fn request_queue() -> &'static Mutex<Vec<UiRequest>> {
+    PENDING_REQUESTS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+pub fn push_request(req: UiRequest) {
+    request_queue()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(req);
+}
+
+pub fn take_requests() -> Vec<UiRequest> {
+    let mut q = request_queue().lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *q)
+}
+
+/// Per-frame actions emitted back to `horizon-client`.
+#[derive(Default, Debug)]
+pub struct UiFrameActions {
+    pub refresh_requested: bool,
+    pub edit_requested: Option<NbtEdit>,
+    pub closed: bool,
+    pub focus_detached: bool,
+}
+
+/// Result of routing a `winit` `WindowEvent` through `FinalityUi`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EventOutcome {
+    /// If `true`, do not forward the event to vanilla game input handlers.
+    pub consumed: bool,
+    /// `true` when mouse/keyboard input is attached to `egui` and cursor should stay unlocked.
+    pub mouse_attached: bool,
+}
+
+pub struct FinalityUi {
+    ctx: Context,
+    winit_state: EguiWinitState,
+    painter: Option<EguiPainter>,
+    pub open: bool,
+    pub mouse_attached: bool,
+    pub focus_key_label: String,
+    pub target: Option<InspectTarget>,
+    pub snapshot: Option<Tag>,
+    pub status_msg: Option<String>,
+    pub auto_refresh: bool,
+    pub tree: NbtTreeState,
+    pending_actions: UiFrameActions,
+    last_refresh_frame: u64,
+    frame_count: u64,
+    manual_target_input: String,
+}
+
+impl FinalityUi {
+    pub fn new(window: &Window, focus_key_label: impl Into<String>) -> Self {
+        let ctx = Context::default();
+        ctx.set_visuals(egui::Visuals::dark());
+        let winit_state = EguiWinitState::new(
+            ctx.clone(),
+            ViewportId::ROOT,
+            window,
+            Some(window.scale_factor() as f32),
+            None,
+            None,
+        );
+        Self {
+            ctx,
+            winit_state,
+            painter: None,
+            open: false,
+            mouse_attached: false,
+            focus_key_label: focus_key_label.into(),
+            target: None,
+            snapshot: None,
+            status_msg: None,
+            auto_refresh: true,
+            tree: NbtTreeState::default(),
+            pending_actions: UiFrameActions::default(),
+            last_refresh_frame: 0,
+            frame_count: 0,
+            manual_target_input: String::new(),
+        }
+    }
+
+    pub fn open_target(&mut self, target: InspectTarget, attach_mouse: bool) {
+        self.target = Some(target);
+        self.open = true;
+        if attach_mouse {
+            self.mouse_attached = true;
+        }
+        self.pending_actions.refresh_requested = true;
+        self.status_msg = None;
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+        self.mouse_attached = false;
+        self.pending_actions.closed = true;
+    }
+
+    pub fn toggle_focus(&mut self) -> bool {
+        if !self.open {
+            return false;
+        }
+        self.mouse_attached = !self.mouse_attached;
+        if !self.mouse_attached {
+            self.pending_actions.focus_detached = true;
+        }
+        self.mouse_attached
+    }
+
+    pub fn set_snapshot(&mut self, tag: Option<Tag>, status: Option<String>) {
+        self.snapshot = tag;
+        if let Some(s) = status {
+            self.status_msg = Some(s);
+        }
+    }
+
+    pub fn take_actions(&mut self) -> UiFrameActions {
+        std::mem::take(&mut self.pending_actions)
+    }
+
+    pub fn handle_window_event(&mut self, window: &Window, event: &WindowEvent) -> EventOutcome {
+        if !self.open || !self.mouse_attached {
+            return EventOutcome {
+                consumed: false,
+                mouse_attached: false,
+            };
+        }
+        let resp = self.winit_state.on_window_event(window, event);
+        let wants_pointer = self.ctx.egui_wants_pointer_input();
+        let wants_kb = self.ctx.egui_wants_keyboard_input();
+        let consumed = resp.consumed
+            || match event {
+                WindowEvent::MouseInput { .. }
+                | WindowEvent::MouseWheel { .. }
+                | WindowEvent::CursorMoved { .. } => true, // while attached, mouse drives UI not camera
+                WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_) => wants_kb,
+                _ => wants_pointer && resp.consumed,
+            };
+        EventOutcome {
+            consumed,
+            mouse_attached: self.mouse_attached,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        width_px: u32,
+        height_px: u32,
+        format: wgpu::TextureFormat,
+        window: &Window,
+    ) {
+        if !self.open || width_px == 0 || height_px == 0 {
+            return;
+        }
+        let render_format = format.remove_srgb_suffix();
+        if self.painter.as_ref().is_none_or(|p| p.format() != render_format) {
+            self.painter = Some(EguiPainter::new(device, render_format));
+        }
+
+        self.frame_count = self.frame_count.wrapping_add(1);
+        if self.auto_refresh
+            && self.target.is_some()
+            && self.frame_count.saturating_sub(self.last_refresh_frame) >= 20
+        {
+            self.last_refresh_frame = self.frame_count;
+            self.pending_actions.refresh_requested = true;
+        }
+
+        let raw_input = self.winit_state.take_egui_input(window);
+        let pixels_per_point = raw_input.viewport().native_pixels_per_point.unwrap_or_else(|| window.scale_factor() as f32);
+
+        let ctx = self.ctx.clone();
+        let full_output = ctx.run_ui(raw_input, |ui| {
+            self.build_ui(ui);
+        });
+
+        self.winit_state
+            .handle_platform_output(window, full_output.platform_output);
+
+        let clipped = self
+            .ctx
+            .tessellate(full_output.shapes, full_output.pixels_per_point);
+
+        if let Some(painter) = &mut self.painter {
+            painter.apply_textures(device, queue, &full_output.textures_delta);
+            painter.render(
+                device,
+                queue,
+                encoder,
+                target_view,
+                width_px,
+                height_px,
+                pixels_per_point,
+                &clipped,
+            );
+        }
+    }
+
+    fn build_ui(&mut self, ui: &mut egui::Ui) {
+        let mut open = self.open;
+        let focus_hint = self.focus_key_label.clone();
+
+        if !self.mouse_attached {
+            egui::Area::new(egui::Id::unique("finality_ui_focus_badge"))
+                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, 12.0))
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Finality Inspector open — press [{focus_hint}] to attach mouse"
+                            ))
+                            .small(),
+                        );
+                    });
+                });
+        }
+
+        egui::Window::new("Finality — Data Inspector")
+            .open(&mut open)
+            .default_width(480.0)
+            .default_height(520.0)
+            .resizable(true)
+            .show(ui.ctx(), |ui| {
+                ui.horizontal(|ui| {
+                    let target_text = self
+                        .target
+                        .as_ref()
+                        .map_or_else(|| "No target selected".to_owned(), InspectTarget::display_label);
+                    ui.strong(target_text);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let mode_label = if self.mouse_attached {
+                            format!("Mouse: UI [{focus_hint}]")
+                        } else {
+                            format!("Mouse: Game [{focus_hint}]")
+                        };
+                        if ui.small_button(mode_label).clicked() {
+                            self.mouse_attached = !self.mouse_attached;
+                            if !self.mouse_attached {
+                                self.pending_actions.focus_detached = true;
+                            }
+                        }
+                    });
+                });
+
+                ui.separator();
+
+                ui.horizontal(|ui| {
+                    if ui.button("Refresh").clicked() {
+                        self.pending_actions.refresh_requested = true;
+                    }
+                    ui.checkbox(&mut self.auto_refresh, "Auto");
+                    if ui.button("Expand all").clicked() {
+                        self.tree.expand_all_once = true;
+                    }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.tree.filter)
+                            .hint_text("Filter keys / values...")
+                            .desired_width(f32::INFINITY),
+                    );
+                });
+
+                if let Some(msg) = &self.status_msg {
+                    ui.colored_label(egui::Color32::from_rgb(170, 220, 170), msg);
+                }
+
+                ui.separator();
+
+                egui::ScrollArea::both()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if let Some(tag) = &self.snapshot {
+                            let acts = nbt_tree::show_nbt_tree(ui, &mut self.tree, tag);
+                            if let Some(path) = acts.copied_path {
+                                self.status_msg = Some(format!("Copied path: {path}"));
+                            }
+                            if let Some(edit) = acts.edit {
+                                self.status_msg = Some(format!(
+                                    "Applied edit: {} = {}",
+                                    edit.path, edit.snbt_value
+                                ));
+                                self.pending_actions.edit_requested = Some(edit);
+                            }
+                        } else {
+                            ui.label("Run /inspect (or click an entity with the Inspector Stick) to inspect NBT data.");
+                        }
+                    });
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("Storage ID:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.manual_target_input)
+                            .hint_text("namespace:path")
+                            .desired_width(180.0),
+                    );
+                    if ui.button("Open").clicked() && !self.manual_target_input.trim().is_empty() {
+                        let id = self.manual_target_input.trim().to_owned();
+                        self.target = Some(InspectTarget::Storage { id });
+                        self.pending_actions.refresh_requested = true;
+                    }
+                });
+            });
+
+        if !open && self.open {
+            self.close();
+        }
+    }
+}

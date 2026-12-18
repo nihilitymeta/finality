@@ -1,0 +1,20 @@
+[package]
+name = "finality-ui"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Finality egui overlay, dev tools (/data NBT inspector), and custom UI shell"
+
+[dependencies]
+horizon-core = { path = "../horizon-core" }
+egui = { version = "0.38.1", default-features = false, features = ["default_fonts"] }
+egui-winit = { version = "0.38.1", default-features = false, features = ["clipboard", "wayland", "x11"] }
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "wgsl"] }
+winit = "0.30.13"
+bytemuck = { version = "1", features = ["derive"] }
+log = "0.4"
+
+[lints]
+workspace = true

@@ -71,7 +71,7 @@ impl Default for CallContext {
     fn default() -> Self {
         Self {
             world: Box::new(EmptyWorldView),
-            mod_id: "horizon_ai_lua".to_owned(),
+            mod_id: "finality_lua".to_owned(),
             feedback: Vec::new(),
         }
     }
@@ -733,11 +733,18 @@ impl LuauRuntime {
             })?,
         )?;
 
+        h.set(
+            "inspect_entity",
+            lua.create_function(|_, (id, label): (u32, Option<String>)| {
+                crate::request_inspect_entity(id, label.unwrap_or_else(|| "entity".to_owned()));
+                Ok(())
+            })?,
+        )?;
         let b_log = self.bridge.clone();
         h.set(
             "log",
             lua.create_function(move |_, text: String| {
-                log::info!("[horizon_ai_lua] {text}");
+                log::info!("[finality_lua] {text}");
                 b_log.lock().unwrap().logs.push(text);
                 Ok(())
             })?,
@@ -810,7 +817,7 @@ impl LuauRuntime {
         match result {
             Ok(v) => Some(v),
             Err(err) => {
-                let msg = format!("[horizon_ai_lua] {mod_id}:{context}: {err}");
+                let msg = format!("[finality_lua] {mod_id}:{context}: {err}");
                 log::warn!("{msg}");
                 self.bridge.lock().unwrap().last_error = Some(msg);
                 None
@@ -843,7 +850,7 @@ impl LuauRuntime {
         let args_table = match crate::commands::invocation_args_to_lua(&self.lua, invocation) {
             Ok(t) => t,
             Err(err) => {
-                log::warn!("[horizon_ai_lua] {mod_id}:command({usage}): {err}");
+                log::warn!("[finality_lua] {mod_id}:command({usage}): {err}");
                 return (true, Vec::new(), Vec::new());
             }
         };

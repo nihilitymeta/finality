@@ -520,6 +520,8 @@ impl Settings {
         settings.keys.set("key.emote", &emote);
         let fullbright = settings.extras.fullbright_key.clone();
         settings.keys.set("key.fullbright", &fullbright);
+        let ui_focus = settings.extras.finality_ui_focus_key.clone();
+        settings.keys.set("key.finality.ui_focus", &ui_focus);
         // The loaded set is the active one: `keybind` text components show its keys.
         settings.keys.sync_action_bindings();
         // `Options.load`: `sharePresence` decides what the friends service posts.
@@ -844,6 +846,8 @@ impl Settings {
         next.keys.set("key.emote", self.keys.get("key.emote"));
         next.keys
             .set("key.fullbright", self.keys.get("key.fullbright"));
+        next.keys
+            .set("key.finality.ui_focus", self.keys.get("key.finality.ui_focus"));
         next.keys.sync_action_bindings();
         Ok(next)
     }
@@ -872,6 +876,7 @@ impl Settings {
             extras.better_grass = self.better_grass;
             extras.emote_key = self.keys.get("key.emote").to_owned();
             extras.fullbright_key = self.keys.get("key.fullbright").to_owned();
+            extras.finality_ui_focus_key = self.keys.get("key.finality.ui_focus").to_owned();
             if let Err(e) = extras.save(dir) {
                 log::warn!("Horizon: {} is not saved: {e}", crate::extras::FILE);
                 return;

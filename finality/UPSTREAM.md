@@ -1,6 +1,6 @@
 # Upstream Sync Tracking (`horizon-rust/horizon`)
 
-Finality is a standalone private repo derived from `horizon-rust/horizon`.
+Finality is a standalone private repo sharing Git history with `horizon-rust/horizon`.
 
 - **Current upstream base commit:** `7da7e25` (Minecraft 26.3)
 - **Original upstream `AGENTS.md`:** archived at [`UPSTREAM_AGENTS.md`](UPSTREAM_AGENTS.md)
@@ -8,52 +8,62 @@ Finality is a standalone private repo derived from `horizon-rust/horizon`.
 
 ## Modified upstream files
 
-Keep this table up to date whenever a Finality change edits a file outside `crates/horizon-ai-lua/` or `finality/`.
+Keep this table up to date whenever a Finality change edits a file outside `crates/finality-lua/`, `crates/finality-ui/`, or `finality/`.
 
 | File | Why it is modified |
 | --- | --- |
-| `Cargo.toml` | Adds `crates/horizon-ai-lua` as a workspace member |
-| `Cargo.lock` | Lockfile entries for `horizon-ai-lua` dependencies (`mlua`, `luau0-src`, `zip`, etc.) |
-| `crates/horizon-mod-host/Cargo.toml` | Adds `horizon-ai-lua` dependency |
-| `crates/horizon-mod-host/src/loading.rs` | Registers `horizon_ai_lua` as a built-in mod and calls `horizon_ai_lua::register_packages(...)` with loaded content mod packages |
+| `Cargo.toml` | Adds `crates/finality-lua` and `crates/finality-ui` as workspace members |
+| `Cargo.lock` | Lockfile entries for `finality-lua` (`mlua`, `luau0-src`, `zip`) and `finality-ui` (`egui`, `egui-winit`, etc.) |
+| `crates/horizon-mod-host/Cargo.toml` | Adds `finality-lua` dependency |
+| `crates/horizon-mod-host/src/lib.rs` | Re-exports `set_inspect_entity_handler` to bridge scripts to the UI without coupling the crates |
+| `crates/horizon-mod-host/src/loading.rs` | Registers `finality_lua` as a built-in mod and calls `finality_lua::register_packages(...)` |
 | `crates/horizon-mod-package/src/content.rs` | Adds `horizon:mob`, `horizon:flying_mob`, `horizon:swimming_mob`, and `minecraft:dolphin` to `ENTITY_TEMPLATES` / `LIVING_TEMPLATES` |
 | `crates/horizon-mod-package/src/content/entity_type.rs` | Adds `blank_ai: bool`, `backing_template()`, and `is_blank_ai()` |
+| `crates/horizon-client-input/src/actions.rs` | Adds `Action::FinalityUiFocus` (`key.finality.ui_focus`, default `F8`) |
+| `crates/horizon-client-input/src/keybinds.rs` | Adds `key.finality.ui_focus` to `HORIZON_MAPPINGS` and updates the 2 fallback-count tests |
+| `crates/horizon-client-render/src/extras.rs` | Persists `finalityUiFocusKey` in `horizon-extras.txt` |
+| `crates/horizon-client-render/src/settings.rs` | Loads/keeps/saves `key.finality.ui_focus` alongside `key.fullbright` |
+| `crates/horizon-client-render/src/gfx.rs` | Adds `Renderer::render_with_overlay` and invokes the optional overlay callback on the final non-sRGB view before present |
+| `crates/horizon-client/Cargo.toml` | Adds `finality-ui` dependency |
+| `crates/horizon-client/assets/horizon/lang/en_us.json` | Adds translation string for `key.finality.ui_focus` |
+| `crates/horizon-client/src/lib.rs` | Exposes `request_inspect_entity` helper forwarding into `finality-ui` |
+| `crates/horizon-client/src/game.rs` | Adds `finality_ui` field, window-event intercept, and `render_with_overlay` call |
+| `crates/horizon-client/src/game/interface/chat.rs` | Dispatches client-side `/inspect` command |
+| `crates/horizon-client/src/game/interface/finality_ui.rs` | Finality-owned `Game` glue for `/inspect`, NBT reads/edits, crosshair lookup, and cursor focus toggling |
+| `crates/horizon-client/src/game/administration/commands/mod.rs` | Widens `mod data;` visibility to `pub(in crate::game) mod data;` for `DataRef` reuse |
 | `crates/horizon-client/src/mod_content.rs` | Uses `t.backing_template()` when building `entity_types_json` |
 | `crates/horizon-client/src/mod_content/entity_sounds.rs` | Writes `template: t.backing_template()` and `blank_ai: true` (when `t.is_blank_ai()`) in `mod_entity_row` |
 | `crates/horizon-client/src/mod_content/entity_sounds_tests.rs` | Adds `blank_ai: false` to two existing struct literals |
-| `crates/horizon-client/src/mobs.rs` | Tracks `BLANK_AI_TYPES` in a side table and clears `mob.ai.goals` / `mob.ai.targets` in `Mob::with_random` before `part_goals::attach` |
+| `crates/horizon-client/src/mobs.rs` | Tracks `BLANK_AI_TYPES` side table and clears `mob.ai.goals` / `mob.ai.targets` before `part_goals::attach` |
 | `crates/horizon-client/src/game/modding/mods/mod.rs` | Passes `t.backing_template().to_owned()` to `tracking::register_templates` |
+| `crates/horizon-game/src/lib.rs` | Registers `horizon_client::request_inspect_entity` with `horizon_mod_host::set_inspect_entity_handler` |
 
 New Finality-only paths (not present upstream):
-- `crates/horizon-ai-lua/`
-- `finality/`
-- Root `AGENTS.md` (Finality-owned; replaces upstream `AGENTS.md`, which is archived at `finality/UPSTREAM_AGENTS.md`)
+- `crates/finality-lua/`
+- `crates/finality-ui/`
+- `finality/` (docs, upstream tracking, `examples/inspector_stick`)
+- Root `AGENTS.md` (Finality-owned; upstream copy archived at `finality/UPSTREAM_AGENTS.md`)
 
 ## Sync checklist
 
-When syncing to a newer upstream commit `<new-sha>`:
+```sh
+git remote add upstream https://github.com/horizon-rust/horizon.git   # once
+git remote set-url --push upstream no_push                            # once
 
-1. Fetch upstream (with push disabled on the `upstream` remote):
+git fetch upstream
+git checkout -b sync/horizon-$(git rev-parse --short upstream/main)
+git merge upstream/main
+```
+
+After merging:
+1. Keep Finality's `AGENTS.md` (optionally refresh `finality/UPSTREAM_AGENTS.md` for reference).
+2. Regenerate `Cargo.lock` with Cargo (`cargo check -p finality-lua -p finality-ui`) rather than hand-merging it.
+3. Check the **Modified upstream files** table above for moved hooks or signature changes.
+4. Run verification:
    ```sh
-   git remote add upstream https://github.com/horizon-rust/horizon.git   # once
-   git remote set-url --push upstream no_push                            # once
-   git fetch upstream
-   ```
-2. Work on a dedicated branch: `git checkout -b sync/horizon-<new-sha>`.
-3. Merge upstream directly (Finality shares Git history with `horizon-rust/horizon` starting at `7da7e25`):
-   ```sh
-   git merge upstream/main
-   ```
-4. Keep Finality's `AGENTS.md` (optionally refresh `finality/UPSTREAM_AGENTS.md` if you want the latest upstream copy for reference).
-5. Regenerate `Cargo.lock` with Cargo instead of hand-merging it:
-   ```sh
-   cargo check -p horizon-ai-lua
-   ```
-6. Check every row in **Modified upstream files** above for renamed/moved hooks or struct changes.
-7. Run verification:
-   ```sh
-   cargo test -p horizon-ai-lua
+   cargo test -p finality-lua
+   cargo test -p horizon-client-input keybinds
    cargo test -p horizon-mod-package content::entity_type
    cargo build --profile fast -p horizon-game
    ```
-8. Update **Current upstream base commit** at the top of this file and run a quick `--dedicated --nogui` smoke test with your mod (including `/ai_reload` and mob goal execution).
+5. Update **Current upstream base commit** at the top of this file and smoke-test `/inspect`, focus toggle, and your mod in-game.

@@ -9698,6 +9698,26 @@ impl Renderer {
     }
     #[horizon_mod_api_macros::replaceable]
     pub fn render(&mut self, frame: &Frame) -> Result<bool> {
+        self.render_with_overlay(frame, None)
+    }
+    /// Finality: renders the frame and optionally invokes `overlay` on the final
+    /// target texture view immediately before submission/present.
+    #[allow(clippy::type_complexity)]
+    pub fn render_with_overlay(
+        &mut self,
+        frame: &Frame,
+        finality_overlay: Option<
+            &mut dyn FnMut(
+                &wgpu::Device,
+                &wgpu::Queue,
+                &mut wgpu::CommandEncoder,
+                &wgpu::TextureView,
+                u32,
+                u32,
+                wgpu::TextureFormat,
+            ),
+        >,
+    ) -> Result<bool> {
         self.world_warp = frame.world_warp.filter(WorldWarp::is_valid);
         // A lost device cannot accept uploads either. Leave recovery to the
         // owner instead of submitting atlas patches to the invalid device.
@@ -9744,7 +9764,7 @@ impl Renderer {
         self.refusal = None;
         let rendered = match scaled {
             Some(size) => self.draw_scaled_frame(frame, size),
-            None => self.draw_frame(frame, None, self.output),
+            None => self.draw_frame(frame, None, self.output, finality_overlay),
         };
         // As `render` answers the game below: a scaled screenshot's frame never reached the window.
         let refusal = self.refusal.take();
@@ -9867,7 +9887,7 @@ impl Renderer {
         let window_depth = self.depth.replace(depth);
         // The frame's own targets at `size` can run out of memory too.
         let drawn = frame_targets::in_screenshot(|| {
-            self.draw_frame(frame, Some(GpuChecks::push(&self.device)), output)
+            self.draw_frame(frame, Some(GpuChecks::push(&self.device)), output, None)
         });
         self.depth = window_depth;
         self.offscreen = offscreen;
@@ -9888,11 +9908,23 @@ impl Renderer {
     }
     /// `checks`: the error scopes of a scaled screenshot's frame, checked before its PNG is written.
     /// `output`: what this frame is drawn for, the window's output or a screenshot's.
+    #[allow(clippy::type_complexity)]
     fn draw_frame(
         &mut self,
         frame: &Frame,
         checks: Option<GpuChecks>,
         output: output::EffectiveOutput,
+        finality_overlay: Option<
+            &mut dyn FnMut(
+                &wgpu::Device,
+                &wgpu::Queue,
+                &mut wgpu::CommandEncoder,
+                &wgpu::TextureView,
+                u32,
+                u32,
+                wgpu::TextureFormat,
+            ),
+        >,
     ) -> Result<bool> {
         debug_assert_eq!(output.encoding, self.hdr.as_ref().map(|hdr| hdr.output));
         // Its steps as spans (HORIZON_SPIKES): each lap names the step that just ended.
@@ -10295,6 +10327,7 @@ impl Renderer {
                 }),
             );
             return self.present_frame(PresentFrame {
+                finality_overlay: None,
                 frame,
                 overlay: Overlay {
                     real: true,
@@ -15677,6 +15710,7 @@ impl Renderer {
             hand_view_proj,
         };
         self.present_frame(PresentFrame {
+            finality_overlay,
             frame,
             overlay,
             target_texture,
@@ -15702,8 +15736,9 @@ impl Renderer {
         })
     }
 
-    fn present_frame(&mut self, present: PresentFrame<'_, '_>) -> Result<bool> {
+    fn present_frame(&mut self, present: PresentFrame<'_, '_, '_>) -> Result<bool> {
         let PresentFrame {
+            finality_overlay,
             frame,
             overlay,
             target_texture,
@@ -15825,6 +15860,28 @@ impl Renderer {
                 }
             }
             (None, _) => {}
+        }
+        // Finality egui overlay pass (drawn in non-sRGB swapchain space after world + HUD + HDR).
+        if let Some(overlay_fn) = finality_overlay
+            && let Some(image) = surface_frame
+                .as_ref()
+                .map(|f| &f.texture)
+                .or(self.offscreen.as_ref())
+        {
+            let fmt = image.format().remove_srgb_suffix();
+            let view = image.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(fmt),
+                ..Default::default()
+            });
+            overlay_fn(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                &view,
+                image.width(),
+                image.height(),
+                fmt,
+            );
         }
         // With HDR on, a full-frame screenshot gets an HDR10 copy beside it.
         let hdr_readback = readback
@@ -16582,7 +16639,18 @@ fn camera_section(camera: DVec3, min_y: i32) -> SectionKey {
 const NEAR_PLANE: f32 = 0.05;
 
 /// The inputs shared by world and GUI-only frames after preparing their color target.
-struct PresentFrame<'frame, 'data> {
+struct PresentFrame<'frame, 'data, 'ov> {
+    finality_overlay: Option<
+        &'ov mut dyn FnMut(
+            &wgpu::Device,
+            &wgpu::Queue,
+            &mut wgpu::CommandEncoder,
+            &wgpu::TextureView,
+            u32,
+            u32,
+            wgpu::TextureFormat,
+        ),
+    >,
     frame: &'frame Frame<'data>,
     overlay: Overlay,
     target_texture: wgpu::Texture,

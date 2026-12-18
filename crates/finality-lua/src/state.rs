@@ -68,9 +68,9 @@ fn decode_state(saved: &Compound) -> Result<EntityAiState, AttachmentError> {
     EntityAiState::decode_nbt(saved)
 }
 
-/// Process-wide attachment type storing per-mob Luau state (`horizon_ai_lua:state`).
+/// Process-wide attachment type storing per-mob Luau state (`finality_lua:state`).
 pub static AI_STATE_ATTACHMENT: AttachmentType<EntityAiState> = AttachmentType {
-    namespace: "horizon_ai_lua",
+    namespace: "finality_lua",
     name: "state",
     default: EntityAiState::default,
     codec: Some(AttachmentCodec {

@@ -1102,6 +1102,7 @@ struct Game<'a> {
     /// in `prepare_frame_hud`; taken there, so a frame that never reaches it
     /// drops it with the next frame's clear.
     reload_overlay_draw: Option<HudBatch>,
+    finality_ui: Option<::finality_ui::FinalityUi>,
     loading_overlay_preview: Cell<Option<LoadingOverlayPreview>>,
     loading_overlay_preview_input: LoadingOverlayPreviewInput,
     /// A server's resource packs (game/world/server_packs.rs).
@@ -8437,9 +8438,30 @@ impl Game<'_> {
         Ok(rendered)
     }
     fn render_frame(&mut self) -> Result<bool> {
-        self.render_with(|renderer, frame| {
-            horizon_client::spans::time("renderer", || renderer.render(frame))
-        })
+        self.finality_ui_sync();
+        let mut ui = self.finality_ui.take();
+        let window_ref = self.window.clone();
+        let result = self.render_with(|renderer, frame| {
+            horizon_client::spans::time("renderer", || {
+                if let (Some(egui_ui), Some(win)) = (ui.as_mut(), window_ref.as_ref()) {
+                    if egui_ui.open {
+                        let mut cb = |device: &wgpu::Device,
+                                      queue: &wgpu::Queue,
+                                      encoder: &mut wgpu::CommandEncoder,
+                                      view: &wgpu::TextureView,
+                                      width: u32,
+                                      height: u32,
+                                      format: wgpu::TextureFormat| {
+                            egui_ui.render(device, queue, encoder, view, width, height, format, win);
+                        };
+                        return renderer.render_with_overlay(frame, Some(&mut cb));
+                    }
+                }
+                renderer.render(frame)
+            })
+        });
+        self.finality_ui = ui;
+        result
     }
 
     /// The bend every world shader is built with (`gfx::world_warp::WarpShape`): none, in
@@ -9742,6 +9764,9 @@ impl Game<'_> {
     /// it a handler both can call and a `gamepad::Route` (screenshot and fullscreen do this). A
     /// screen's own raw keys, text and mods' key hooks stay raw on purpose.
     fn handle_window_event_inner(&mut self, event_loop: &dyn EventLoopCtl, mut event: WindowEvent) {
+        if self.finality_ui_window_event(&event) {
+            return;
+        }
         let pressed = match &event {
             WindowEvent::KeyboardInput { event, .. } => {
                 event.state == ElementState::Pressed && !event.repeat
@@ -11584,6 +11609,7 @@ impl<'a> Game<'a> {
             pack_reload: None,
             reload_overlay_hidden: false,
             reload_overlay_draw: None,
+            finality_ui: None,
             loading_overlay_preview: Cell::new(None),
             loading_overlay_preview_input: LoadingOverlayPreviewInput::default(),
             server_packs: Default::default(),

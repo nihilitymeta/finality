@@ -48,3 +48,10 @@ mod test_cwd_isolation {
         );
     }
 }
+
+/// Finality: queues an entity NBT inspector open request for the `egui` dev tool.
+pub fn request_inspect_entity(id: u32, label: String) {
+    finality_ui::push_request(finality_ui::UiRequest::Open(
+        finality_ui::InspectTarget::Entity { id, label },
+    ));
+}

@@ -1,4 +1,4 @@
-use horizon_ai_lua::{
+use finality_lua::{
     CommandSpec, EntityAiState, LuauRuntime, ScriptPackage, WorldView, has_line_of_sight,
     load_bundle, raycast_blocks,
 };
@@ -24,7 +24,7 @@ impl WorldView for TestWorld {
             .map(|&(_, by, _)| by)
             .max()
     }
-    fn players(&self) -> Vec<horizon_ai_lua::PlayerSnapshot> {
+    fn players(&self) -> Vec<finality_lua::PlayerSnapshot> {
         Vec::new()
     }
 }
@@ -116,7 +116,7 @@ horizon.log("loaded_ok:" .. tostring(c.x))
         .load("return vector.create(3, 4, 5)")
         .eval::<Value>()
         .unwrap();
-    let json = horizon_ai_lua::state::lua_value_to_json(&vec_val).unwrap();
+    let json = finality_lua::state::lua_value_to_json(&vec_val).unwrap();
     assert_eq!(json["x"], 3.0);
     assert_eq!(json["y"], 4.0);
     assert_eq!(json["z"], 5.0);
@@ -354,8 +354,8 @@ end)
     }])
     .unwrap();
 
-    let mut snap = horizon_ai_lua::SnapshotWorldView::default();
-    snap.players.push(horizon_ai_lua::PlayerSnapshot {
+    let mut snap = finality_lua::SnapshotWorldView::default();
+    snap.players.push(finality_lua::PlayerSnapshot {
         entity_id: 99,
         name: "Alex".to_owned(),
         uuid: "00000000-0000-0000-0000-000000000099".to_owned(),

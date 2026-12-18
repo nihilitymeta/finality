@@ -97,6 +97,7 @@ actions! {
     DebugImprovedTransparency, "key.debug.improvedTransparency", None;
     Emote, "key.emote", Some(KeyCode::KeyB);
     Fullbright, "key.fullbright", None;
+    FinalityUiFocus, "key.finality.ui_focus", Some(KeyCode::F8);
     HotbarPrevious, "pad.hotbarPrevious", None;
     HotbarNext, "pad.hotbarNext", None;
     Radial, "pad.radial", None;
