@@ -49,7 +49,7 @@ impl Game<'_> {
                 ui.mouse_attached = true;
             }
             log::info!("[finality_ui] opened and attached via keybind");
-            self.capture(false);
+            self.capture_no_warp(false);
             if let Some(window) = &self.window {
                 window.set_cursor_visible(true);
             }
@@ -61,12 +61,12 @@ impl Game<'_> {
             self.screen
         );
         if attached {
-            self.capture(false);
+            self.capture_no_warp(false);
             if let Some(window) = &self.window {
                 window.set_cursor_visible(true);
             }
         } else if self.screen == Screen::Playing {
-            self.capture(true);
+            self.capture_no_warp(true);
         }
     }
 
@@ -189,13 +189,23 @@ impl Game<'_> {
         for req in finality_ui::take_requests() {
             match req {
                 UiRequest::Open(target) => {
+                    let already_open = self.finality_ui.as_ref().is_some_and(|ui| ui.open);
+                    let same_target = self
+                        .finality_ui
+                        .as_ref()
+                        .is_some_and(|ui| ui.open && ui.target.as_ref() == Some(&target));
+                    if same_target {
+                        continue;
+                    }
                     log::info!("[finality_ui] open target: {}", target.display_label());
                     if let Some(ui) = self.ensure_finality_ui() {
-                        ui.open_target(target, true);
+                        ui.open_target(target, !already_open);
                     }
-                    self.capture(false);
-                    if let Some(window) = &self.window {
-                        window.set_cursor_visible(true);
+                    if !already_open {
+                        self.capture_no_warp(false);
+                        if let Some(window) = &self.window {
+                            window.set_cursor_visible(true);
+                        }
                     }
                 }
                 UiRequest::OpenLastOrToggle => {
@@ -212,9 +222,9 @@ impl Game<'_> {
                         false
                     };
                     if opened {
-                        self.capture(false);
+                        self.capture_no_warp(false);
                     } else if self.screen == Screen::Playing {
-                        self.capture(true);
+                        self.capture_no_warp(true);
                     }
                 }
                 UiRequest::Close => {
@@ -222,7 +232,7 @@ impl Game<'_> {
                         ui.close();
                     }
                     if self.screen == Screen::Playing {
-                        self.capture(true);
+                        self.capture_no_warp(true);
                     }
                 }
                 UiRequest::ToggleFocus => self.finality_ui_toggle_focus(),
@@ -235,7 +245,7 @@ impl Game<'_> {
         let actions = ui.take_actions();
         if actions.closed || actions.focus_detached {
             if self.screen == Screen::Playing {
-                self.capture(true);
+                self.capture_no_warp(true);
             }
         }
         if let Some(edit) = actions.edit_requested

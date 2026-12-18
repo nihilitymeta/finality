@@ -180,9 +180,13 @@ impl Game<'_> {
     /// the cursor where it is. Like GLFW's `glfwSetCursorPos`, nothing warps
     /// while the window is unfocused (losing focus releases the pointer).
     pub(super) fn capture(&mut self, capture: bool) {
-        self.capture_inner(capture, false);
+        self.capture_inner(capture, false, true);
     }
-    fn capture_inner(&mut self, capture: bool, vanilla_grab: bool) {
+    /// Finality: grabs or releases the cursor without warping it to screen center.
+    pub(super) fn capture_no_warp(&mut self, capture: bool) {
+        self.capture_inner(capture, false, false);
+    }
+    fn capture_inner(&mut self, capture: bool, vanilla_grab: bool, allow_warp: bool) {
         // A guest's action (`as_guest`) opens and closes screens on the
         // guest's own client: the window's pointer stays the host's (#687).
         if self.lan_acting.is_some() {
@@ -272,7 +276,9 @@ impl Game<'_> {
             vy + f64::from(size[1]) / 2.0,
         );
         let warp = |window: &Window| {
-            let _ = window.set_cursor_position(centre);
+            if allow_warp {
+                let _ = window.set_cursor_position(centre);
+            }
         };
         let was_grabbed = self.captured;
         if self.internal_grab() {
@@ -430,7 +436,7 @@ impl Game<'_> {
     /// refocus/settle regrabs have no vanilla grab behind them and keep
     /// plain `capture`, which never sets it.
     pub(super) fn capture_vanilla_grab(&mut self) {
-        self.capture_inner(true, true);
+        self.capture_inner(true, true, true);
     }
     /// The game's pointer grab leaves the system pointer where the person at the computer has
     /// it: a genuinely hidden `--offscreen` run, an agent's window no one has clicked yet, or a

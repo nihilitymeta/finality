@@ -271,9 +271,11 @@ impl FinalityUi {
 
         egui::Window::new("Finality — Data Inspector")
             .open(&mut open)
-            .default_width(480.0)
-            .default_height(520.0)
-            .resizable(true)
+            .default_pos(egui::pos2(12.0, 12.0))
+            .default_size(egui::vec2(380.0, 340.0))
+            .min_size(egui::vec2(260.0, 160.0))
+            .resizable([true, true])
+            .constrain(true)
             .show(ui.ctx(), |ui| {
                 ui.horizontal(|ui| {
                     let target_text = self
@@ -319,8 +321,10 @@ impl FinalityUi {
 
                 ui.separator();
 
+                let scroll_h = (ui.available_height() - 34.0).max(60.0);
                 egui::ScrollArea::both()
-                    .auto_shrink([false, false])
+                    .max_height(scroll_h)
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
                         if let Some(tag) = &self.snapshot {
                             let acts = nbt_tree::show_nbt_tree(ui, &mut self.tree, tag);
