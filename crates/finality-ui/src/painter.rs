@@ -14,7 +14,8 @@ use wgpu::util::DeviceExt;
 const SHADER_SRC: &str = r#"
 struct Uniforms {
     screen_size: vec2<f32>,
-    _pad: vec2<f32>,
+    hdr_mode: f32,
+    _pad: f32,
 };
 
 @group(0) @binding(0)
@@ -49,10 +50,50 @@ fn vs_main(v: VertexIn) -> VertexOut {
     return out;
 }
 
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    let lo = c / 12.92;
+    let hi = pow((max(c, vec3<f32>(0.0)) + 0.055) / 1.055, vec3<f32>(2.4));
+    return select(hi, lo, c <= vec3<f32>(0.04045));
+}
+
+fn bt709_to_bt2020(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        0.6274040 * c.r + 0.3292820 * c.g + 0.0433136 * c.b,
+        0.0690970 * c.r + 0.9195400 * c.g + 0.0113612 * c.b,
+        0.0163916 * c.r + 0.0880132 * c.g + 0.8955950 * c.b,
+    );
+}
+
+fn linear_to_pq(c: vec3<f32>) -> vec3<f32> {
+    let m1 = 2610.0 / 16384.0;
+    let m2 = (2523.0 / 4096.0) * 128.0;
+    let c1 = 3424.0 / 4096.0;
+    let c2 = (2413.0 / 4096.0) * 32.0;
+    let c3 = (2392.0 / 4096.0) * 32.0;
+    let y = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    let ym1 = pow(y, vec3<f32>(m1));
+    return pow((c1 + c2 * ym1) / (1.0 + c3 * ym1), vec3<f32>(m2));
+}
+
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-    let t = textureSample(tex, tex_sampler, in.uv);
-    return t * in.color;
+    let premul = textureSample(tex, tex_sampler, in.uv) * in.color;
+    if u.hdr_mode < 0.5 {
+        return premul;
+    }
+    let a = premul.a;
+    if a <= 0.0001 {
+        return vec4<f32>(0.0);
+    }
+    let straight_srgb = clamp(premul.rgb / a, vec3<f32>(0.0), vec3<f32>(1.0));
+    let lin709 = srgb_to_linear(straight_srgb);
+    if u.hdr_mode < 1.5 {
+        // HDR10 (PQ, BT.2020, 203-nit paper white)
+        let pq = linear_to_pq(bt709_to_bt2020(lin709) * (203.0 / 10000.0));
+        return vec4<f32>(pq * a, a);
+    }
+    // scRGB (linear BT.709, 1.0 = 80 nits, paper white = 203 nits)
+    return vec4<f32>(lin709 * (203.0 / 80.0) * a, a);
 }
 "#;
 
@@ -60,7 +101,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Uniforms {
     screen_size: [f32; 2],
-    _pad: [f32; 2],
+    hdr_mode: f32,
+    _pad: f32,
 }
 
 #[repr(C)]
@@ -109,7 +151,7 @@ impl EguiPainter {
             label: Some("finality_ui_uniform_bgl"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -202,7 +244,8 @@ impl EguiPainter {
             label: Some("finality_ui_uniforms"),
             contents: bytemuck::bytes_of(&Uniforms {
                 screen_size: [1.0, 1.0],
-                _pad: [0.0, 0.0],
+                hdr_mode: 0.0,
+                _pad: 0.0,
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -377,12 +420,18 @@ impl EguiPainter {
         }
         let ppp = pixels_per_point.max(0.1);
         let screen_size = [width_px as f32 / ppp, height_px as f32 / ppp];
+        let hdr_mode = match self.format {
+            wgpu::TextureFormat::Rgb10a2Unorm => 1.0,
+            wgpu::TextureFormat::Rgba16Float => 2.0,
+            _ => 0.0,
+        };
         queue.write_buffer(
             &self.uniform_buffer,
             0,
             bytemuck::bytes_of(&Uniforms {
                 screen_size,
-                _pad: [0.0, 0.0],
+                hdr_mode,
+                _pad: 0.0,
             }),
         );
 

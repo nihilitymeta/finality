@@ -31,6 +31,12 @@ pub(crate) fn register() {
     if let Err(e) = horizon_hooks::actions::register(FULLBRIGHT) {
         log::error!("Fullbright key: its mapping came too late: {e}");
     }
+    // Finality egui inspector mouse-focus toggle key (always registered alongside Fullbright).
+    static FINALITY_UI_FOCUS: &horizon_hooks::actions::Mappings =
+        &[("key.finality.ui_focus", "key.keyboard.f8", "misc")];
+    if let Err(e) = horizon_hooks::actions::register(FINALITY_UI_FOCUS) {
+        log::error!("Finality UI focus key: its mapping came too late: {e}");
+    }
     if cfg!(feature = "horizon-extras")
         && let Err(e) = horizon_hooks::register(&horizon_client::reconnect::HOOKS)
     {

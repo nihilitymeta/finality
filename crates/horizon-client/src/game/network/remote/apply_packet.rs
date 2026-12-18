@@ -1895,7 +1895,8 @@ impl Game<'_> {
                 );
                 // The chat's tree follows the server's now; a mod's commands
                 // go into it again (`chat_tree_for`).
-                let chat_tree = self.chat_tree_for(Some(&tree));
+                let mut chat_tree = self.chat_tree_for(Some(&tree));
+                horizon_client::command::vanilla::register_finality_inspect(&mut chat_tree, 0);
                 if let Some(r) = self.remote.as_mut() {
                     r.chat_tree = chat_tree;
                     r.chat_tree_received = true;

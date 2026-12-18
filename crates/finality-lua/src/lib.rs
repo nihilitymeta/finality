@@ -49,9 +49,14 @@ pub fn set_inspect_entity_handler(cb: fn(u32, String)) {
     let _ = INSPECT_ENTITY_CB.set(cb);
 }
 
+std::thread_local! {
+    static INSPECT_FIRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Forwards an entity inspection request to the registered host callback, if any.
 pub fn request_inspect_entity(id: u32, label: String) {
     if let Some(cb) = INSPECT_ENTITY_CB.get() {
+        INSPECT_FIRED.with(|f| f.set(true));
         cb(id, label);
     }
 }
@@ -499,6 +504,7 @@ impl Hooks for FinalityLua {
         host: HostSide,
         event: &mut mod_api::EntityInteractEvent<'_>,
     ) -> Option<mod_api::InteractionResult> {
+        INSPECT_FIRED.with(|f| f.set(false));
         let HostSide::Server(server) = host else {
             return None;
         };
@@ -569,7 +575,11 @@ impl Hooks for FinalityLua {
             result_actions
         };
         flush_actions(server, actions);
-        None
+        if INSPECT_FIRED.with(|f| f.replace(false)) {
+            Some(mod_api::InteractionResult::Success)
+        } else {
+            None
+        }
     }
 
     fn player_tick_post(&self, host: HostSide, event: &mut PlayerTickPostEvent) {

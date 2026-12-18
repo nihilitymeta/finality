@@ -188,6 +188,16 @@ impl Game<'_> {
         if self.lan_acting.is_some() {
             return;
         }
+        // Keep the pointer unlocked while Finality's egui overlay holds mouse focus
+        // (e.g. when closing chat right after `/inspect` opens the panel).
+        if capture
+            && self
+                .finality_ui
+                .as_ref()
+                .is_some_and(|ui| ui.open && ui.mouse_attached)
+        {
+            return;
+        }
         // MouseHandler.grabMouse never captures an inactive window, and vanilla
         // grabs only on `setScreen(null)`: the pack prompt and server dialogs
         // are screens over the world that keep the pointer. The title screen is

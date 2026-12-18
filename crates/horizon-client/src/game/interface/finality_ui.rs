@@ -48,12 +48,23 @@ impl Game<'_> {
                 ui.open = true;
                 ui.mouse_attached = true;
             }
+            log::info!("[finality_ui] opened and attached via keybind");
             self.capture(false);
+            if let Some(window) = &self.window {
+                window.set_cursor_visible(true);
+            }
             return;
         }
         let attached = ui.toggle_focus();
+        log::info!(
+            "[finality_ui] focus toggled via keybind: mouse_attached={attached} screen={:?}",
+            self.screen
+        );
         if attached {
             self.capture(false);
+            if let Some(window) = &self.window {
+                window.set_cursor_visible(true);
+            }
         } else if self.screen == Screen::Playing {
             self.capture(true);
         }
@@ -178,10 +189,14 @@ impl Game<'_> {
         for req in finality_ui::take_requests() {
             match req {
                 UiRequest::Open(target) => {
+                    log::info!("[finality_ui] open target: {}", target.display_label());
                     if let Some(ui) = self.ensure_finality_ui() {
                         ui.open_target(target, true);
                     }
                     self.capture(false);
+                    if let Some(window) = &self.window {
+                        window.set_cursor_visible(true);
+                    }
                 }
                 UiRequest::OpenLastOrToggle => {
                     let opened = if let Some(ui) = self.ensure_finality_ui() {

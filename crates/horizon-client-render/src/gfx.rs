@@ -15783,6 +15783,19 @@ impl Renderer {
         };
         let readback =
             self.draw_overlay(&mut encoder, frame, &view_target, &target_texture, &overlay);
+        // Finality egui overlay pass: drawn onto the same HUD target view as vanilla UI
+        // so HDR compositing and `horizon-ctl screenshot` both include it automatically.
+        if let Some(overlay_fn) = finality_overlay {
+            overlay_fn(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                &view_target,
+                target_texture.width(),
+                target_texture.height(),
+                overlay_format,
+            );
+        }
         if let Some(world) = &world {
             if world.culling
                 && let Some(cull) = &mut self.cull
@@ -15860,28 +15873,6 @@ impl Renderer {
                 }
             }
             (None, _) => {}
-        }
-        // Finality egui overlay pass (drawn in non-sRGB swapchain space after world + HUD + HDR).
-        if let Some(overlay_fn) = finality_overlay
-            && let Some(image) = surface_frame
-                .as_ref()
-                .map(|f| &f.texture)
-                .or(self.offscreen.as_ref())
-        {
-            let fmt = image.format().remove_srgb_suffix();
-            let view = image.create_view(&wgpu::TextureViewDescriptor {
-                format: Some(fmt),
-                ..Default::default()
-            });
-            overlay_fn(
-                &self.device,
-                &self.queue,
-                &mut encoder,
-                &view,
-                image.width(),
-                image.height(),
-                fmt,
-            );
         }
         // With HDR on, a full-frame screenshot gets an HDR10 copy beside it.
         let hdr_readback = readback

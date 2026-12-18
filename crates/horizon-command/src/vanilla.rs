@@ -55,6 +55,7 @@ fn build_for_features(
         dedicated_selection(&mut d);
     }
     apply_vanilla_order(&mut d);
+    register_finality_inspect(&mut d, 0);
     d
 }
 /// Commands(CommandSelection.DEDICATED) where it differs from INTEGRATED:
@@ -657,6 +658,7 @@ pub(crate) fn session_tree(
         supervised_commands(&mut tree, 0);
     }
     // Game-session tooling, not part of vanilla's reference/parity dispatcher.
+    register_finality_inspect(&mut tree, 0);
     let profile = tree.literal(0, "modprofile");
     tree.requires(profile, MODPROFILE_PERMISSION.0);
     for (name, id) in MODPROFILE_ACTIONS {
@@ -668,7 +670,7 @@ pub(crate) fn session_tree(
 /// Whether `name` is one of Horizon's own session tool commands (`/modprofile`, `/pregen`),
 /// which mod usages never merge into.
 pub fn is_session_tool(name: &str) -> bool {
-    matches!(name, "modprofile" | "pregen")
+    matches!(name, "modprofile" | "pregen" | "inspect")
 }
 
 /// Whether this process is a dedicated server, whose tree has the dedicated
@@ -788,4 +790,28 @@ pub fn dispatcher() -> &'static Dispatcher {
 pub fn release_dispatcher() -> &'static Dispatcher {
     static TREE: std::sync::OnceLock<Dispatcher> = std::sync::OnceLock::new();
     TREE.get_or_init(|| build_with(false))
+}
+
+/// Registers Finality's client-side `/inspect` command for syntax highlighting and completion.
+pub fn register_finality_inspect(tree: &mut Dispatcher, root: usize) {
+    if tree.find("inspect").is_some() {
+        return;
+    }
+    let inspect = tree.literal(root, "inspect");
+    tree.executes(inspect, "finality.inspect");
+    let insp_close = tree.literal(inspect, "close");
+    tree.executes(insp_close, "finality.inspect.close");
+    let insp_focus = tree.literal(inspect, "focus");
+    tree.executes(insp_focus, "finality.inspect.focus");
+    let insp_entity = tree.literal(inspect, "entity");
+    let insp_entity_id = tree.argument(insp_entity, "id", ArgType::Integer { min: 0, max: i32::MAX });
+    tree.executes(insp_entity_id, "finality.inspect.entity");
+    let insp_block = tree.literal(inspect, "block");
+    let insp_bx = tree.argument(insp_block, "x", ArgType::Integer { min: i32::MIN, max: i32::MAX });
+    let insp_by = tree.argument(insp_bx, "y", ArgType::Integer { min: i32::MIN, max: i32::MAX });
+    let insp_bz = tree.argument(insp_by, "z", ArgType::Integer { min: i32::MIN, max: i32::MAX });
+    tree.executes(insp_bz, "finality.inspect.block");
+    let insp_storage = tree.literal(inspect, "storage");
+    let insp_sid = tree.argument(insp_storage, "id", ArgType::Identifier);
+    tree.executes(insp_sid, "finality.inspect.storage");
 }
