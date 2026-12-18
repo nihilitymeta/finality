@@ -1,0 +1,701 @@
+//! Sandboxed Luau AI scripting runtime for Horizon.
+//!
+//! Ships as an isolated built-in crate wired into `horizon-mod-host`. Each enabled mod
+//! bundles its own Luau scripts under `scripts/*.luau` (or `.lua`), either inside an
+//! unpacked mod folder (hot-reloadable) or a `.hmod` zip archive (reloaded on `/ai_reload`).
+
+pub mod commands;
+pub mod goals;
+pub mod runtime;
+pub mod scheduler;
+pub mod scripts;
+pub mod state;
+pub mod world_api;
+
+pub use commands::CommandSpec;
+pub use goals::LuauGoal;
+pub use runtime::LuauRuntime;
+pub use scheduler::{PendingAction, Scheduler};
+pub use scripts::{ScriptBundle, ScriptPackage, load_bundle};
+pub use state::{AI_STATE_ATTACHMENT, EntityAiState};
+pub use world_api::{NearbyEntitySnapshot, PlayerSnapshot, RaycastHit, SnapshotWorldView, WorldView, has_line_of_sight, raycast_blocks};
+
+use mod_api::{
+    self, AttachmentType, Command, EntityJoinLevelEvent, EntityPart, EntityPartState,
+    GeneralEntityTickEvent, GoalRegistrar, Hooks, HostSide, LivingDeathEvent,
+    LivingIncomingDamageEvent, PlayerTickPostEvent, RegisterCommandsEvent, Registrar,
+    RegistrationContext, RunModCommandEvent, ServerHost, ServerTickEvent, ServerTickPhase, Text,
+};
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// Manifest for registering `horizon_ai_lua` as a built-in mod in `horizon-mod-host`.
+pub const MANIFEST_TOML: &str = r#"id = "horizon_ai_lua"
+name = "Horizon AI Luau Runtime"
+version = "0.1.0"
+description = "Sandboxed Luau runtime for hot-reloadable mob AI goals and senses"
+api = "0.2"
+side = "both"
+capabilities = ["registries"]
+builtin = true
+default_enabled = true
+"#;
+
+static PACKAGES: OnceLock<Mutex<Vec<ScriptPackage>>> = OnceLock::new();
+static RUNTIME: OnceLock<Arc<Mutex<LuauRuntime>>> = OnceLock::new();
+
+fn package_store() -> &'static Mutex<Vec<ScriptPackage>> {
+    PACKAGES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Registers mod packages whose bundled `scripts/*.luau` files should be loaded.
+/// Called by `horizon-mod-host` before mod registration runs.
+pub fn register_packages(packages: Vec<ScriptPackage>) {
+    *package_store().lock().unwrap_or_else(|e| e.into_inner()) = packages;
+}
+
+/// Initializes or returns the shared process-wide Luau runtime.
+pub fn runtime() -> Result<Arc<Mutex<LuauRuntime>>, String> {
+    if let Some(rt) = RUNTIME.get() {
+        return Ok(rt.clone());
+    }
+    let packages = package_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let rt = Arc::new(Mutex::new(LuauRuntime::new(packages)?));
+    let _ = RUNTIME.set(rt.clone());
+    Ok(RUNTIME.get().cloned().unwrap_or(rt))
+}
+
+/// Triggers a hot-reload of bundled mod scripts while preserving entity NBT state.
+pub fn reload() -> Result<u64, String> {
+    let rt = runtime()?;
+    let mut guard = rt.lock().unwrap_or_else(|e| e.into_inner());
+    guard.reload()
+}
+
+/// Returns the `ModEntry` installed by `horizon-mod-host`.
+pub fn mod_entry() -> mod_api::ModEntry {
+    mod_api::ModEntry::new("horizon_ai_lua", Box::new(HorizonAiLua))
+}
+
+/// Horizon `EntityPart` bound to every entity type registered by a Luau script.
+struct LuauEntityPart {
+    runtime: Arc<Mutex<LuauRuntime>>,
+    kind: String,
+}
+
+#[mod_api::horizon_part]
+impl EntityPart for LuauEntityPart {
+    fn register_goals(&self, goals: &mut GoalRegistrar<'_>) {
+        let entries = {
+            let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            let b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
+            b.registry
+                .entities
+                .get(&self.kind)
+                .map(|ent| {
+                    ent.goals
+                        .iter()
+                        .map(|g| (ent.mod_id.clone(), g.priority, g.name.clone(), g.flags))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
+        for (mod_id, priority, name, flags) in entries {
+            log::info!("[horizon_ai_lua] attached goal {name} (prio {priority}) to {}", self.kind);
+            goals.add_goal(
+                priority,
+                LuauGoal::new(self.runtime.clone(), mod_id, self.kind.clone(), name, flags),
+            );
+        }
+    }
+
+    fn general_entity_tick(&self, host: &mut dyn ServerHost, event: &mut GeneralEntityTickEvent<'_>) {
+        let entity_id = event.entity.id();
+        // Only hydrate from NBT if not already loaded in memory (prevents clobbering
+        // writes made by a Luau `Goal` earlier in the same tick).
+        let already_loaded = {
+            let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            let b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
+            b.entity_states.contains_key(&entity_id)
+        };
+        let initial = if already_loaded {
+            None
+        } else {
+            Some(LuauEntityPart::state(host, event.entity).unwrap_or_default())
+        };
+        let (mod_id, func_opt, updated) = {
+            let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(init) = initial {
+                rt.bridge()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .entity_states
+                    .insert(entity_id, init);
+            }
+            let maybe_cb = {
+                let b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
+                b.registry
+                    .entities
+                    .get(event.kind)
+                    .and_then(|ent| {
+                        ent.on_tick.as_ref().and_then(|key| {
+                            rt.lua()
+                                .registry_value::<mlua::Function>(key)
+                                .ok()
+                                .map(|f| (ent.mod_id.clone(), f))
+                        })
+                    })
+            };
+            let Some((mod_id, func)) = maybe_cb else {
+                return;
+            };
+            let lua = rt.lua();
+            let pos = event.entity.position(host).unwrap_or([0.0; 3]);
+            let rot = event.entity.rotation(host).unwrap_or([0.0; 2]);
+            let state_snapshot = rt
+                .bridge()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entity_states
+                .get(&entity_id)
+                .cloned()
+                .unwrap_or_default();
+            if let (Ok(mob_tbl), Ok(data_tbl)) = (
+                lua.create_table(),
+                state::state_to_lua_table(lua, &state_snapshot),
+            ) {
+                let _ = mob_tbl.set("id", entity_id);
+                let _ = mob_tbl.set("kind", event.kind);
+                let _ = mob_tbl.set("position", runtime::vec3_to_lua(pos));
+                let _ = mob_tbl.set("yaw", rot[0]);
+                let _ = mob_tbl.set("pitch", rot[1]);
+                let _ = mob_tbl.set("data", data_tbl.clone());
+                rt.call_isolated(&mod_id, &format!("{}::on_tick", event.kind), func, mob_tbl);
+                let next_state = state::lua_table_to_state(&data_tbl);
+                rt.bridge()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .entity_states
+                    .insert(entity_id, next_state.clone());
+                (mod_id, true, next_state)
+            } else {
+                (mod_id, false, EntityAiState::default())
+            }
+        };
+        let _ = mod_id;
+        if func_opt {
+            if LuauEntityPart::edit_state(host, event.entity, |_, s| *s = updated).is_ok() {
+                let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                rt.bridge()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .dirty_states
+                    .remove(&entity_id);
+            }
+        }
+        let actions = {
+            let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            let mut b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
+            b.scheduler.take_actions()
+        };
+        flush_actions(host, actions);
+    }
+}
+
+impl EntityPartState for LuauEntityPart {
+    type Data = EntityAiState;
+    const DATA: &'static AttachmentType<EntityAiState> = &AI_STATE_ATTACHMENT;
+}
+
+/// Top-level `Hooks` implementation installed by `horizon-mod-host`.
+#[derive(Default)]
+pub struct HorizonAiLua;
+
+#[mod_api::horizon_mod]
+impl Hooks for HorizonAiLua {
+    fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
+        let rt = match runtime() {
+            Ok(rt) => rt,
+            Err(err) => {
+                log::error!("[horizon_ai_lua] failed to initialize Luau runtime: {err}");
+                return;
+            }
+        };
+        let kinds = rt.lock().unwrap_or_else(|e| e.into_inner()).entity_kinds();
+        for kind in kinds {
+            let part = LuauEntityPart {
+                runtime: rt.clone(),
+                kind: kind.clone(),
+            };
+            if let Err(err) = r.entity_part_with_state(&kind, part) {
+                log::warn!("[horizon_ai_lua] could not attach state to {kind}: {err}");
+                r.entity_part(
+                    &kind.clone(),
+                    LuauEntityPart {
+                        runtime: rt.clone(),
+                        kind,
+                    },
+                );
+            }
+        }
+    }
+
+    fn server_tick(&self, host: &mut dyn ServerHost, event: &mut ServerTickEvent<'_>) {
+        if !matches!(event.phase, ServerTickPhase::ServerTickEnd { world_running: true }) {
+            return;
+        }
+        let Ok(rt) = runtime() else {
+            return;
+        };
+        let levels = host.levels().list_levels();
+        let live_game_time = levels
+            .first()
+            .and_then(|lvl| lvl.game_time(host))
+            .map(|t| t.max(0) as u64);
+
+        // Refresh live online player and entity snapshots across loaded levels.
+        let mut players = Vec::new();
+        let mut entities = Vec::new();
+        for level in &levels {
+            let dim = level
+                .dimension_shape(host)
+                .map(|_| String::new())
+                .unwrap_or_default();
+            players.extend(world_api::collect_players(host, *level, &dim));
+            entities.extend(world_api::collect_all_entities(host, *level));
+        }
+
+        let actions = {
+            let mut rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+            {
+                let mut b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
+                b.players = players.clone();
+                b.entities = entities.clone();
+                b.call_context.world = Box::new(world_api::SnapshotWorldView {
+                    players,
+                    entities,
+                    ..Default::default()
+                });
+            }
+            let tick = live_game_time
+                .unwrap_or_else(|| rt.bridge().lock().unwrap().scheduler.game_time().saturating_add(1));
+            // Check unpacked dev mod folders for edits once per second (every 20 ticks).
+            if tick % 20 == 0 {
+                if let Err(err) = rt.reload_if_changed() {
+                    log::warn!("[horizon_ai_lua] hot-reload skipped: {err}");
+                }
+            }
+            rt.tick_scheduler(Some(tick))
+        };
+        flush_actions(host, actions);
+        flush_dirty_states(host, &rt);
+    }
+
+    fn register_commands(&self, _host: &mut dyn ServerHost, event: &mut RegisterCommandsEvent<'_>) {
+        event.commands.push(Command::op("ai_reload", 2));
+        if let Ok(rt) = runtime() {
+            let specs = rt.lock().unwrap_or_else(|e| e.into_inner()).command_specs();
+            for spec in specs {
+                event.commands.push(spec.to_horizon_command());
+            }
+        }
+    }
+
+    fn run_mod_command(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut RunModCommandEvent<'_>,
+    ) -> mod_api::Flow {
+        if event.command.literals == ["ai_reload"] {
+            match reload() {
+                Ok(generation) => {
+                    let _ = host
+                        .commands()
+                        .feedback(Text::literal(format!("Reloaded Luau AI scripts (gen {generation})")));
+                }
+                Err(err) => {
+                    let _ = host
+                        .commands()
+                        .failure(Text::literal(format!("Luau reload failed: {err}")));
+                }
+            }
+            return mod_api::Flow::Cancel;
+        }
+        let Ok(rt) = runtime() else {
+            return mod_api::Flow::Continue;
+        };
+        let (matched, feedback, actions) = {
+            let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+            let player_tbl = host.players().acting_player().and_then(|p| {
+                let snap = world_api::snapshot_player(host, p, "");
+                runtime::player_to_lua(rt.lua(), &snap).ok()
+            });
+            rt.dispatch_command(event.command, player_tbl)
+        };
+        for line in feedback {
+            let _ = host.commands().feedback(Text::literal(line));
+        }
+        flush_actions(host, actions);
+        if matched {
+            mod_api::Flow::Cancel
+        } else {
+            mod_api::Flow::Continue
+        }
+    }
+
+    fn entity_join_level(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut EntityJoinLevelEvent<'_>,
+    ) -> mod_api::Flow {
+        let Ok(rt) = runtime() else {
+            return mod_api::Flow::Continue;
+        };
+        let tracked = {
+            let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+            let b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
+            b.registry.entities.contains_key(event.kind)
+        };
+        if tracked && let Some(entity_ref) = host.entity(event.entity) {
+            if let Ok(Some(saved)) = LuauEntityPart::state_existing(host, entity_ref) {
+                let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+                let mut b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
+                b.entity_states.insert(event.entity, saved);
+            }
+        }
+        let actions = {
+            let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+            let maybe = {
+                let b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
+                b.registry.entities.get(event.kind).and_then(|ent| {
+                    ent.on_spawned.as_ref().and_then(|k| {
+                        rt.lua()
+                            .registry_value::<mlua::Function>(k)
+                            .ok()
+                            .map(|f| (ent.mod_id.clone(), f))
+                    })
+                })
+            };
+            if let Some((mod_id, func)) = maybe {
+                if let Ok(ev_tbl) = rt.lua().create_table() {
+                    let pos = host
+                        .entity(event.entity)
+                        .and_then(|e| e.position(host))
+                        .unwrap_or([0.0; 3]);
+                    let _ = ev_tbl.set("kind", event.kind);
+                    let _ = ev_tbl.set("position", runtime::vec3_to_lua(pos));
+                    let _ = ev_tbl.set("x", pos[0]);
+                    let _ = ev_tbl.set("y", pos[1]);
+                    let _ = ev_tbl.set("z", pos[2]);
+                    let _ = ev_tbl.set("natural", !event.loaded_from_disk);
+                    rt.call_isolated(&mod_id, &format!("{}::on_spawned", event.kind), func, ev_tbl);
+                }
+            }
+            let mut b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
+            b.scheduler.take_actions()
+        };
+        flush_actions(host, actions);
+        mod_api::Flow::Continue
+    }
+
+    fn living_incoming_damage(
+        &self,
+        _level: &mut dyn mod_api::LevelRandomHost,
+        event: &mut LivingIncomingDamageEvent<'_>,
+    ) -> mod_api::Flow {
+        let Ok(rt) = runtime() else {
+            return mod_api::Flow::Continue;
+        };
+        let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+        let maybe = {
+            let b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
+            b.registry.entities.get(event.kind).and_then(|ent| {
+                ent.on_hurt.as_ref().and_then(|k| {
+                    rt.lua()
+                        .registry_value::<mlua::Function>(k)
+                        .ok()
+                        .map(|f| (ent.mod_id.clone(), f))
+                })
+            })
+        };
+        if let Some((mod_id, func)) = maybe {
+            let lua = rt.lua();
+            if let (Ok(mob_tbl), Ok(hit_tbl)) = (lua.create_table(), lua.create_table()) {
+                let _ = mob_tbl.set("id", event.entity);
+                let _ = mob_tbl.set("kind", event.kind);
+                let _ = hit_tbl.set("causing", event.source.causing);
+                rt.call_isolated(
+                    &mod_id,
+                    &format!("{}::on_hurt", event.kind),
+                    func,
+                    (mob_tbl, hit_tbl),
+                );
+            }
+        }
+        mod_api::Flow::Continue
+    }
+
+    fn living_death(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut LivingDeathEvent<'_>,
+    ) -> mod_api::Flow {
+        let Ok(rt) = runtime() else {
+            return mod_api::Flow::Continue;
+        };
+        let actions = {
+            let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+            let maybe = {
+                let b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
+                b.registry.entities.get(event.kind).and_then(|ent| {
+                    ent.on_death.as_ref().and_then(|k| {
+                        rt.lua()
+                            .registry_value::<mlua::Function>(k)
+                            .ok()
+                            .map(|f| (ent.mod_id.clone(), f))
+                    })
+                })
+            };
+            if let Some((mod_id, func)) = maybe {
+                let lua = rt.lua();
+                if let (Ok(mob_tbl), Ok(cause_tbl)) = (lua.create_table(), lua.create_table()) {
+                    let _ = mob_tbl.set("id", event.entity);
+                    let _ = mob_tbl.set("kind", event.kind);
+                    let _ = cause_tbl.set("causing", event.source.causing);
+                    rt.call_isolated(
+                        &mod_id,
+                        &format!("{}::on_death", event.kind),
+                        func,
+                        (mob_tbl, cause_tbl),
+                    );
+                }
+            }
+            let mut b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
+            b.entity_states.remove(&event.entity);
+            b.dirty_states.remove(&event.entity);
+            b.scheduler.take_actions()
+        };
+        flush_actions(host, actions);
+        mod_api::Flow::Continue
+    }
+
+    fn entity_interact(
+        &self,
+        host: HostSide,
+        event: &mut mod_api::EntityInteractEvent<'_>,
+    ) -> Option<mod_api::InteractionResult> {
+        let HostSide::Server(server) = host else {
+            return None;
+        };
+        let Ok(rt) = runtime() else {
+            return None;
+        };
+        let actions = {
+            let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+            let lua = rt.lua();
+            let mut result_actions = Vec::new();
+            let maybe = {
+                let b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
+                b.registry.entities.get(event.kind).and_then(|ent| {
+                    ent.on_interact.as_ref().and_then(|k| {
+                        lua.registry_value::<mlua::Function>(k)
+                            .ok()
+                            .map(|f| (ent.mod_id.clone(), f))
+                    })
+                })
+            };
+            if let Some((mod_id, func)) = maybe {
+                if let (Ok(mob_tbl), Ok(held_tbl)) = (lua.create_table(), lua.create_table()) {
+                    let _ = mob_tbl.set("id", event.entity);
+                    let _ = mob_tbl.set("kind", event.kind);
+                    if let Some(stack) = event.stack {
+                        let _ = held_tbl.set("item", stack.item().id(server));
+                    }
+                    let player_val = server
+                        .players()
+                        .acting_player()
+                        .and_then(|p| {
+                            let snap = world_api::snapshot_player(server, p, event.dimension);
+                            runtime::player_to_lua(lua, &snap).ok()
+                        })
+                        .map(mlua::Value::Table)
+                        .unwrap_or(mlua::Value::Nil);
+                    rt.call_isolated(
+                        &mod_id,
+                        &format!("{}::on_interact", event.kind),
+                        func,
+                        (mob_tbl, player_val, held_tbl),
+                    );
+                }
+            }
+            if let Ok(ent_tbl) = lua.create_table() {
+                let _ = ent_tbl.set("id", event.entity);
+                let _ = ent_tbl.set("kind", event.kind);
+                if let Ok(held_tbl) = lua.create_table() {
+                    if let Some(stack) = event.stack {
+                        let _ = held_tbl.set("item", stack.item().id(server));
+                    }
+                    let player_val = server
+                        .players()
+                        .acting_player()
+                        .and_then(|p| {
+                            let snap = world_api::snapshot_player(server, p, event.dimension);
+                            runtime::player_to_lua(lua, &snap).ok()
+                        })
+                        .map(mlua::Value::Table)
+                        .unwrap_or(mlua::Value::Nil);
+                    result_actions = rt.dispatch_event(
+                        "entity_interact",
+                        Some(event.kind),
+                        (event.dimension, ent_tbl, player_val, held_tbl),
+                    );
+                }
+            }
+            result_actions
+        };
+        flush_actions(server, actions);
+        None
+    }
+
+    fn player_tick_post(&self, host: HostSide, event: &mut PlayerTickPostEvent) {
+        let HostSide::Server(server) = host else {
+            return;
+        };
+        let Ok(rt) = runtime() else {
+            return;
+        };
+        let actions = {
+            let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+            let lua = rt.lua();
+            let snap = world_api::snapshot_player(server, event.player, "");
+            if let Ok(p_tbl) = runtime::player_to_lua(lua, &snap) {
+                rt.dispatch_event("player_tick", None, p_tbl)
+            } else {
+                Vec::new()
+            }
+        };
+        flush_actions(server, actions);
+    }
+
+    fn right_click_item(
+        &self,
+        host: HostSide,
+        event: &mut mod_api::RightClickItemEvent<'_>,
+    ) -> mod_api::Flow {
+        let HostSide::Server(server) = host else {
+            return mod_api::Flow::Continue;
+        };
+        let Ok(rt) = runtime() else {
+            return mod_api::Flow::Continue;
+        };
+        let item_id = event
+            .click
+            .stack
+            .item()
+            .id(server);
+        let actions = {
+            let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+            let lua = rt.lua();
+            if let Ok(item_tbl) = lua.create_table() {
+                let _ = item_tbl.set("id", item_id.as_str());
+                let player_val = server
+                    .players()
+                    .acting_player()
+                    .and_then(|p| {
+                        let snap = world_api::snapshot_player(server, p, "");
+                        runtime::player_to_lua(lua, &snap).ok()
+                    })
+                    .map(mlua::Value::Table)
+                    .unwrap_or(mlua::Value::Nil);
+                rt.dispatch_event("item_use", Some(item_id.as_str()), (item_tbl, player_val))
+            } else {
+                Vec::new()
+            }
+        };
+        flush_actions(server, actions);
+        mod_api::Flow::Continue
+    }
+}
+
+/// Drains deferred Luau `PendingAction`s against an authoritative `&mut dyn ServerHost`.
+fn flush_actions(host: &mut dyn ServerHost, actions: Vec<PendingAction>) {
+    for action in actions {
+        match action {
+            PendingAction::RunCommand { command } => {
+                let _ = host.commands().run_command(&command);
+            }
+            PendingAction::Feedback { text } => {
+                let _ = host.commands().feedback(Text::literal(text));
+            }
+            PendingAction::Tell { who, text } => {
+                // Safe server-level chat delivery without shelling out to raw commands where possible.
+                let _ = host
+                    .commands()
+                    .run_command(&format!("tellraw {who} {}", serde_json::json!({ "text": text })));
+            }
+            PendingAction::ActionBar { who, text } => {
+                let _ = host.commands().run_command(&format!(
+                    "title {who} actionbar {}",
+                    serde_json::json!({ "text": text })
+                ));
+            }
+            PendingAction::Title { who, slot, text } => {
+                let _ = host.commands().run_command(&format!(
+                    "title {who} {slot} {}",
+                    serde_json::json!({ "text": text })
+                ));
+            }
+            PendingAction::Summon {
+                dimension,
+                kind,
+                pos,
+            } => {
+                let _ = host.summon(&dimension, &kind, pos, Default::default());
+            }
+            PendingAction::GiveItems {
+                player,
+                item_id,
+                count,
+            } => {
+                let _ = host
+                    .commands()
+                    .run_command(&format!("give {player} {item_id} {count}"));
+            }
+        }
+    }
+}
+
+/// Commits any in-memory `EntityAiState` mutations (including on vanilla mobs that do not
+/// fire `general_entity_tick`) back into each entity's native NBT attachment map.
+fn flush_dirty_states(host: &mut dyn ServerHost, rt: &Arc<Mutex<LuauRuntime>>) {
+    let pending: Vec<(u32, EntityAiState)> = {
+        let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+        let mut b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
+        if b.dirty_states.is_empty() {
+            return;
+        }
+        let ids: Vec<u32> = b.dirty_states.drain().collect();
+        ids.into_iter()
+            .filter_map(|id| b.entity_states.get(&id).cloned().map(|s| (id, s)))
+            .collect()
+    };
+    let mut retry = Vec::new();
+    for (id, state) in pending {
+        let Some(entity) = host.entity(id) else {
+            continue;
+        };
+        match LuauEntityPart::edit_state(host, entity, |_, s| *s = state.clone()) {
+            Ok(()) => {}
+            Err(mod_api::PartStateError::HolderBusy) => retry.push(id),
+            Err(mod_api::PartStateError::Stale) => {}
+            Err(err) => log::warn!("[horizon_ai_lua] could not persist state for entity {id}: {err}"),
+        }
+    }
+    if !retry.is_empty() {
+        let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+        let mut b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
+        b.dirty_states.extend(retry);
+    }
+}

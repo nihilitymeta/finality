@@ -1,0 +1,1192 @@
+//! The anticheat on a dedicated server's hub (`docs/anticheat.md`): the checks run where the hub
+//! handles what players send, and a flag is carried out here (structured log, moderator alert,
+//! or targeted temporary action restriction — never auto-kick or auto-ban).
+use super::guest::Guest;
+use super::hub::{HostEvent, Hub, TickCtx};
+use super::prediction::{self, LagCredit};
+use crate::collisions::SceneCollisions;
+use horizon_anticheat::{Check, Config, FlagContext};
+use horizon_core::geometry::{Aabb, Vec3};
+use horizon_core::nbt::{JavaString, Tag};
+use std::{
+    collections::HashMap,
+    io::Write,
+    path::Path,
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+/// A server tick this long is a stall: the timer judges nothing through it, and for
+/// [`AFTER_STALL`] hub ticks after it (2 s at 20 a second), while the backlog it left is heard.
+const STALL: Duration = Duration::from_millis(250);
+const AFTER_STALL: u64 = 40;
+/// Rolling MSPT above this threshold (ms) suppresses temporary restrictions so server or region lag
+/// does not punish honest players.
+const LAG_MSPT_THRESHOLD_MS: f64 = 40.0;
+/// Number of recent tick durations averaged for rolling MSPT (1 s at 20 TPS).
+const MSPT_WINDOW: usize = 20;
+/// Bounded capacity for the async flag-log channel.
+const LOG_CHANNEL_CAP: usize = 4096;
+
+pub struct Anticheat {
+    pub config: Config,
+    /// The thread writing `log`, started at the first flag: the tick only hands it the lines.
+    /// Shared with the anticheats of the server's resident regions ([`Anticheat::for_region`]).
+    log: Arc<Mutex<Option<LogWriter>>>,
+    /// Number of log entries dropped because the bounded log channel was full.
+    dropped_logs: Arc<AtomicU64>,
+    /// The backlog credit of players who left, with the hub tick they left on.
+    lag_credits: Arc<Mutex<HashMap<u128, (LagCredit, u64)>>>,
+    /// When the previous server tick started, for the timer's balance and wall-clock VL decay.
+    pub(super) last_tick: Option<Instant>,
+    /// Monotonic wall-clock time in milliseconds since this hub's anticheat started.
+    clock_ms: f64,
+    /// Most recently recorded server tick execution duration in milliseconds.
+    last_tick_ms: f32,
+    /// Number of ticks this hub's anticheat has observed via [`Hub::anticheat_tick`].
+    ticks: u64,
+    /// The anticheat tick up to which the timer flags nothing and restrictions are suppressed.
+    stalled_until: u64,
+    /// Rolling window of recent tick execution durations (ms) for lag-based suppression.
+    tick_ms_samples: [f64; MSPT_WINDOW],
+    tick_ms_len: usize,
+    tick_ms_cursor: usize,
+    tick_rate: f32,
+    /// Per-tick replay budget tracking so anticheat never stalls the main tick.
+    replayed_ticks_this_tick: u32,
+    tick_budget_start: Instant,
+    /// Total replay turns skipped due to per-tick CPU budget exhaustion.
+    pub budget_skips: u64,
+    /// `[anticheat.recorder]`, when it is on.
+    pub recorder: Option<Box<super::recorder::Recorder>>,
+}
+
+impl Anticheat {
+    pub fn new(config: Config) -> Self {
+        let recorder = config.recorder.enabled.then(|| {
+            let mut settings = config.clone();
+            (settings.log, settings.recorder.dir) = (String::new(), String::new());
+            let settings = format!("{settings:#?}");
+            Box::new(super::recorder::Recorder::new(
+                config.recorder.clone(),
+                settings,
+            ))
+        });
+        Self {
+            recorder,
+            config,
+            log: Arc::default(),
+            dropped_logs: Arc::default(),
+            lag_credits: Arc::default(),
+            last_tick: None,
+            clock_ms: 0.0,
+            last_tick_ms: 0.0,
+            ticks: 0,
+            stalled_until: 0,
+            tick_ms_samples: [0.0; MSPT_WINDOW],
+            tick_ms_len: 0,
+            tick_ms_cursor: 0,
+            tick_rate: 20.0,
+            replayed_ticks_this_tick: 0,
+            tick_budget_start: Instant::now(),
+            budget_skips: 0,
+        }
+    }
+
+    /// The anticheat of a resident region's hub (`game/runtime/regions.rs`).
+    pub fn for_region(&self) -> Self {
+        Self {
+            config: self.config.clone(),
+            log: Arc::clone(&self.log),
+            dropped_logs: Arc::clone(&self.dropped_logs),
+            tick_rate: self.tick_rate,
+            lag_credits: Arc::clone(&self.lag_credits),
+            last_tick: None,
+            clock_ms: self.clock_ms,
+            last_tick_ms: 0.0,
+            ticks: 0,
+            stalled_until: 0,
+            tick_ms_samples: [0.0; MSPT_WINDOW],
+            tick_ms_len: 0,
+            tick_ms_cursor: 0,
+            replayed_ticks_this_tick: 0,
+            tick_budget_start: Instant::now(),
+            budget_skips: 0,
+            recorder: None,
+        }
+    }
+
+    /// Monotonic wall-clock time (ms) for VL decay and restriction expiration.
+    /// Falls back to `ticks * 50.0` in tests that call `flag()` without `anticheat_tick()`.
+    pub(super) fn now_ms(&self, hub_ticks: u64) -> f64 {
+        if self.clock_ms > 0.0 {
+            self.clock_ms
+        } else {
+            hub_ticks as f64 * 50.0
+        }
+    }
+
+    /// Records the execution duration of a completed server or region tick.
+    pub(super) fn record_tick_duration(&mut self, duration: Duration) {
+        let ms = duration.as_secs_f64() * 1000.0;
+        self.last_tick_ms = ms as f32;
+        self.tick_ms_samples[self.tick_ms_cursor] = ms;
+        self.tick_ms_cursor = (self.tick_ms_cursor + 1) % MSPT_WINDOW;
+        if self.tick_ms_len < MSPT_WINDOW {
+            self.tick_ms_len += 1;
+        }
+        if duration > STALL {
+            self.stalled_until = self
+                .stalled_until
+                .max(self.ticks.saturating_add(AFTER_STALL));
+        }
+    }
+
+    /// Rolling average tick execution time in milliseconds over the last [`MSPT_WINDOW`] ticks,
+    /// or `0.0` before any tick duration has been recorded.
+    pub(super) fn mspt_ms(&self) -> f64 {
+        if self.tick_ms_len == 0 {
+            return 0.0;
+        }
+        let sum: f64 = self.tick_ms_samples[..self.tick_ms_len].iter().sum();
+        sum / self.tick_ms_len as f64
+    }
+
+    /// Whether this hub is currently stalled (`> 250 ms`) or inside the post-stall grace window.
+    pub(super) fn is_stalled(&self) -> bool {
+        self.ticks < self.stalled_until || self.last_tick.is_some_and(|t| t.elapsed() > STALL)
+    }
+
+    /// Whether this hub is lagging enough to suppress temporary restrictions
+    /// (`MSPT > 40.0 ms`, an active `> 250 ms` stall, or the post-stall grace window).
+    pub(super) fn is_lagging(&self) -> bool {
+        self.is_stalled() || self.mspt_ms() > LAG_MSPT_THRESHOLD_MS
+    }
+
+    /// Total log entries dropped due to bounded channel saturation.
+    pub fn dropped_logs(&self) -> u64 {
+        self.dropped_logs.load(Ordering::Relaxed)
+    }
+
+    /// A guest admitted at hub tick `now`.
+    pub(super) fn admitted(&mut self, g: &mut Guest, now: u64) {
+        if let Some(lag) = self.returning_lag_credit(g.uuid, now) {
+            g.record.get_or_insert_default().set_lag(lag);
+        }
+    }
+
+    /// Keeps the backlog credit of guest `g`, leaving at hub tick `now`, for its reconnect.
+    pub(super) fn keep_lag_credit(&mut self, g: &Guest, now: u64) {
+        let mut credits = self
+            .lag_credits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        credits.retain(|_, &mut (_, left)| now.saturating_sub(left) < prediction::LAG_FLOOR_EVERY);
+        let lag = LagCredit::of(g.replay.as_deref(), g.record.as_deref());
+        if lag != LagCredit::default() {
+            credits.insert(g.uuid, (lag, now));
+        }
+    }
+
+    /// The backlog credit player `uuid` comes back with at hub tick `now`, topped up.
+    fn returning_lag_credit(&mut self, uuid: u128, now: u64) -> Option<LagCredit> {
+        let mut credits = self
+            .lag_credits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (mut lag, left) = credits.remove(&uuid)?;
+        (now.saturating_sub(left) < prediction::LAG_FLOOR_EVERY).then(|| {
+            lag.top_up(now);
+            lag
+        })
+    }
+
+    fn write_log(&mut self, line: &str) {
+        if self.config.log.is_empty() {
+            return;
+        }
+        let mut log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
+        if log.is_none() {
+            let path = std::path::PathBuf::from(&self.config.log);
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let Ok(file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+            else {
+                return;
+            };
+            let (send, lines) = std::sync::mpsc::sync_channel::<String>(LOG_CHANNEL_CAP);
+            let Ok(thread) = std::thread::Builder::new()
+                .name("anticheat-log".into())
+                .spawn(move || {
+                    write_log_loop(path, file, lines, ANTICHEAT_LOG_MAX_BYTES);
+                })
+            else {
+                return;
+            };
+            *log = Some(LogWriter {
+                send: Some(send),
+                thread: Some(thread),
+            });
+        }
+        if let Some(send) = log.as_ref().and_then(|log| log.send.as_ref()) {
+            let time = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+            if send.try_send(format!("[{time}] {line}\n")).is_err() {
+                self.dropped_logs.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// The flag log's writer thread. Dropped with the anticheat, it closes the channel and waits for
+/// the thread to flush queued entries.
+struct LogWriter {
+    send: Option<std::sync::mpsc::SyncSender<String>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for LogWriter {
+    fn drop(&mut self) {
+        self.send = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// How `ground` refused a claim of the ground ([`Hub::anticheat_ground`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GroundRefusal {
+    /// Flagged and dropped.
+    Dropped,
+    /// Dropped without a flag: the same claim again, standing still where one was dropped, or one
+    /// made before the client could hear the blocks under it (`Hub::ghost_grace`).
+    Again,
+}
+
+/// Whether an entity of `kind` at `at` may carry a player standing at `player`.
+fn carries_player(kind: &str, at: [f64; 3], player: [f64; 3]) -> bool {
+    let carrier = kind.ends_with("boat")
+        || kind.ends_with("raft")
+        || kind.contains("minecart")
+        || kind == "minecraft:shulker"
+        || kind == "minecraft:happy_ghast";
+    let up = player[1] - at[1];
+    carrier
+        && (at[0] - player[0]).abs() < 4.0
+        && (at[2] - player[2]).abs() < 4.0
+        && (-1.0..=4.5).contains(&up)
+}
+
+/// Whether a moving piston is within reach of `player`.
+fn near_moving_piston<T>(pistons: &[([i32; 3], T)], player: [f64; 3]) -> bool {
+    pistons.iter().any(|(p, _)| {
+        (f64::from(p[0]) + 0.5 - player[0]).abs() <= 2.5
+            && (f64::from(p[2]) + 0.5 - player[2]).abs() <= 2.5
+            && (player[1] - (f64::from(p[1]) + 0.5)).abs() <= 2.5
+    })
+}
+
+fn text(s: &str, color: &str) -> Tag {
+    Tag::compound([
+        ("text", Tag::String(JavaString::from(s))),
+        ("color", Tag::String(JavaString::from(color))),
+    ])
+}
+
+impl Hub {
+    /// Turn the anticheat on with these settings, or off (`config.enabled` false).
+    pub fn set_anticheat(&mut self, config: Config) {
+        self.anticheat = config.enabled.then(|| Box::new(Anticheat::new(config)));
+    }
+
+    /// The start of a server tick (or of a resident region's): updates wall-clock time and
+    /// fills each player's timer balance.
+    pub fn anticheat_tick(&mut self, tick_rate: f32) {
+        let Some(ac) = self.anticheat.as_deref_mut() else {
+            return;
+        };
+        ac.ticks = ac.ticks.saturating_add(1);
+        let now = Instant::now();
+        ac.replayed_ticks_this_tick = 0;
+        ac.tick_budget_start = now;
+        let elapsed = ac.last_tick.replace(now).map(|t| now - t);
+        if let Some(e) = elapsed {
+            ac.clock_ms += e.as_secs_f64() * 1000.0;
+            if e > STALL {
+                ac.stalled_until = ac.stalled_until.max(ac.ticks.saturating_add(AFTER_STALL));
+            }
+        }
+        let runs_timer = ac.config.runs(Check::Timer);
+        let restart = ac.tick_rate != tick_rate;
+        if runs_timer {
+            ac.tick_rate = tick_rate;
+        }
+        let timer_cfg = &ac.config.timer;
+        self.guests.update_all(|g| {
+            let lat = g.latency.load(Ordering::Relaxed).max(0);
+            let diff = (lat - g.last_latency_ms).unsigned_abs();
+            g.last_latency_ms = lat;
+            let ewma = (u32::from(g.jitter_ms) * 3 + diff) / 4;
+            g.jitter_ms = ewma.min(u32::from(u16::MAX)) as u16;
+
+            if runs_timer {
+                let ms = g
+                    .anticheat
+                    .timer_at
+                    .replace(now)
+                    .map_or(0.0, |t| (now - t).as_secs_f64() * 1000.0);
+                if restart {
+                    g.anticheat.timer.reset();
+                }
+                g.anticheat.timer.elapse(ms, timer_cfg);
+            }
+        });
+    }
+
+    /// Whether the per-tick anticheat replay budget still has headroom.
+    pub fn anticheat_has_budget(&self) -> bool {
+        let Some(ac) = self.anticheat.as_deref() else {
+            return false;
+        };
+        let b = &ac.config.budget;
+        if b.max_replay_ticks_per_server_tick > 0
+            && ac.replayed_ticks_this_tick >= b.max_replay_ticks_per_server_tick
+        {
+            return false;
+        }
+        if b.max_tick_budget_us > 0
+            && ac.tick_budget_start.elapsed().as_micros() >= u128::from(b.max_tick_budget_us)
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Records replayed client ticks against this tick's budget.
+    pub fn anticheat_record_replay_ticks(&mut self, count: u32) {
+        if let Some(ac) = self.anticheat.as_deref_mut() {
+            ac.replayed_ticks_this_tick = ac.replayed_ticks_this_tick.saturating_add(count);
+        }
+    }
+
+    /// Increments the skipped-replay counter when budget is exhausted.
+    pub fn anticheat_note_budget_skip(&mut self) {
+        if let Some(ac) = self.anticheat.as_deref_mut() {
+            ac.budget_skips = ac.budget_skips.saturating_add(1);
+        }
+    }
+
+    /// Records how long this hub's server or region tick took to execute, for lag-based
+    /// restriction suppression and structured moderator context.
+    pub fn anticheat_record_tick_duration(&mut self, duration: Duration) {
+        if let Some(ac) = self.anticheat.as_deref_mut() {
+            ac.record_tick_duration(duration);
+        }
+    }
+
+    /// ServerboundClientTickEndPacket: one client tick spent.
+    pub(super) fn anticheat_tick_end(&mut self, i: usize, events: &mut Vec<HostEvent>) {
+        let Some(ac) = self.anticheat.as_deref() else {
+            return;
+        };
+        let combat_grace = ac.config.combat.swing_grace_ticks;
+        if ac.config.runs(Check::Combat)
+            && let Some(foul) = self
+                .guests
+                .update(i, |g| g.anticheat.attacks.tick_end_with_grace(combat_grace))
+        {
+            self.combat_foul(i, foul, events);
+        }
+        let Some(ac) = self.anticheat.as_deref() else {
+            return;
+        };
+        let runs_pred = ac.config.runs(Check::Prediction);
+        if runs_pred || ac.config.runs(Check::Blatant) {
+            let overdue = self.guests.update(i, |g| {
+                let (input, sprinting) = (g.input, g.client_sprinting);
+                let record = g.record.get_or_insert_default();
+                record.tick_end(input, sprinting);
+                record
+                    .overdue()
+                    .filter(|_| record.ended().is_multiple_of(20))
+            });
+            if runs_pred && let Some(pings) = overdue {
+                let detail = format!("left the server's last {pings} pings unanswered");
+                self.flag(i, Check::Prediction, 5.0, &detail, events);
+            }
+        }
+        let Some(ac) = self.anticheat.as_deref() else {
+            return;
+        };
+        if !ac.config.runs(Check::Timer) {
+            return;
+        }
+        let (rate, config, server_tick_ms) =
+            (ac.tick_rate, &ac.config.timer, f64::from(ac.last_tick_ms));
+        let stalled = ac.is_stalled();
+        if let Some((ahead, eff_tol)) = self
+            .guests
+            .update(i, |g| {
+                let jitter = f64::from(g.jitter_ms);
+                g.anticheat
+                    .timer
+                    .tick_end_with_context(rate, jitter, server_tick_ms, config)
+            })
+            .filter(|_| !stalled)
+            && self
+                .guests
+                .update(i, |g| g.anticheat.timer.take_flag_window())
+        {
+            self.flag_with_obs(
+                i,
+                Check::Timer,
+                2.0,
+                &format!("{ahead:.0} ms ahead"),
+                ahead,
+                eff_tol,
+                events,
+                None,
+            );
+        }
+    }
+
+    /// ServerboundAttackPacket on entity `target`: `combat` and `reach`. Returns whether the attack is dropped.
+    pub(super) fn anticheat_attack(
+        &mut self,
+        i: usize,
+        target: i32,
+        events: &mut Vec<HostEvent>,
+    ) -> bool {
+        let Some(ac) = self.anticheat.as_deref() else {
+            return false;
+        };
+        let runs_reach = ac.config.runs(Check::Reach);
+        let runs_combat = ac.config.runs(Check::Combat);
+        if !runs_reach && !runs_combat {
+            return false;
+        }
+        if runs_reach {
+            let attacker = &self.guests[i];
+            if let Some(victim) = self
+                .guests
+                .iter()
+                .find(|g| g.entity_id == target && g.placed && g.dimension == attacker.dimension)
+            {
+                let dims = victim.dimensions();
+                let eye_h = f64::from(attacker.dimensions().eye_height);
+                let input = horizon_anticheat::combat::ReachInput {
+                    attacker_eye: [
+                        attacker.position[0],
+                        attacker.position[1] + eye_h,
+                        attacker.position[2],
+                    ],
+                    target_pos: victim.position,
+                    target_half_width: f64::from(dims.width) * 0.5,
+                    target_height: f64::from(dims.height),
+                    creative: attacker.creative(),
+                    ping_ms: attacker
+                        .latency
+                        .load(Ordering::Relaxed)
+                        .clamp(0, i32::from(u16::MAX)) as u16,
+                };
+                if let Some(foul) = horizon_anticheat::combat::check_reach(input, &ac.config.reach)
+                {
+                    let detail = format!(
+                        "attacked target {target} at {:.2} blocks (allowed {:.2})",
+                        foul.observed, foul.allowed
+                    );
+                    if self.flag_with_obs(
+                        i,
+                        Check::Reach,
+                        1.0,
+                        &detail,
+                        foul.observed,
+                        foul.allowed,
+                        events,
+                        None,
+                    ) {
+                        return true;
+                    }
+                }
+            }
+        }
+        let Some(ac) = self.anticheat.as_deref() else {
+            return false;
+        };
+        if !runs_combat {
+            return false;
+        }
+        let now_ms = ac.now_ms(self.ticks);
+        if let Some(foul) = self
+            .guests
+            .update(i, |g| g.anticheat.attacks.attack(target))
+            && self.combat_foul(i, foul, events)
+        {
+            return true;
+        }
+        let Some(ac) = self.anticheat.as_deref() else {
+            return false;
+        };
+        let combat_cfg = ac.config.actions(Check::Combat);
+        combat_cfg.mode.allows_restrictions()
+            && self
+                .guests
+                .get(i)
+                .is_some_and(|g| g.anticheat.is_restricted(&ac.config, Check::Combat, now_ms))
+    }
+
+    /// ServerboundPunchPacket: the arm swung, for `combat`.
+    pub(super) fn anticheat_swing(&mut self, i: usize) {
+        if self.anticheat.is_some() {
+            self.guests.update(i, |g| g.anticheat.attacks.swing());
+        }
+    }
+
+    fn combat_foul(
+        &mut self,
+        i: usize,
+        foul: horizon_anticheat::combat::Foul,
+        events: &mut Vec<HostEvent>,
+    ) -> bool {
+        use horizon_anticheat::combat::Foul;
+        let (detail, obs, exp) = match foul {
+            Foul::NoSwing(n) => (
+                format!("attacked without swinging ({n} more attacks than swings in a tick)"),
+                f64::from(n),
+                0.0,
+            ),
+            Foul::TwoTargets(first, then) => (
+                format!("attacked entities {first} and {then} in one tick"),
+                2.0,
+                1.0,
+            ),
+        };
+        self.flag_with_obs(i, Check::Combat, 1.0, &detail, obs, exp, events, None)
+    }
+
+    /// `ground`, for a move from guest `i` that says it ends on the ground at `to`.
+    /// Drops the false ground claim only when `Check::Ground` actually restricts (never at VL=1).
+    pub(super) fn anticheat_ground(
+        &mut self,
+        i: usize,
+        to: [f64; 3],
+        stands: bool,
+        ctx: &TickCtx,
+        events: &mut Vec<HostEvent>,
+    ) -> Option<GroundRefusal> {
+        let ac = self.anticheat.as_deref()?;
+        if !ac.config.runs(Check::Ground) {
+            return None;
+        }
+        let now_ms = ac.now_ms(self.ticks);
+        let allows_restrict = ac.config.actions(Check::Ground).mode.allows_restrictions();
+        if stands {
+            self.guests
+                .update(i, |g| g.anticheat.ground = Some((self.ticks, to[1])));
+            return None;
+        }
+        let g = &self.guests[i];
+        if g.creative() || g.spectator() || g.fall_flying {
+            return None;
+        }
+        let still = g.position == to;
+        if still && !self.falling(i) {
+            return None;
+        }
+        let ticks = self.ticks;
+        let from = g.position;
+        let ping_ms = g.latency.load(Ordering::Relaxed).max(0) as f64;
+        let ping_grace = ((ping_ms / 50.0) * ac.config.ground.ping_grace_scale).round() as u64;
+        let grace = ac.config.ground.grace_ticks.saturating_add(ping_grace);
+        let held_at_start = || self.ground_holds(i, [from[0], to[1], from[2]], ctx) != Some(false);
+        if self.ground_holds(i, to, ctx)? || held_at_start() {
+            self.guests
+                .update(i, |g| g.anticheat.ground = Some((ticks, to[1])));
+            return None;
+        }
+        if self.guests[i]
+            .anticheat
+            .ground
+            .is_some_and(|(t, y)| ticks.saturating_sub(t) <= grace && (y - to[1]).abs() < 1.0E-3)
+        {
+            return None;
+        }
+        if ((still && self.guests[i].anticheat.ground_refused == Some(to))
+            || self.ghost_grace(i, to))
+            && allows_restrict
+            && self.guests[i]
+                .anticheat
+                .is_restricted(&ac.config, Check::Ground, now_ms)
+        {
+            return Some(GroundRefusal::Again);
+        }
+        let (fx, fz) = (to[0].floor() as i32, to[2].floor() as i32);
+        let below = if self
+            .encoder
+            .has_fluid(ctx.world.block(fx, to[1].floor() as i32 - 1, fz).0)
+        {
+            "on a fluid"
+        } else {
+            "in the air"
+        };
+        let detail = format!(
+            "claims the ground {below} at {:.1} {:.1} {:.1}",
+            to[0], to[1], to[2]
+        );
+        let restricted = self.flag(i, Check::Ground, 1.0, &detail, events);
+        if !restricted {
+            return None;
+        }
+        self.guests
+            .update(i, |g| g.anticheat.ground_refused = Some(to));
+        Some(GroundRefusal::Dropped)
+    }
+
+    /// Whether the server has guest `i` falling.
+    fn falling(&self, i: usize) -> bool {
+        let g = &self.guests[i];
+        !g.on_ground
+            && (g.motion.as_ref().is_some_and(|m| m.fall_distance > 0.0)
+                || g.moves.iter().any(|m| m.to[1] < m.from[1]))
+    }
+
+    /// Whether something at `to` can hold guest `i` up; None: not judged.
+    fn ground_holds(&self, i: usize, to: [f64; 3], ctx: &TickCtx) -> Option<bool> {
+        let g = &self.guests[i];
+        if g.creative() || g.spectator() || g.fall_flying {
+            return None;
+        }
+        let binding = ctx.collision?;
+        let half = f64::from(g.dimensions().width) / 2.0;
+        let lo =
+            [to[0] - half - 0.0625, to[1] - 0.6, to[2] - half - 0.0625].map(|v| v.floor() as i32);
+        let hi = [to[0] + half + 0.0625, to[1], to[2] + half + 0.0625].map(|v| v.floor() as i32);
+        // Check all 4 corners of the probe box so chunk-boundary unloaded blocks never false-flag.
+        for (cx, cz) in [
+            (lo[0], lo[2]),
+            (lo[0], hi[2]),
+            (hi[0], lo[2]),
+            (hi[0], hi[2]),
+        ] {
+            if !ctx.world.loaded(cx, cz) {
+                return None;
+            }
+        }
+        let empty = |x: i32, y: i32, z: i32| {
+            let state = ctx.world.block(x, y, z).0;
+            self.encoder.is_air(state) || self.encoder.has_fluid(state)
+        };
+        let over = |at: f64, cell: i32| {
+            at - half + 1.0e-4 < f64::from(cell + 1) && at + half - 1.0e-4 > f64::from(cell)
+        };
+        for x in lo[0]..=hi[0] {
+            for z in lo[2]..=hi[2] {
+                let beside = !(over(to[0], x) && over(to[2], z));
+                for y in lo[1]..=hi[1] {
+                    if !empty(x, y, z) && !(beside && !empty(x, y + 1, z)) {
+                        return None;
+                    }
+                }
+            }
+        }
+        if ctx
+            .entities
+            .iter()
+            .any(|e| carries_player(&e.kind, e.position, to))
+            || near_moving_piston(&ctx.world.moving_pistons, to)
+        {
+            return None;
+        }
+        let height = f64::from(g.dimensions().height);
+        let feet = Aabb::new(
+            Vec3::new(to[0] - half, to[1], to[2] - half),
+            Vec3::new(to[0] + half, to[1] + height, to[2] + half),
+        );
+        let mut scene = SceneCollisions {
+            world: ctx.world,
+            binding,
+            subject: None,
+        };
+        let down = Vec3::new(0.0, -0.1, 0.0);
+        #[allow(clippy::disallowed_methods)]
+        let held = scene
+            .resolve(feet, down, 0.0, false)
+            .is_ok_and(|done| done.y > down.y);
+        Some(held)
+    }
+
+    /// `check` failed for guest `i`: raise its level, log structured context, alert moderators
+    /// if configured, and return whether a temporary restriction applies.
+    pub(super) fn flag(
+        &mut self,
+        i: usize,
+        check: Check,
+        weight: f32,
+        detail: &str,
+        events: &mut Vec<HostEvent>,
+    ) -> bool {
+        self.flag_with_obs(
+            i,
+            check,
+            weight,
+            detail,
+            f64::from(weight),
+            0.0,
+            events,
+            None,
+        )
+    }
+
+    /// `prediction`: guest `conn`'s ticks that landed off the replay.
+    pub fn anticheat_prediction(
+        &mut self,
+        conn: u32,
+        over: &super::prediction::Over,
+        agreed: [f64; 3],
+        blatant_boundary: Option<super::prediction::MoveBoundary>,
+        dimension: &str,
+        using: &str,
+    ) -> Vec<HostEvent> {
+        let mut events = Vec::new();
+        let Some(ac) = self.anticheat.as_deref() else {
+            return events;
+        };
+        let runs_blatant = ac.config.runs(Check::Blatant);
+        let runs_prediction = ac.config.runs(Check::Prediction);
+        if (over.gross == 0 || !runs_blatant) && (over.ticks == 0 || !runs_prediction) {
+            return events;
+        }
+        let Some(i) = self.guests.iter().position(|g| g.conn == conn) else {
+            return events;
+        };
+        if over.gross > 0 && runs_blatant {
+            let gticks = if over.gross == 1 { "tick" } else { "ticks" };
+            let gworst = over.gross_worst.map_or(String::new(), |p| {
+                format!("; {}, dim {dimension}, using {using}", p.describe())
+            });
+            let kind = if over.gross_air {
+                "air flight exceeded replay"
+            } else {
+                "ground speed exceeded replay"
+            };
+            let gdetail = format!("{kind} ({} {gticks}{gworst})", over.gross);
+            self.flag_with_obs(
+                i,
+                Check::Blatant,
+                over.gross as f32,
+                &gdetail,
+                over.gross_worst.map_or(f64::from(over.gross), |p| p.offset),
+                self.anticheat
+                    .as_deref()
+                    .map_or(0.25, |ac| ac.config.blatant.speed),
+                &mut events,
+                Some((over.gross_from.unwrap_or(agreed), blatant_boundary)),
+            );
+            self.blatant_shadow(i, over.gross, over.gross_weight);
+        }
+        if over.ticks > 0 && runs_prediction {
+            let ticks = if over.ticks == 1 { "tick" } else { "ticks" };
+            let worst = over.at_worst.map_or(String::new(), |p| {
+                format!("; {}, dim {dimension}, using {using}", p.describe())
+            });
+            let detail = format!(
+                "moved up to {:.3} blocks off what its keys allow ({} {ticks}{worst})",
+                over.worst, over.ticks
+            );
+            let exp = self
+                .anticheat
+                .as_deref()
+                .map_or(0.03, |ac| ac.config.prediction.tolerance);
+            self.flag_with_obs(
+                i,
+                Check::Prediction,
+                over.weight,
+                &detail,
+                over.worst,
+                exp,
+                &mut events,
+                Some((agreed, None)),
+            );
+        }
+        events
+    }
+
+    /// Blatant's shadow score ([`horizon_anticheat::shadow`]).
+    pub(super) fn blatant_shadow(&mut self, i: usize, ticks: u32, weight: f32) {
+        let now = self.ticks;
+        let Some(ac) = self.anticheat.as_deref_mut() else {
+            return;
+        };
+        if !self.guests[i].left_reason.is_empty() {
+            return;
+        }
+        let config = &ac.config.blatant;
+        let Some((would, name)) = self.guests.update(i, |g| {
+            let would = g.anticheat.shadow.add(config, ticks, weight, now);
+            would.map(|would| (would, g.name.clone()))
+        }) else {
+            return;
+        };
+        let (kick, window) = (config.shadow_kick, config.shadow_window_s);
+        let why = match (would.by_level, would.by_count) {
+            (true, true) => format!(
+                "level {:.1} of {kick}, and {} gross ticks in {window} s",
+                would.level, would.recent
+            ),
+            (true, false) => format!("level {:.1} of {kick}", would.level),
+            _ => format!("{} gross ticks in {window} s", would.recent),
+        };
+        ac.write_log(&format!(
+            "{name} would exceed blatant shadow threshold ({why}); log only"
+        ));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flag_with_obs(
+        &mut self,
+        i: usize,
+        check: Check,
+        weight: f32,
+        detail: &str,
+        observed: f64,
+        expected: f64,
+        events: &mut Vec<HostEvent>,
+        back: Option<([f64; 3], Option<super::prediction::MoveBoundary>)>,
+    ) -> bool {
+        let ticks = self.ticks;
+        let Some(ac) = self.anticheat.as_deref_mut() else {
+            return false;
+        };
+        if !self.guests[i].left_reason.is_empty() {
+            return false;
+        }
+        let now_ms = ac.now_ms(ticks);
+        let (v, uuid, name, ping_ms, jitter_ms) = self.guests.update(i, |g| {
+            let ping = g
+                .latency
+                .load(Ordering::Relaxed)
+                .clamp(0, i32::from(u16::MAX)) as u16;
+            (
+                g.anticheat.flag_at(&ac.config, check, weight, now_ms),
+                g.uuid,
+                g.name.clone(),
+                ping,
+                g.jitter_ms,
+            )
+        });
+        if !v.log {
+            return false;
+        }
+        let lag_suppressed = v.restrict && ac.is_lagging();
+        let restricted = v.restrict && !lag_suppressed;
+        if let Some(recorder) = ac.recorder.as_deref_mut() {
+            let conn = self.guests[i].conn;
+            recorder.flag(conn, check.name(), weight, v.vl, restricted, false, ticks);
+        }
+        let ctx = FlagContext {
+            player_id: uuid,
+            check,
+            timestamp_ms: now_ms,
+            vl: v.vl,
+            confidence: v.confidence,
+            severity: v.severity,
+            ping_ms,
+            jitter_ms,
+            server_tick_ms: ac.last_tick_ms,
+            observed,
+            expected,
+            temp_restriction_applied: restricted,
+        };
+        let action = if lag_suppressed {
+            ", restriction suppressed (server lag)"
+        } else if restricted && check == Check::Combat {
+            ", attacks restricted"
+        } else if restricted && check == Check::Ground {
+            ", claim dropped"
+        } else if restricted {
+            ", sent back"
+        } else {
+            ""
+        };
+        let log_line = format!("{name} failed {} ({ctx}): {detail}{action}", check.name());
+        ac.write_log(&log_line);
+
+        let send_alerts = ac.config.alerts;
+        let alert_level = ac.config.alert_level;
+        if v.alert {
+            let mod_summary = format!(
+                "{name} failed {} (VL {:.1}, {}, conf {:.0}%, ping {}ms): {detail}{action}",
+                check.name(),
+                v.vl,
+                v.severity.as_str(),
+                v.confidence * 100.0,
+                ping_ms,
+            );
+            events.push(HostEvent::Warn(format!("[Anticheat] {mod_summary}")));
+            if send_alerts {
+                let content = Tag::compound([
+                    ("text", Tag::String(JavaString::from("[Anticheat] "))),
+                    ("color", Tag::String(JavaString::from("red"))),
+                    ("extra", Tag::List(vec![text(&mod_summary, "gray")])),
+                ]);
+                self.system_message_to_guests(
+                    content,
+                    |o| o.permission >= alert_level,
+                    |e| e.permission >= alert_level && e.chat_visibility != 2,
+                );
+            }
+        }
+        if restricted
+            && !matches!(check, Check::Combat | Check::Ground)
+            && self.guests[i].awaiting_teleport.is_none()
+        {
+            if check == Check::Blatant
+                && let Some((back, boundary)) = back
+            {
+                self.guests.update(i, |g| {
+                    let stationary = g.moves.is_empty()
+                        && g.position == back
+                        && boundary.is_some_and(|id| g.movement_boundary == Some((id, back)));
+                    let boundary =
+                        boundary.filter(|_| g.moves_origin.teleport == g.teleport_counter);
+                    let at_start = boundary.is_some_and(|id| g.moves_origin.boundary == Some(id))
+                        && g.moves.first().is_some_and(|m| m.from == back);
+                    let keep = boundary
+                        .and_then(|id| g.moves.iter().rposition(|m| m.boundary == Some(id)))
+                        .filter(|&i| g.moves[i].to == back)
+                        .map_or(0, |i| i + 1);
+                    g.moves.truncate(keep);
+                    if let Some(last) = g.moves.last() {
+                        g.on_ground = last.on_ground;
+                        g.rests_on_ground = last.rests_on_ground;
+                        g.known_movement = last.delta();
+                    } else {
+                        g.on_ground = at_start && g.moves_from_ground || stationary && g.on_ground;
+                        g.rests_on_ground = at_start && g.moves_origin.rests_on_ground
+                            || stationary && g.rests_on_ground;
+                        g.known_movement = [0.0; 3];
+                    }
+                    g.movement_this_tick = false;
+                    g.client_is_floating = false;
+                });
+            }
+            self.resend_teleport(i, back.map(|(at, _)| at));
+        }
+        restricted
+    }
+}
+
+/// Maximum size of `anticheat.log` before rotating to `anticheat.log.1` (50 MiB).
+const ANTICHEAT_LOG_MAX_BYTES: u64 = 50 * 1024 * 1024;
+
+fn rotated_log_path(path: &Path) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".1");
+    std::path::PathBuf::from(name)
+}
+
+fn write_log_loop(
+    path: std::path::PathBuf,
+    file: std::fs::File,
+    lines: std::sync::mpsc::Receiver<String>,
+    max_bytes: u64,
+) {
+    let mut written = file.metadata().map_or(0, |m| m.len());
+    let mut file = std::io::BufWriter::new(file);
+    let rotate_if_needed = |file: &mut std::io::BufWriter<std::fs::File>, written: &mut u64| {
+        if *written < max_bytes {
+            return;
+        }
+        let _ = file.flush();
+        let backup = rotated_log_path(&path);
+        let _ = std::fs::rename(&path, &backup);
+        if let Ok(fresh) = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)
+        {
+            *file = std::io::BufWriter::new(fresh);
+            *written = 0;
+        }
+    };
+    while let Ok(entry) = lines.recv() {
+        rotate_if_needed(&mut file, &mut written);
+        let bytes = entry.as_bytes();
+        if file.write_all(bytes).is_ok() {
+            written = written.saturating_add(bytes.len() as u64);
+        }
+        for entry in lines.try_iter() {
+            rotate_if_needed(&mut file, &mut written);
+            let bytes = entry.as_bytes();
+            if file.write_all(bytes).is_ok() {
+                written = written.saturating_add(bytes.len() as u64);
+            }
+        }
+        let _ = file.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use horizon_anticheat::CheckMode;
+
+    mod fuzz;
+
+    #[test]
+    fn the_log_keeps_every_line_in_order_up_to_the_drop() {
+        let dir =
+            std::env::temp_dir().join(format!("horizon-anticheat-log-{}", std::process::id()));
+        let path = dir.join("logs").join("anticheat.log");
+        let mut anticheat = Anticheat::new(Config {
+            log: path.to_string_lossy().into_owned(),
+            ..Config::default()
+        });
+        for i in 0..1000 {
+            anticheat.write_log(&format!("flag {i}"));
+        }
+        drop(anticheat);
+        let written = std::fs::read_to_string(&path).expect("the log was written");
+        let _ = std::fs::remove_dir_all(&dir);
+        let flags: Vec<&str> = written
+            .lines()
+            .map(|line| line.split_once("] ").expect("a timestamp").1)
+            .collect();
+        assert_eq!(flags.len(), 1000);
+        assert!(
+            flags
+                .iter()
+                .enumerate()
+                .all(|(i, f)| *f == format!("flag {i}"))
+        );
+    }
+
+    #[test]
+    fn dropping_the_writer_waits_for_its_lines() {
+        let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (send, lines) = std::sync::mpsc::sync_channel::<String>(16);
+        let out = std::sync::Arc::clone(&written);
+        let thread = std::thread::spawn(move || {
+            for line in lines {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                out.lock().unwrap().push(line);
+            }
+        });
+        let writer = LogWriter {
+            send: Some(send),
+            thread: Some(thread),
+        };
+        for i in 0..5 {
+            writer
+                .send
+                .as_ref()
+                .unwrap()
+                .send(format!("flag {i}"))
+                .unwrap();
+        }
+        drop(writer);
+        let expected: Vec<String> = (0..5).map(|i| format!("flag {i}")).collect();
+        assert_eq!(*written.lock().unwrap(), expected);
+    }
+
+    #[test]
+    fn a_happy_ghasts_rider_and_a_boats_are_carried() {
+        assert!(carries_player(
+            "minecraft:happy_ghast",
+            [0.0, 70.0, 0.0],
+            [1.5, 74.0, -1.0]
+        ));
+        assert!(carries_player(
+            "minecraft:oak_boat",
+            [0.0, 62.0, 0.0],
+            [0.0, 62.5625, 0.0]
+        ));
+        assert!(!carries_player(
+            "minecraft:zombie",
+            [0.0, 70.0, 0.0],
+            [0.0, 71.0, 0.0]
+        ));
+        assert!(!carries_player(
+            "minecraft:happy_ghast",
+            [0.0, 70.0, 0.0],
+            [0.0, 80.0, 0.0]
+        ));
+    }
+
+    #[test]
+    fn anticheat_log_rotates_once_it_reaches_the_size_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("anticheat.log");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel(16);
+        tx.send("first-entry-over-cap\n".to_owned()).unwrap();
+        tx.send("second-entry-fresh\n".to_owned()).unwrap();
+        drop(tx);
+        write_log_loop(path.clone(), file, rx, 16);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "second-entry-fresh\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(rotated_log_path(&path)).unwrap(),
+            "first-entry-over-cap\n"
+        );
+    }
+
+    #[test]
+    fn flag_never_kicks_and_alerts_include_structured_context() {
+        let (mut hub, _cheater_rx) = crate::lan::hub::tests::hub_with_a_guest();
+        let op_rx = crate::lan::hub::tests::add_broadcast_test_guest(&mut hub, 2);
+        hub.guests.update(1, |g| g.permission = 2);
+
+        let mut config = Config {
+            log: String::new(),
+            alerts: true,
+            alert_level: 2,
+            ..Config::default()
+        };
+        config.combat.mode = CheckMode::FlagAndTemporaryRestriction;
+        config.combat.restrict = 2.0;
+        config.combat.alert = 2.0;
+        config.combat.min_samples = 1;
+        hub.set_anticheat(config);
+
+        let mut events = Vec::new();
+        let restricted = hub.flag(0, Check::Combat, 5.0, "test violation", &mut events);
+        assert!(restricted);
+        assert!(
+            hub.guests[0].left_reason.is_empty(),
+            "anticheat must never auto-kick"
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            HostEvent::Warn(msg)
+                if msg.contains("[Anticheat]") && msg.contains("conf") && msg.contains("ping")
+        )));
+        drop(op_rx);
+    }
+
+    #[test]
+    fn moving_piston_near_player_excuses_ground_claim() {
+        assert!(near_moving_piston(
+            &[([10, 70, -5], ())],
+            [10.5, 71.8, -4.5]
+        ));
+        assert!(!near_moving_piston(
+            &[([10, 70, -5], ())],
+            [20.5, 71.8, -4.5]
+        ));
+    }
+}

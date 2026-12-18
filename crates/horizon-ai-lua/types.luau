@@ -1,0 +1,116 @@
+--!strict
+-- Luau type definitions for Horizon's `horizon-ai-lua` scripting runtime.
+-- Drop this file into your mod's workspace and point Luau LSP at it for autocomplete.
+
+export type GoalFlag = "move" | "look" | "jump" | "target"
+
+export type RaycastHit = {
+    block: vector,
+    position: vector,
+    normal: vector,
+    distance: number,
+}
+
+export type NearbyEntity = {
+    id: number,
+    kind: string,
+    position: vector,
+    distance: number,
+    hostile: boolean,
+}
+
+export type PlayerInfo = {
+    id: number,
+    name: string,
+    uuid: string,
+    position: vector,
+    yaw: number,
+    pitch: number,
+    dimension: string,
+    game_mode: number,
+    held: { item: string }?,
+    effects: { string },
+    armor: { string },
+}
+
+export type Mob = {
+    id: number,
+    kind: string,
+    position: vector,
+    yaw: number,
+    pitch: number,
+    baby: boolean,
+    in_water: boolean,
+    navigation_done: boolean,
+    nearest_player: PlayerInfo?,
+    data: { [string]: any },
+    block: (self: Mob, x: number, y: number, z: number) -> string?,
+    surface_height: (self: Mob, x: number, z: number) -> number?,
+    nearby: (self: Mob, range: number?) -> { NearbyEntity },
+    nearest: (self: Mob, kind: string, range: number?) -> NearbyEntity?,
+    raycast_blocks: (self: Mob, target: vector) -> RaycastHit?,
+    has_line_of_sight: (self: Mob, target: vector) -> boolean,
+    jump: (self: Mob) -> (),
+    look_at: (self: Mob, target: vector) -> (),
+    navigate_to: (self: Mob, target: vector, speed: number) -> boolean,
+    move_to: (self: Mob, target: vector, speed: number) -> boolean,
+    stop_navigation: (self: Mob) -> (),
+    delta_movement: (self: Mob) -> vector,
+    set_delta_movement: (self: Mob, velocity: vector) -> boolean,
+    add_delta_movement: (self: Mob, delta: vector) -> boolean,
+}
+
+export type GoalDef = {
+    name: string,
+    flags: { GoalFlag }?,
+    can_use: ((self: any, mob: Mob) -> boolean)?,
+    can_continue: ((self: any, mob: Mob) -> boolean)?,
+    start: ((self: any, mob: Mob) -> ())?,
+    tick: ((self: any, mob: Mob) -> ())?,
+    stop: ((self: any, mob: Mob) -> ())?,
+    every: (self: any, timer_name: string, interval_ticks: number) -> boolean,
+}
+
+export type EntityBuilder = {
+    kind: string,
+    goals: (self: EntityBuilder, defs: { { any } }) -> (),
+    on_spawned: (self: EntityBuilder, cb: (ev: { kind: string, position: vector, x: number, y: number, z: number, natural: boolean }) -> ()) -> (),
+    on_tick: (self: EntityBuilder, cb: (mob: Mob) -> ()) -> (),
+    on_hurt: (self: EntityBuilder, cb: (mob: Mob, hit: { causing: number }) -> ()) -> (),
+    on_interact: (self: EntityBuilder, cb: (mob: Mob, player: PlayerInfo?, held: { item: string? }) -> boolean?) -> (),
+    on_death: (self: EntityBuilder, cb: (mob: Mob, cause: { causing: number }) -> ()) -> (),
+}
+
+export type ModHandle = {
+    id: string,
+    entity: (self: ModHandle, kind: string) -> EntityBuilder,
+    command: (self: ModHandle, spec: string, perm_level: number, handler: (player: PlayerInfo?, args: { [string]: any }) -> ()) -> (),
+}
+
+export type Modkit = {
+    mod: (mod_id: string) -> ModHandle,
+    Goal: (def: GoalDef) -> GoalDef,
+    tell: (who: string, text: string) -> (),
+}
+
+export type HorizonApi = {
+    on: (event_name: string, cb: (...any) -> (), filter: string?) -> (),
+    game_time: () -> number,
+    after: (ticks: number, cb: () -> ()) -> (),
+    block: (x: number, y: number, z: number) -> string?,
+    surface_height: (x: number, z: number) -> number?,
+    players: () -> { PlayerInfo },
+    raycast: (player_key: string, range: number) -> RaycastHit?,
+    raycast_blocks: (from: vector, to: vector) -> RaycastHit?,
+    has_line_of_sight: (from: vector, to: vector) -> boolean,
+    action_bar: (who: string, text: string) -> (),
+    title: (who: string, slot: string, text: string) -> (),
+    summon: (dimension: string, kind: string, pos: vector) -> (),
+    give_items: (player: string, item_id: string, count: number) -> (),
+    run_command: (cmd: string) -> (),
+    feedback: (text: string) -> (),
+    log: (text: string) -> (),
+}
+
+declare modkit: Modkit
+declare horizon: HorizonApi
