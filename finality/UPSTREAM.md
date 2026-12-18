@@ -29,7 +29,11 @@ Keep this table up to date whenever a Finality change edits a file outside `crat
 | `crates/horizon-client/src/lib.rs` | Exposes `request_inspect_entity`, `push_panel_op_json`, `set_panel_action_handler`, and `emit_panel_action_json` forwarding into `finality-ui` |
 | `crates/horizon-client/src/game.rs` | Adds `finality_ui` field, window-event intercept, and `render_with_overlay` call |
 | `crates/horizon-client/src/game/interface/chat.rs` | Dispatches client-side `/inspect` command |
-| `crates/horizon-client/src/game/interface/finality_ui.rs` | Finality-owned `Game` glue for `/inspect`, NBT reads/edits, crosshair lookup, and cursor focus toggling |
+| `crates/horizon-client/src/game/interface/player_hooks.rs` | Registers `key.finality.ui_focus` (default `F8`, category `misc`) via `horizon_hooks::actions::register` |
+| `crates/horizon-client/src/game/interface/pointer_capture.rs` | Refuses `capture(true)` while a Finality panel holds mouse focus and adds `capture_no_warp(bool)` |
+| `crates/horizon-client/src/game/network/remote/apply_packet.rs` | Registers `/inspect` into `remote.chat_tree` so chat highlights it valid in multiplayer/integrated sessions |
+| `crates/horizon-command/src/vanilla.rs` | Adds `register_finality_inspect` into `build_for_features`, `session_tree`, and `is_session_tool` |
+| `crates/horizon-client/src/game/interface/finality_ui.rs` | Finality-owned `Game` glue for `/inspect`, NBT reads/authoritative `data modify` edits, crosshair lookup, panel op/action sync, and cursor focus toggling |
 | `crates/horizon-client/src/game/administration/commands/mod.rs` | Widens `mod data;` visibility to `pub(in crate::game) mod data;` for `DataRef` reuse |
 | `crates/horizon-client/src/mod_content.rs` | Uses `t.backing_template()` when building `entity_types_json` |
 | `crates/horizon-client/src/mod_content/entity_sounds.rs` | Writes `template: t.backing_template()` and `blank_ai: true` (when `t.is_blank_ai()`) in `mod_entity_row` |

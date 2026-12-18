@@ -6,13 +6,24 @@
 
 - `egui 0.38.1` + `egui-winit 0.38.1` (matches Horizon's `winit 0.30.13`).
 - Custom self-contained `wgpu 31.0.1` painter (`src/painter.rs`) because `egui-wgpu 0.38.1` targets `wgpu 30.0`. This also avoids major-version lockstep lag during Horizon upstream syncs.
-- Drawn directly onto Horizon's non-sRGB swapchain view immediately before submission/present (after world rendering, shaders, HDR tone mapping, and vanilla HUD) via `Renderer::render_with_overlay` in `crates/horizon-client-render/src/gfx.rs`.
+- Supports **SDR** (`hdr_mode = 0.0`), **HDR10 PQ `Rgb10a2Unorm`** (`hdr_mode = 1.0`), and **scRGB `Rgba16Float`** (`hdr_mode = 2.0`), with uniform binding visibility `VERTEX_FRAGMENT`.
+- Drawn directly onto Horizon's non-sRGB swapchain view immediately before submission/present (after world rendering, shaders, HDR tone mapping, and vanilla HUD) via `Renderer::render_with_overlay` in `crates/horizon-client-render/src/gfx.rs`. Because it renders onto `view_target`, Horizon's HDR compositor and `horizon-ctl screenshot` both capture it automatically.
 
 ## `/data` NBT Inspector
 
 Collapsible, searchable recursive viewer/editor for `horizon_core::nbt::Tag` (`src/nbt_tree.rs`):
 - Highlights and auto-expands `finality_lua:state`, `finality`, and `attachments`.
-- Filter box for keys/values, **Copy** path buttons, **Auto** refresh, and inline editing for primitive values (`Byte`, `Short`, `Int`, `Long`, `Float`, `Double`, `String`) applied through `NbtPath::set` + `Game::set_data_of`.
+- Decodes `Tag::Float` / `Tag::Double` from IEEE-754 raw bits (`f32::from_bits` / `f64::from_bits`).
+- Filter box for keys/values, **Copy** path buttons, **Auto** refresh, and inline editing for primitive values (`Byte`, `Short`, `Int`, `Long`, `Float`, `Double`, `String`).
+- **Authoritative edits:** when `self.remote.is_some()` (integrated singleplayer server and multiplayer alike), edits are validated locally (SNBT + `NbtPath`) and sent via `self.send_command("data modify entity|block|storage ...")` so server-side state updates properly (editing only the local client copy makes mobs visually fall without taking fall damage). Direct `Game::set_data_of` is used only when there is no remote connection.
+
+## Window, focus & input behavior
+
+- **DPI-safe defaults:** inspector defaults to `default_pos([12, 12])`, `default_size([380, 340])`, `min_size([260, 160])`, constrained to screen bounds with a reserved footer height so resizing does not snap back at 2x DPI.
+- **No-warp mouse focus:** `pointer_capture.rs` adds `capture_no_warp(bool)` and refuses `capture(true)` while any Finality panel holds mouse focus, preventing cursor teleports when toggling focus or opening via `/inspect` or the inspector stick.
+- **`TextEdit` caret visibility:** `raw_input.focused` is forced `true` while `mouse_attached`, with a 2px white caret stroke, `request_focus()` on clicking `edit`, and `request_repaint()` while focused.
+- **`/inspect` command tree:** registered via `register_finality_inspect` in `crates/horizon-command/src/vanilla.rs` (`build_for_features`, `session_tree`, `is_session_tool`) and `crates/horizon-client/src/game/network/remote/apply_packet.rs` (`remote.chat_tree`) so chat highlights it valid (white) with completion.
+- **`F8` keybind:** registered via `horizon_hooks::actions::register` in `crates/horizon-client/src/game/interface/player_hooks.rs` (always registered alongside Fullbright because Horizon skips `HORIZON_MAPPINGS` once any crate calls `actions::register`).
 
 ## Controls & commands
 
@@ -27,7 +38,7 @@ Collapsible, searchable recursive viewer/editor for `horizon_core::nbt::Tag` (`s
 
 ### Test mod: Inspector Stick
 
-See [`finality/examples/inspector_stick/`](../examples/inspector_stick/README.md) — adds `finality_inspector_stick:inspector_stick`. Right-clicking any entity opens the inspector panel for it via the optional `horizon.inspect_entity` bridge registered in `crates/horizon-game/src/lib.rs`.
+See [`finality/examples/inspector_stick/`](../examples/inspector_stick/README.md) — adds `finality_inspector_stick:inspector_stick`. Right-clicking any entity opens the inspector panel for it (10-tick per-mob debounce) via the optional `horizon.inspect_entity` bridge registered in `crates/horizon-game/src/lib.rs`, suppressing vanilla entity menus.
 
 ## Architecture for future complex UIs
 
@@ -38,7 +49,21 @@ See [`finality/examples/inspector_stick/`](../examples/inspector_stick/README.md
 
 Any Rust subsystem or headless scripting runtime (`finality-lua` via JSON callbacks wired once in `crates/horizon-game/src/lib.rs`) can declare floating windows or docked corner overlays without hardcoding mod concepts in `finality-ui`:
 
-- **Layouts:** `heading`, `text`, `separator`, `row`, `section` (collapsible), `stat_grid`, `button_grid`
-- **Widgets:** `button`, `checkbox`, `slider` (with `{value}` `command_template`), `number_input`, `text_input` (with `{value}` `command_template`), `progress_bar`, `table` (filterable with per-row action buttons)
-- **Docking:** `docked = "top_left" | "top_right" | "bottom_left" | "bottom_right"` for compact HUD overlays, or floating resizable windows when omitted.
-- **Example usage:** `horizon-parasite-mod` (`luau-port`, `scripts/finality/ui.lua`) defines 4 panels via `/finality ui [list|hud|tune|spawner|all]`: **Tracked Mobs**, **Live Watch HUD**, **Mob Tuning**, and **Test Spawner**.
+### `PanelSpec` fields
+`id`, `title`, `open` (default `true`), `docked` (`"top_left" | "top_right" | "bottom_left" | "bottom_right"` or omitted for floating), `closable` (default `true`), `default_pos` (`[x, y]`), `default_size` (`[w, h]`), `min_size` (`[w, h]`), `elements` (`PanelElement[]`).
+
+### `PanelOp` (`op` tag)
+- `upsert` — create or update a `PanelSpec` (sent by `horizon.panel.set(spec)`)
+- `set_open` — `{ id, open }` (sent by `horizon.panel.open` / `close`)
+- `toggle` — `{ id }` (sent by `horizon.panel.toggle`)
+- `remove` — `{ id }` (sent by `horizon.panel.remove`)
+
+### `PanelElement` (`type` tag)
+- **Layouts:** `heading`, `text`, `separator`, `row` (`children`), `section` (`title`, `default_open`, `children`), `stat_grid` (`items`, `columns`), `button_grid` (`columns`, `buttons`)
+- **Widgets:** `button`, `checkbox` (`command_on` / `command_off`), `slider` (`min`, `max`, `step`, `command_template` with `{value}`), `number_input` (`step`, `min`, `max`), `text_input` (`hint`, `submit_label`, `command_template` with `{value}`), `progress_bar` (`label`, `value`, `text`, `color`), `table` (`id`, `columns`, `rows`, `filterable`, `empty_text`)
+
+### `PanelAction` payload (emitted to `horizon.panel.on_action`)
+`{ panel_id, widget_id, kind, value?, command? }`. When `command` is present, `horizon-client` runs it through `handle_chat_input` and also forwards the JSON action to `finality-lua`.
+
+### Example consumer
+`nihilitymeta/horizon-parasite-mod` (`luau-port`, `scripts/finality/ui.lua`) defines 4 panels via `/finality ui [list|hud|tune|spawner|all]`: **Tracked Mobs** (with per-row **Locate** button), **Live Watch HUD** (with **Locate** button), **Mob Tuning**, and **Test Spawner**.

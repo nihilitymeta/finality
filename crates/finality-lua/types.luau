@@ -93,9 +93,39 @@ export type Modkit = {
     tell: (who: string, text: string) -> (),
 }
 
+export type PanelAction = {
+    panel_id: string,
+    widget_id: string,
+    kind: string,
+    value: any?,
+    command: string?,
+}
+
+export type PanelSpec = {
+    id: string,
+    title: string,
+    open: boolean?,
+    docked: ("top_left" | "top_right" | "bottom_left" | "bottom_right")?,
+    closable: boolean?,
+    default_pos: { number }?,
+    default_size: { number }?,
+    min_size: { number }?,
+    elements: { { [string]: any } },
+}
+
+export type PanelApi = {
+    set: (spec: PanelSpec) -> (),
+    open: (id: string) -> (),
+    close: (id: string) -> (),
+    toggle: (id: string) -> (),
+    remove: (id: string) -> (),
+    on_action: (panel_id: string, cb: (action: PanelAction) -> ()) -> (),
+}
+
 export type HorizonApi = {
     on: (event_name: string, cb: (...any) -> (), filter: string?) -> (),
     game_time: () -> number,
+    ticks: () -> number,
     after: (ticks: number, cb: () -> ()) -> (),
     block: (x: number, y: number, z: number) -> string?,
     surface_height: (x: number, z: number) -> number?,
@@ -109,6 +139,8 @@ export type HorizonApi = {
     give_items: (player: string, item_id: string, count: number) -> (),
     run_command: (cmd: string) -> (),
     feedback: (text: string) -> (),
+    panel: PanelApi,
+    inspect_entity: (id: number, label: string?) -> (),
     log: (text: string) -> (),
 }
 

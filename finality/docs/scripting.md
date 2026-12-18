@@ -13,7 +13,9 @@ It stays **headless** (no `egui`, `wgpu`, or `winit` dependency). For the UI/dev
 - Bundled scripts under `scripts/*.luau` and `scripts/*.lua` load into a single sandboxed Luau VM with shared `package.loaded` caching.
 - `loadstring`, `dofile`, and `loadfile` are stripped **before** calling `lua.sandbox(true)`.
 - Hot reload: `/ai_reload` (re-reads scripts, resets sandbox cleanly via `sandbox(false)` -> reinstall -> `sandbox(true)`).
-- Optional UI trigger: `horizon.inspect_entity(id, label?)` forwards to the callback registered by `horizon-game` (`set_inspect_entity_handler`), keeping `finality-lua` independent of `finality-ui`.
+- Optional UI bridges (registered once in `crates/horizon-game/src/lib.rs`, keeping `finality-lua` independent of `finality-ui`):
+  - `horizon.inspect_entity(id, label?)` forwards to `set_inspect_entity_handler`. When called inside an `entity_interact` handler, `finality-lua` returns `InteractionResult::Success` so vanilla entity menus (e.g. Wandering Trader) do not also open.
+  - `horizon.panel.{set, open, close, toggle, remove, on_action}` serializes declarative `PanelOp` JSON messages to `finality-ui` via `set_panel_op_handler` and receives `PanelAction` payloads back via `dispatch_panel_action_json`.
 
 ## Module layout
 
@@ -36,3 +38,5 @@ It stays **headless** (no `egui`, `wgpu`, or `winit` dependency). For the UI/dev
 - **Goal vs. tick ordering:** on mod entity types, `Goal` callbacks run before `general_entity_tick` in the same tick; `general_entity_tick` must not overwrite `entity_states` if the entity is already loaded in memory.
 - **Nearby/nearest fallback:** `GoalContext::host()` does not forward `level_entities_in`, so `server_tick` snapshots entities and online players into `SnapshotWorldView` for `mob:nearby()`, `mob:nearest()`, and `mob.nearest_player`.
 - **`_G` is read-only:** Luau sandboxing freezes globals; share state across scripts via returned module tables, not `rawset(_G, ...)`.
+- **`entity_interact` argument order:** listeners receive `(dimension, mob, player, held)`.
+- **`horizon.ticks()`:** alias for `horizon.game_time()` backed by persistent world game time.
