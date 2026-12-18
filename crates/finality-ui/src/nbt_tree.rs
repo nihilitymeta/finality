@@ -39,6 +39,7 @@ pub struct NbtTreeState {
     pub expand_all_once: bool,
     editing_path: Option<String>,
     edit_buffer: String,
+    focus_edit_once: bool,
 }
 
 impl Default for NbtTreeState {
@@ -48,6 +49,7 @@ impl Default for NbtTreeState {
             expand_all_once: false,
             editing_path: None,
             edit_buffer: String::new(),
+            focus_edit_once: false,
         }
     }
 }
@@ -253,6 +255,13 @@ fn show_node(
                             .font(egui::TextStyle::Monospace)
                             .desired_width(180.0),
                     );
+                    if state.focus_edit_once {
+                        resp.request_focus();
+                        state.focus_edit_once = false;
+                    }
+                    if resp.has_focus() {
+                        ui.ctx().request_repaint();
+                    }
                     let commit = ui.small_button("apply").clicked()
                         || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
                     let cancel = ui.small_button("cancel").clicked()
@@ -286,6 +295,7 @@ fn show_node(
                     if is_editable(other) && !path.is_empty() && ui.small_button("edit").clicked() {
                         state.editing_path = Some(path.to_owned());
                         state.edit_buffer = format_snbt(other);
+                        state.focus_edit_once = true;
                     }
                 }
             });

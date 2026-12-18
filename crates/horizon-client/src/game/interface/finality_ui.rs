@@ -170,12 +170,49 @@ impl Game<'_> {
         }
     }
 
+    fn format_uuid_words(words: [i32; 4]) -> String {
+        let u = words
+            .iter()
+            .fold(0u128, |acc, &w| (acc << 32) | u128::from(w as u32));
+        format!(
+            "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+            (u >> 96) as u32,
+            (u >> 80) as u16,
+            (u >> 64) as u16,
+            (u >> 48) as u16,
+            (u & 0xffff_ffff_ffff) as u64,
+        )
+    }
+
     fn finality_ui_apply_edit(&mut self, target: &InspectTarget, edit: NbtEdit) -> Result<(), String> {
-        let data_ref = Self::finality_ui_data_ref(target);
+        // Validate SNBT & path locally before sending to server / applying directly.
         let (value, _) = parse_snbt(&edit.snbt_value)
             .map_err(|e| format!("Invalid SNBT '{}': {e}", edit.snbt_value))?;
         let path = NbtPath::parse(&edit.path)
             .map_err(|e| format!("Invalid NBT path '{}': {e:?}", edit.path))?;
+
+        // Send edits through the authoritative server command path (singleplayer integrated
+        // server and multiplayer alike). Editing only the local client copy makes mobs
+        // visually fall without taking real server-side fall damage.
+        if self.remote.is_some() {
+            let cmd = match target {
+                InspectTarget::Entity { id, .. } => {
+                    let uuid = Self::format_uuid_words(self.uuid_for(*id));
+                    format!("data modify entity {uuid} {} set value {}", edit.path, edit.snbt_value)
+                }
+                InspectTarget::Block { pos: [x, y, z] } => {
+                    format!("data modify block {x} {y} {z} {} set value {}", edit.path, edit.snbt_value)
+                }
+                InspectTarget::Storage { id } => {
+                    format!("data modify storage {id} {} set value {}", edit.path, edit.snbt_value)
+                }
+            };
+            log::info!("[finality_ui] sending authoritative edit: /{cmd}");
+            self.send_command(&cmd);
+            return Ok(());
+        }
+
+        let data_ref = Self::finality_ui_data_ref(target);
         let mut root = self
             .data_of(&data_ref)
             .map_err(|_| "Could not read target NBT".to_owned())?;
@@ -252,7 +289,10 @@ impl Game<'_> {
             && let Some(target) = ui.target.clone()
         {
             match self.finality_ui_apply_edit(&target, edit) {
-                Ok(()) => ui.status_msg = Some("Saved NBT edit".to_owned()),
+                Ok(()) => {
+                    ui.status_msg = Some("Sent NBT edit".to_owned());
+                    ui.set_snapshot(ui.snapshot.clone(), None);
+                }
                 Err(msg) => ui.status_msg = Some(format!("Edit failed: {msg}")),
             }
         }

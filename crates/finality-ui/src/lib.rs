@@ -101,7 +101,9 @@ pub struct FinalityUi {
 impl FinalityUi {
     pub fn new(window: &Window, focus_key_label: impl Into<String>) -> Self {
         let ctx = Context::default();
-        ctx.set_visuals(egui::Visuals::dark());
+        let mut visuals = egui::Visuals::dark();
+        visuals.text_cursor.stroke = egui::Stroke::new(2.0, egui::Color32::WHITE);
+        ctx.set_visuals(visuals);
         let winit_state = EguiWinitState::new(
             ctx.clone(),
             ViewportId::ROOT,
@@ -220,7 +222,12 @@ impl FinalityUi {
             self.pending_actions.refresh_requested = true;
         }
 
-        let raw_input = self.winit_state.take_egui_input(window);
+        let mut raw_input = self.winit_state.take_egui_input(window);
+        // FinalityUi is lazily created after WindowEvent::Focused(true) has already
+        // fired, so egui-winit can stay stuck unfocused (hiding TextEdit carets).
+        if self.mouse_attached {
+            raw_input.focused = true;
+        }
         let pixels_per_point = raw_input.viewport().native_pixels_per_point.unwrap_or_else(|| window.scale_factor() as f32);
 
         let ctx = self.ctx.clone();
