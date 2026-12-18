@@ -1357,7 +1357,7 @@ impl Plan<'_> {
             if rows.contains_key(&t.id) {
                 continue;
             }
-            let Some(row) = rows.get(&t.template) else {
+            let Some(row) = rows.get(t.backing_template()) else {
                 continue;
             };
             if !std::mem::take(&mut empty) {

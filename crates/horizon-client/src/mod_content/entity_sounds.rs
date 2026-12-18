@@ -52,7 +52,13 @@ pub(super) fn mod_entity_row(
             fields.insert(key.into(), to_raw_value(&value).map_err(fail)?);
         }
     }
-    fields.insert("template".into(), to_raw_value(&t.template).map_err(fail)?);
+    fields.insert(
+        "template".into(),
+        to_raw_value(&t.backing_template()).map_err(fail)?,
+    );
+    if t.is_blank_ai() {
+        fields.insert("blank_ai".into(), to_raw_value(&true).map_err(fail)?);
+    }
     if let Some(allowed) = t.allowed_in_peaceful {
         fields.insert(
             "allowed_in_peaceful".into(),

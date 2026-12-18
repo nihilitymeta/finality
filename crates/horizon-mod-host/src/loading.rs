@@ -143,6 +143,16 @@ pub fn main_with(
         }
     };
     let mut mods = mods;
+    register_builtin(BuiltinMod {
+        built: mod_api::__private::native::BuiltMod {
+            id: "horizon_ai_lua",
+            version: "0.1.0",
+            side: mod_api::Side::Both,
+        },
+        manifest_toml: horizon_ai_lua::MANIFEST_TOML,
+        entry: horizon_ai_lua::mod_entry,
+        legacy_preferences: |_, _, _| {},
+    });
     let builtins: Vec<BuiltinMod> = BUILTINS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     for builtin in &builtins {
         match horizon_mod_package::Manifest::parse(builtin.manifest_toml) {
@@ -228,6 +238,15 @@ pub fn main_with(
                 Some(&packages),
             )
             .collect();
+            horizon_ai_lua::register_packages(
+                content
+                    .iter()
+                    .map(|source| horizon_ai_lua::ScriptPackage {
+                        mod_id: source.package.manifest.id.clone(),
+                        path: source.path.clone(),
+                    })
+                    .collect(),
+            );
             let manifests: Vec<_> = code_manifests
                 .iter()
                 .copied()

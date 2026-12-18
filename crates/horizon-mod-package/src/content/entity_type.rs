@@ -52,6 +52,11 @@ pub struct EntityType {
     /// thrown types cannot set it.
     #[serde(default, deserialize_with = "deserialize_allowed_in_peaceful")]
     pub allowed_in_peaceful: Option<bool>,
+    /// When `true`, clears the backing template's vanilla goal and target selectors
+    /// right before mod `EntityPart` goals attach. Always `true` for the blank
+    /// `horizon:mob`, `horizon:flying_mob`, and `horizon:swimming_mob` templates.
+    #[serde(default)]
+    pub blank_ai: bool,
 }
 
 fn deserialize_passenger_attachments<'de, D: serde::Deserializer<'de>>(
@@ -102,6 +107,27 @@ impl EntityType {
     pub fn is_living(&self) -> bool {
         LIVING_TEMPLATES.contains(&self.template.as_str())
     }
+
+    /// The underlying vanilla template row in `entity-types.json`.
+    /// Maps the three blank general-purpose `horizon:*` aliases onto
+    /// goal-driven vanilla movement chassis.
+    pub fn backing_template(&self) -> &str {
+        match self.template.as_str() {
+            "horizon:mob" => "minecraft:wandering_trader",
+            "horizon:flying_mob" => "minecraft:parrot",
+            "horizon:swimming_mob" => "minecraft:dolphin",
+            other => other,
+        }
+    }
+
+    /// Whether vanilla AI goals should be cleared before `EntityPart` goals attach.
+    pub fn is_blank_ai(&self) -> bool {
+        self.blank_ai
+            || matches!(
+                self.template.as_str(),
+                "horizon:mob" | "horizon:flying_mob" | "horizon:swimming_mob"
+            )
+    }
 }
 
 impl EntityType {
@@ -132,6 +158,12 @@ impl EntityType {
         if self.allowed_in_peaceful.is_some() {
             return Err(format!(
                 "{name}: only a living type has allowed_in_peaceful (its template is {})",
+                self.template
+            ));
+        }
+        if self.blank_ai {
+            return Err(format!(
+                "{name}: only a living type has blank_ai (its template is {})",
                 self.template
             ));
         }

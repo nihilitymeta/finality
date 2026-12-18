@@ -25,6 +25,7 @@ horizon-chunk-native = { path = "../horizon-chunk-native" }
 
 horizon-mod-package = { path = "../horizon-mod-package", default-features = false, features = ["index"] }
 horizon-mod-wasm = { path = "../horizon-mod-wasm" }
+horizon-ai-lua = { path = "../horizon-ai-lua" }
 mod-api = { package = "horizon-mod-api", path = "../horizon-mod-api" }
 
 log = "0.4"

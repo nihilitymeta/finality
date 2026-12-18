@@ -1157,9 +1157,13 @@ pub const DYE_COLORS: [&str; 16] = [
 /// the vanilla entity types a mod's type may copy: thrown item
 /// projectiles (`ThrowableItemProjectile`), then living mobs
 /// ([`LIVING_TEMPLATES`]).
-pub const ENTITY_TEMPLATES: [&str; 9] = [
+pub const ENTITY_TEMPLATES: [&str; 13] = [
     "minecraft:snowball",
+    "horizon:mob",
+    "horizon:flying_mob",
+    "horizon:swimming_mob",
     "minecraft:cat",
+    "minecraft:dolphin",
     "minecraft:drowned",
     "minecraft:parrot",
     "minecraft:skeleton",
@@ -1172,12 +1176,22 @@ pub const ENTITY_TEMPLATES: [&str; 9] = [
 /// the [`ENTITY_TEMPLATES`] that are living mobs: a type copying one is a mob
 /// of its template's class (NeoForge's `EntityType.Builder.of(Zombie::new,
 /// ...)`), with its own default attributes (`EntityAttributeCreationEvent`).
-/// The wandering trader is the neutral one whose behaviour is all goals,
-/// which a native mod can replace (`register_goals`); a villager's is its
-/// brain. The cat, the parrot and the wolf are the tameable ones
-/// (`TamableAnimal`): a type copying one tames, sits and follows its owner.
-pub const LIVING_TEMPLATES: [&str; 8] = [
+///
+/// The three `horizon:*` aliases are blank general-purpose templates whose
+/// vanilla goal selectors are cleared at construction so attached `EntityPart`
+/// goals (native or Luau) own 100% of their AI:
+/// - `horizon:mob` -> ground movement (`minecraft:wandering_trader`)
+/// - `horizon:flying_mob` -> flying movement (`minecraft:parrot`)
+/// - `horizon:swimming_mob` -> swimming movement (`minecraft:dolphin`)
+///
+/// Any vanilla living template can also opt out of vanilla goals with
+/// `"blank_ai": true`.
+pub const LIVING_TEMPLATES: [&str; 12] = [
+    "horizon:mob",
+    "horizon:flying_mob",
+    "horizon:swimming_mob",
     "minecraft:cat",
+    "minecraft:dolphin",
     "minecraft:drowned",
     "minecraft:parrot",
     "minecraft:skeleton",

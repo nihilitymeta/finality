@@ -487,6 +487,7 @@ impl MobTypes {
             Arc::new(HashMap::new())
         };
         let mut out = HashMap::new();
+        let mut blank_ai_ids = std::collections::HashSet::new();
         // A content mod's living type copies its template's mob under its own id.
         let mod_types = types
             .as_object()
@@ -495,6 +496,9 @@ impl MobTypes {
             .filter_map(|(id, row)| {
                 let template = row["template"].as_str()?.strip_prefix("minecraft:")?;
                 let def = species::ALL.iter().find(|d| d.name == template)?;
+                if row["blank_ai"].as_bool() == Some(true) {
+                    blank_ai_ids.insert(id.clone());
+                }
                 Some((id.clone(), def))
             });
         let vanilla = species::ALL
@@ -611,6 +615,7 @@ impl MobTypes {
                 },
             );
         }
+        set_blank_ai_types(blank_ai_ids);
         Ok(Self { types: out })
     }
 }
@@ -4281,6 +4286,10 @@ impl Mob {
         // which belongs to the authoritative construction. A type with no
         // brain is told so at the same moment (arismoko/horizon#824); a brain-driven type
         // registers its behaviors at the brain's own construction.
+        if is_blank_ai(&mob.kind.id) {
+            mob.ai.goals.clear();
+            mob.ai.targets.clear();
+        }
         part_goals::attach(&mut mob);
         mod_behaviors::attach_at_construction(&mob);
         mob
@@ -8398,3 +8407,19 @@ fn apply_push(m: &mut Mob, v: Vec3) {
 }
 #[cfg(test)]
 mod guardian_tests;
+
+static BLANK_AI_TYPES: std::sync::RwLock<Option<std::collections::HashSet<String>>> =
+    std::sync::RwLock::new(None);
+
+fn set_blank_ai_types(ids: std::collections::HashSet<String>) {
+    *BLANK_AI_TYPES.write().unwrap_or_else(|e| e.into_inner()) = Some(ids);
+}
+
+/// Whether `id` was declared with `blank_ai: true` (or a blank `horizon:*` mob template).
+pub fn is_blank_ai(id: &str) -> bool {
+    BLANK_AI_TYPES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|set| set.contains(id))
+}

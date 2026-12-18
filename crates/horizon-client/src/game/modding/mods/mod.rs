@@ -1580,7 +1580,9 @@ fn register_mob_effects(
 fn register_entity_types(mods: &[horizon_client::mod_content::ContentMod]) {
     use horizon_client::{lan::tracking, projectiles};
     let mut types = horizon_client::mod_content::entity_types(mods);
-    let templates = types.iter().map(|t| (t.id.clone(), t.template.clone()));
+    let templates = types
+        .iter()
+        .map(|t| (t.id.clone(), t.backing_template().to_owned()));
     let templates_set = tracking::register_templates(templates);
     let templates_changed = !templates_set
         && tracking::templates()
