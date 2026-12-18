@@ -8444,7 +8444,7 @@ impl Game<'_> {
         let result = self.render_with(|renderer, frame| {
             horizon_client::spans::time("renderer", || {
                 if let (Some(egui_ui), Some(win)) = (ui.as_mut(), window_ref.as_ref()) {
-                    if egui_ui.open {
+                    if egui_ui.has_any_open() {
                         let mut cb = |device: &wgpu::Device,
                                       queue: &wgpu::Queue,
                                       encoder: &mut wgpu::CommandEncoder,

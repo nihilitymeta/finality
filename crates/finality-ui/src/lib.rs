@@ -5,6 +5,7 @@
 
 pub mod nbt_tree;
 pub mod painter;
+pub mod panels;
 
 use std::sync::{Mutex, OnceLock};
 
@@ -15,6 +16,7 @@ use winit::event::WindowEvent;
 use winit::window::Window;
 
 pub use nbt_tree::{NbtEdit, NbtTreeState};
+pub use panels::{DockCorner, PanelAction, PanelButton, PanelElement, PanelManager, PanelOp, PanelSpec, StatItem, TableRow, push_panel_op, take_panel_ops};
 use painter::EguiPainter;
 
 /// What the NBT inspector is currently viewing.
@@ -69,6 +71,7 @@ pub struct UiFrameActions {
     pub edit_requested: Option<NbtEdit>,
     pub closed: bool,
     pub focus_detached: bool,
+    pub panel_actions: Vec<PanelAction>,
 }
 
 /// Result of routing a `winit` `WindowEvent` through `FinalityUi`.
@@ -96,6 +99,7 @@ pub struct FinalityUi {
     last_refresh_frame: u64,
     frame_count: u64,
     manual_target_input: String,
+    pub panels: PanelManager,
 }
 
 impl FinalityUi {
@@ -128,6 +132,7 @@ impl FinalityUi {
             last_refresh_frame: 0,
             frame_count: 0,
             manual_target_input: String::new(),
+            panels: PanelManager::default(),
         }
     }
 
@@ -147,8 +152,16 @@ impl FinalityUi {
         self.pending_actions.closed = true;
     }
 
+    pub fn has_any_open(&self) -> bool {
+        self.open || self.panels.any_open()
+    }
+
+    pub fn has_interactive_open(&self) -> bool {
+        self.open || self.panels.any_floating_open()
+    }
+
     pub fn toggle_focus(&mut self) -> bool {
-        if !self.open {
+        if !self.has_any_open() {
             return false;
         }
         self.mouse_attached = !self.mouse_attached;
@@ -170,7 +183,7 @@ impl FinalityUi {
     }
 
     pub fn handle_window_event(&mut self, window: &Window, event: &WindowEvent) -> EventOutcome {
-        if !self.open || !self.mouse_attached {
+        if !self.has_any_open() || !self.mouse_attached {
             return EventOutcome {
                 consumed: false,
                 mouse_attached: false,
@@ -205,7 +218,7 @@ impl FinalityUi {
         format: wgpu::TextureFormat,
         window: &Window,
     ) {
-        if !self.open || width_px == 0 || height_px == 0 {
+        if !self.has_any_open() || width_px == 0 || height_px == 0 {
             return;
         }
         let render_format = format.remove_srgb_suffix();
@@ -261,7 +274,7 @@ impl FinalityUi {
         let mut open = self.open;
         let focus_hint = self.focus_key_label.clone();
 
-        if !self.mouse_attached {
+        if self.has_interactive_open() && !self.mouse_attached {
             egui::Area::new(egui::Id::unique("finality_ui_focus_badge"))
                 .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, 12.0))
                 .show(ui.ctx(), |ui| {
@@ -276,6 +289,7 @@ impl FinalityUi {
                 });
         }
 
+        if self.open {
         egui::Window::new("Finality — Data Inspector")
             .open(&mut open)
             .default_pos(egui::pos2(12.0, 12.0))
@@ -368,6 +382,13 @@ impl FinalityUi {
 
         if !open && self.open {
             self.close();
+        }
+        }
+
+        let mut actions = Vec::new();
+        self.panels.render_all(ui.ctx(), &mut actions);
+        if !actions.is_empty() {
+            self.pending_actions.panel_actions.extend(actions);
         }
     }
 }

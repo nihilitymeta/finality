@@ -198,7 +198,7 @@ impl Game<'_> {
             && self
                 .finality_ui
                 .as_ref()
-                .is_some_and(|ui| ui.open && ui.mouse_attached)
+                .is_some_and(|ui| ui.has_any_open() && ui.mouse_attached)
         {
             return;
         }

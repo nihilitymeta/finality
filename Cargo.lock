@@ -1950,6 +1950,8 @@ dependencies = [
  "egui-winit",
  "horizon-core",
  "log",
+ "serde",
+ "serde_json",
  "wgpu",
  "winit",
 ]

@@ -52,6 +52,7 @@ pub struct AiRegistry {
     pub entities: BTreeMap<String, EntityScriptDef>,
     pub commands: Vec<RegisteredCommand>,
     pub events: HashMap<String, Vec<EventListener>>,
+    pub panel_listeners: HashMap<String, Vec<(String, RegistryKey)>>,
 }
 
 impl AiRegistry {
@@ -733,6 +734,69 @@ impl LuauRuntime {
             })?,
         )?;
 
+        let panel_tbl = lua.create_table()?;
+        panel_tbl.set(
+            "set",
+            lua.create_function(|lua, spec: Value| {
+                let json_val = crate::state::lua_value_to_json(&spec).ok_or_else(|| mlua::Error::runtime("horizon.panel.set expects serializable values"))?;
+                let mut obj = match json_val {
+                    serde_json::Value::Object(m) => m,
+                    _ => return Err(mlua::Error::runtime("horizon.panel.set expects a table")),
+                };
+                obj.insert("op".to_owned(), serde_json::Value::String("upsert".to_owned()));
+                let _ = lua;
+                crate::emit_panel_op_json(serde_json::Value::Object(obj).to_string());
+                Ok(())
+            })?,
+        )?;
+        panel_tbl.set(
+            "open",
+            lua.create_function(|_, id: String| {
+                let payload = serde_json::json!({ "op": "set_open", "id": id, "open": true });
+                crate::emit_panel_op_json(payload.to_string());
+                Ok(())
+            })?,
+        )?;
+        panel_tbl.set(
+            "close",
+            lua.create_function(|_, id: String| {
+                let payload = serde_json::json!({ "op": "set_open", "id": id, "open": false });
+                crate::emit_panel_op_json(payload.to_string());
+                Ok(())
+            })?,
+        )?;
+        panel_tbl.set(
+            "toggle",
+            lua.create_function(|_, id: String| {
+                let payload = serde_json::json!({ "op": "toggle", "id": id });
+                crate::emit_panel_op_json(payload.to_string());
+                Ok(())
+            })?,
+        )?;
+        panel_tbl.set(
+            "remove",
+            lua.create_function(|_, id: String| {
+                let payload = serde_json::json!({ "op": "remove", "id": id });
+                crate::emit_panel_op_json(payload.to_string());
+                Ok(())
+            })?,
+        )?;
+        let b_panel = self.bridge.clone();
+        panel_tbl.set(
+            "on_action",
+            lua.create_function(move |lua, (panel_id, cb): (String, Function)| {
+                let key = lua.create_registry_value(cb)?;
+                let mut b = b_panel.lock().unwrap();
+                let mod_id = b.call_context.mod_id.clone();
+                b.registry
+                    .panel_listeners
+                    .entry(panel_id)
+                    .or_default()
+                    .push((mod_id, key));
+                Ok(())
+            })?,
+        )?;
+        h.set("panel", panel_tbl)?;
         h.set(
             "inspect_entity",
             lua.create_function(|_, (id, label): (u32, Option<String>)| {
@@ -864,6 +928,40 @@ impl LuauRuntime {
     }
 
     /// Dispatches `horizon.on(event_name, ...)` listeners matching `filter`.
+    pub fn dispatch_panel_action(&self, panel_id: &str, payload: &serde_json::Value) -> Vec<PendingAction> {
+        let listeners = {
+            let b = self.bridge.lock().unwrap();
+            b.registry
+                .panel_listeners
+                .get(panel_id)
+                .into_iter()
+                .flatten()
+                .filter_map(|(mod_id, key)| {
+                    self.lua
+                        .registry_value::<Function>(key)
+                        .ok()
+                        .map(|f| (mod_id.clone(), f))
+                })
+                .collect::<Vec<_>>()
+        };
+        if listeners.is_empty() {
+            return Vec::new();
+        }
+        let Ok(arg) = crate::state::json_to_lua_value(&self.lua, payload) else {
+            return Vec::new();
+        };
+        for (mod_id, func) in listeners {
+            let _ = self.call_isolated(
+                &mod_id,
+                &format!("panel_action({panel_id})"),
+                func,
+                arg.clone(),
+            );
+        }
+        let mut b = self.bridge.lock().unwrap();
+        b.scheduler.take_actions()
+    }
+
     pub fn dispatch_event<A: mlua::IntoLuaMulti + Clone>(
         &self,
         event_name: &str,

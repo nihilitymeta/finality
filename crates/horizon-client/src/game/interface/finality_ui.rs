@@ -39,7 +39,7 @@ impl Game<'_> {
         let Some(ui) = self.ensure_finality_ui() else {
             return;
         };
-        if !ui.open {
+        if !ui.has_any_open() {
             if let Some(t) = self.finality_ui_crosshair_target() {
                 if let Some(ui) = self.finality_ui.as_mut() {
                     ui.open_target(t, true);
@@ -223,6 +223,26 @@ impl Game<'_> {
     }
 
     pub(super) fn finality_ui_sync(&mut self) {
+        let panel_ops = finality_ui::take_panel_ops();
+        if !panel_ops.is_empty() {
+            let mut opened_floating = false;
+            if let Some(ui) = self.ensure_finality_ui() {
+                let had_floating = ui.has_interactive_open();
+                for op in panel_ops {
+                    ui.panels.apply_op(op);
+                }
+                opened_floating = !had_floating && ui.has_interactive_open();
+                if opened_floating {
+                    ui.mouse_attached = true;
+                }
+            }
+            if opened_floating {
+                self.capture_no_warp(false);
+                if let Some(window) = &self.window {
+                    window.set_cursor_visible(true);
+                }
+            }
+        }
         for req in finality_ui::take_requests() {
             match req {
                 UiRequest::Open(target) => {
@@ -307,6 +327,29 @@ impl Game<'_> {
                     ),
                 }
             }
+        }
+        if !actions.panel_actions.is_empty() {
+            // Put ui back before executing commands that may mutate self.
+            let panel_actions = actions.panel_actions;
+            let has_open = ui.has_interactive_open();
+            self.finality_ui = Some(ui);
+            for pa in panel_actions {
+                if let Some(cmd) = &pa.command {
+                    let normalized = if cmd.starts_with('/') {
+                        cmd.clone()
+                    } else {
+                        format!("/{cmd}")
+                    };
+                    self.handle_chat_input(&normalized);
+                }
+                if let Ok(json) = serde_json::to_string(&pa) {
+                    crate::emit_panel_action_json(&json);
+                }
+            }
+            if !has_open && self.screen == Screen::Playing {
+                self.capture_no_warp(true);
+            }
+            return;
         }
         self.finality_ui = Some(ui);
     }

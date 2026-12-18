@@ -43,6 +43,36 @@ default_enabled = true
 static PACKAGES: OnceLock<Mutex<Vec<ScriptPackage>>> = OnceLock::new();
 static RUNTIME: OnceLock<Arc<Mutex<LuauRuntime>>> = OnceLock::new();
 static INSPECT_ENTITY_CB: OnceLock<fn(u32, String)> = OnceLock::new();
+static PANEL_OP_CB: OnceLock<fn(String)> = OnceLock::new();
+
+/// Registers a host-provided callback receiving JSON-serialized `PanelOp` payloads.
+pub fn set_panel_op_handler(cb: fn(String)) {
+    let _ = PANEL_OP_CB.set(cb);
+}
+
+/// Forwards a JSON-serialized `PanelOp` to the registered host UI handler, if any.
+pub fn emit_panel_op_json(json: String) {
+    if let Some(cb) = PANEL_OP_CB.get() {
+        cb(json);
+    }
+}
+
+/// Dispatches a JSON-serialized `PanelAction` from the host UI into registered Luau listeners.
+pub fn dispatch_panel_action_json(json: &str) {
+    let Ok(rt) = runtime() else {
+        return;
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(json) else {
+        return;
+    };
+    let panel_id = parsed.get("panel_id").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+    let Ok(rt) = rt.try_lock() else {
+        return;
+    };
+    let actions = rt.dispatch_panel_action(&panel_id, &parsed);
+    drop(rt);
+    let _ = actions;
+}
 
 /// Registers a host-provided callback allowing scripts (e.g. dev sticks) to open an entity inspector.
 pub fn set_inspect_entity_handler(cb: fn(u32, String)) {

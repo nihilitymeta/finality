@@ -15,7 +15,7 @@ Keep this table up to date whenever a Finality change edits a file outside `crat
 | `Cargo.toml` | Adds `crates/finality-lua` and `crates/finality-ui` as workspace members |
 | `Cargo.lock` | Lockfile entries for `finality-lua` (`mlua`, `luau0-src`, `zip`) and `finality-ui` (`egui`, `egui-winit`, etc.) |
 | `crates/horizon-mod-host/Cargo.toml` | Adds `finality-lua` dependency |
-| `crates/horizon-mod-host/src/lib.rs` | Re-exports `set_inspect_entity_handler` to bridge scripts to the UI without coupling the crates |
+| `crates/horizon-mod-host/src/lib.rs` | Re-exports `set_inspect_entity_handler`, `set_panel_op_handler`, and `dispatch_panel_action_json` to bridge scripts to the UI without coupling the crates |
 | `crates/horizon-mod-host/src/loading.rs` | Registers `finality_lua` as a built-in mod and calls `finality_lua::register_packages(...)` |
 | `crates/horizon-mod-package/src/content.rs` | Adds `horizon:mob`, `horizon:flying_mob`, `horizon:swimming_mob`, and `minecraft:dolphin` to `ENTITY_TEMPLATES` / `LIVING_TEMPLATES` |
 | `crates/horizon-mod-package/src/content/entity_type.rs` | Adds `blank_ai: bool`, `backing_template()`, and `is_blank_ai()` |
@@ -26,7 +26,7 @@ Keep this table up to date whenever a Finality change edits a file outside `crat
 | `crates/horizon-client-render/src/gfx.rs` | Adds `Renderer::render_with_overlay` and invokes the optional overlay callback on the final non-sRGB view before present |
 | `crates/horizon-client/Cargo.toml` | Adds `finality-ui` dependency |
 | `crates/horizon-client/assets/horizon/lang/en_us.json` | Adds translation string for `key.finality.ui_focus` |
-| `crates/horizon-client/src/lib.rs` | Exposes `request_inspect_entity` helper forwarding into `finality-ui` |
+| `crates/horizon-client/src/lib.rs` | Exposes `request_inspect_entity`, `push_panel_op_json`, `set_panel_action_handler`, and `emit_panel_action_json` forwarding into `finality-ui` |
 | `crates/horizon-client/src/game.rs` | Adds `finality_ui` field, window-event intercept, and `render_with_overlay` call |
 | `crates/horizon-client/src/game/interface/chat.rs` | Dispatches client-side `/inspect` command |
 | `crates/horizon-client/src/game/interface/finality_ui.rs` | Finality-owned `Game` glue for `/inspect`, NBT reads/edits, crosshair lookup, and cursor focus toggling |
@@ -36,7 +36,7 @@ Keep this table up to date whenever a Finality change edits a file outside `crat
 | `crates/horizon-client/src/mod_content/entity_sounds_tests.rs` | Adds `blank_ai: false` to two existing struct literals |
 | `crates/horizon-client/src/mobs.rs` | Tracks `BLANK_AI_TYPES` side table and clears `mob.ai.goals` / `mob.ai.targets` before `part_goals::attach` |
 | `crates/horizon-client/src/game/modding/mods/mod.rs` | Passes `t.backing_template().to_owned()` to `tracking::register_templates` |
-| `crates/horizon-game/src/lib.rs` | Registers `horizon_client::request_inspect_entity` with `horizon_mod_host::set_inspect_entity_handler` |
+| `crates/horizon-game/src/lib.rs` | Registers `request_inspect_entity` and JSON panel bridges between `horizon_client` and `horizon_mod_host` |
 
 New Finality-only paths (not present upstream):
 - `crates/finality-lua/`

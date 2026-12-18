@@ -37,3 +37,13 @@ mod build_identity;
 pub fn set_inspect_entity_handler(cb: fn(u32, String)) {
     finality_lua::set_inspect_entity_handler(cb);
 }
+
+/// Finality: registers the host callback receiving JSON-serialized `PanelOp` payloads from scripts.
+pub fn set_panel_op_handler(cb: fn(String)) {
+    finality_lua::set_panel_op_handler(cb);
+}
+
+/// Finality: dispatches a JSON-serialized `PanelAction` from the host UI into script listeners.
+pub fn dispatch_panel_action_json(json: &str) {
+    finality_lua::dispatch_panel_action_json(json);
+}

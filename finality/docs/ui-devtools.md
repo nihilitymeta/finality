@@ -33,3 +33,12 @@ See [`finality/examples/inspector_stick/`](../examples/inspector_stick/README.md
 
 - Keep `finality-ui` decoupled from `finality-lua`.
 - For multiplayer UIs, validate mutations server-side and pass snapshots/actions over Horizon's mod payload channel (`crates/horizon-mod-api/src/parts/payloads/`).
+
+## Generic declarative panel schema (`src/panels.rs`)
+
+Any Rust subsystem or headless scripting runtime (`finality-lua` via JSON callbacks wired once in `crates/horizon-game/src/lib.rs`) can declare floating windows or docked corner overlays without hardcoding mod concepts in `finality-ui`:
+
+- **Layouts:** `heading`, `text`, `separator`, `row`, `section` (collapsible), `stat_grid`, `button_grid`
+- **Widgets:** `button`, `checkbox`, `slider` (with `{value}` `command_template`), `number_input`, `text_input` (with `{value}` `command_template`), `progress_bar`, `table` (filterable with per-row action buttons)
+- **Docking:** `docked = "top_left" | "top_right" | "bottom_left" | "bottom_right"` for compact HUD overlays, or floating resizable windows when omitted.
+- **Example usage:** `horizon-parasite-mod` (`luau-port`, `scripts/finality/ui.lua`) defines 4 panels via `/finality ui [list|hud|tune|spawner|all]`: **Tracked Mobs**, **Live Watch HUD**, **Mob Tuning**, and **Test Spawner**.

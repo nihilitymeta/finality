@@ -55,3 +55,25 @@ pub fn request_inspect_entity(id: u32, label: String) {
         finality_ui::InspectTarget::Entity { id, label },
     ));
 }
+
+static PANEL_ACTION_CB: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+
+/// Finality: parses and enqueues a JSON-serialized `PanelOp` for the `egui` panel manager.
+pub fn push_panel_op_json(json: &str) {
+    match serde_json::from_str::<finality_ui::PanelOp>(json) {
+        Ok(op) => finality_ui::push_panel_op(op),
+        Err(err) => log::warn!("[finality_ui] invalid PanelOp JSON: {err}"),
+    }
+}
+
+/// Finality: registers a callback invoked with JSON-serialized `PanelAction` events.
+pub fn set_panel_action_handler(cb: fn(&str)) {
+    let _ = PANEL_ACTION_CB.set(cb);
+}
+
+/// Finality: forwards a `PanelAction` to the registered host callback (if any).
+pub fn emit_panel_action_json(json: &str) {
+    if let Some(cb) = PANEL_ACTION_CB.get() {
+        cb(json);
+    }
+}
