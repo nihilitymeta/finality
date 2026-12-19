@@ -161,9 +161,16 @@ impl LuauGoal {
                 mob_table.set("baby", baby)?;
                 mob_table.set("in_water", in_water)?;
                 mob_table.set("navigation_done", nav_done)?;
-                crate::navigation::install(scope, &mob_table, |cost, visit| {
-                    cx.reachable_area(cost, visit)
-                })?;
+                let eye_height = (eyes[1] - pos[1]) as f32;
+                crate::navigation::install(
+                    scope,
+                    &mob_table,
+                    |cost, visit| cx.reachable_area(cost, visit),
+                    |threat, eye_height, candidates| {
+                        cx.cover_visibility(threat, eye_height, candidates)
+                    },
+                    eye_height,
+                )?;
                 mob_table.set("data", data_table.clone())?;
                 mob_table.set("dimension", dimension.as_deref())?;
                 crate::perception::install(scope, &mob_table, crate::perception::Listener {

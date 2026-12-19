@@ -69,6 +69,16 @@ export type PositionPreferences = {
     away: vector?,
 }
 
+export type CoverCandidate = {
+    position: vector,
+    cost: number,
+    distance: number,
+    progress: number,
+    cover: boolean,
+    visible: boolean,
+    unknown: boolean,
+}
+
 export type ReachableArea = {
     count: number,
     truncated: boolean,
@@ -77,6 +87,12 @@ export type ReachableArea = {
     positions: (self: ReachableArea) -> { vector },
     best: (self: ReachableArea, options: PositionPreferences?) -> vector?,
     choose_weighted: (self: ReachableArea, draw: number, options: PositionPreferences?) -> vector?,
+    cover: (self: ReachableArea) -> { CoverCandidate }?,
+}
+
+export type ReachableAreaOptions = {
+    cover_from: vector?,
+    cover_limit: number?,
 }
 
 export type GroupNeighbors = {
@@ -122,7 +138,7 @@ export type GoalMob = Mob & {
     group_neighbors: (self: GoalMob, slot: string, range: number?) -> GroupNeighbors?,
     emit_signal: (self: GoalMob, kind: string, options: SignalOptions) -> boolean,
     signals: (self: GoalMob, kind: string?) -> { SocialSignal },
-    reachable_area: (self: GoalMob, max_cost: number) -> ReachableArea?,
+    reachable_area: (self: GoalMob, max_cost: number, options: ReachableAreaOptions?) -> ReachableArea?,
 }
 
 export type GoalDef = {

@@ -84,6 +84,17 @@ pub fn reachable(
 pub type Point = [i32; 3];
 pub type Vector = [f64; 3];
 
+/// One reachable cell shortlisted for a cover probe. `distance` is to the
+/// caller's last perceived threat and `progress` is straight-line distance
+/// from the search origin; neither reads live entities.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CoverCandidate {
+    pub point: Point,
+    pub cost: f32,
+    pub distance: f64,
+    pub progress: f64,
+}
+
 /// Preferences score the reachable node's block center (feet at integer Y).
 #[derive(Default)]
 pub struct Preferences {
@@ -102,6 +113,260 @@ fn difference(a: Vector, b: Vector) -> Vector {
 }
 fn length(v: Vector) -> f64 {
     v[0].hypot(v[1]).hypot(v[2])
+}
+
+/// Returns true when a block ID is opaque to Finality's coarse sight model.
+/// Air variants, water, glass and glass panes are transparent.
+pub fn is_sight_opaque(id: &str) -> bool {
+    !matches!(
+        id,
+        "minecraft:air"
+            | "minecraft:cave_air"
+            | "minecraft:void_air"
+            | "minecraft:water"
+            | "minecraft:glass"
+            | "minecraft:glass_pane"
+    )
+}
+
+/// Result of a voxel raycast hitting an opaque block.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VoxelHit {
+    pub block: Point,
+    pub position: Vector,
+    pub normal: [i32; 3],
+    pub distance: f64,
+}
+
+/// 3D Amanatides-Woo DDA from `from` to `to`. The caller supplies the opacity
+/// rule, keeping this usable without a world or entity lookup.
+pub fn raycast_voxels(
+    from: Vector,
+    to: Vector,
+    mut is_opaque: impl FnMut(i32, i32, i32) -> bool,
+) -> Option<VoxelHit> {
+    if !from.iter().chain(to.iter()).all(|c| c.is_finite()) {
+        return None;
+    }
+    let dir = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+    let max_dist = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+    if max_dist <= 1e-9 {
+        let block = [
+            from[0].floor() as i32,
+            from[1].floor() as i32,
+            from[2].floor() as i32,
+        ];
+        return is_opaque(block[0], block[1], block[2]).then_some(VoxelHit {
+            block,
+            position: from,
+            normal: [0, 0, 0],
+            distance: 0.0,
+        });
+    }
+    let inv_len = 1.0 / max_dist;
+    let ndir = [dir[0] * inv_len, dir[1] * inv_len, dir[2] * inv_len];
+
+    let mut voxel = [
+        from[0].floor() as i32,
+        from[1].floor() as i32,
+        from[2].floor() as i32,
+    ];
+    let end_voxel = [
+        to[0].floor() as i32,
+        to[1].floor() as i32,
+        to[2].floor() as i32,
+    ];
+
+    let mut step = [0i32; 3];
+    let mut t_max = [f64::INFINITY; 3];
+    let mut t_delta = [f64::INFINITY; 3];
+
+    for axis in 0..3 {
+        if ndir[axis] > 0.0 {
+            step[axis] = 1;
+            let next_boundary = (voxel[axis] + 1) as f64;
+            t_max[axis] = (next_boundary - from[axis]) / ndir[axis];
+            t_delta[axis] = 1.0 / ndir[axis];
+        } else if ndir[axis] < 0.0 {
+            step[axis] = -1;
+            let next_boundary = voxel[axis] as f64;
+            t_max[axis] = (next_boundary - from[axis]) / ndir[axis];
+            t_delta[axis] = -1.0 / ndir[axis];
+        }
+    }
+
+    let mut normal = [0, 0, 0];
+    let mut t = 0.0;
+    const MAX_STEPS: usize = 512;
+    for _ in 0..MAX_STEPS {
+        if is_opaque(voxel[0], voxel[1], voxel[2]) {
+            return Some(VoxelHit {
+                block: voxel,
+                position: [
+                    from[0] + ndir[0] * t,
+                    from[1] + ndir[1] * t,
+                    from[2] + ndir[2] * t,
+                ],
+                normal,
+                distance: t,
+            });
+        }
+        if voxel == end_voxel || t > max_dist {
+            break;
+        }
+        let axis = if t_max[0] <= t_max[1] && t_max[0] <= t_max[2] {
+            0
+        } else if t_max[1] <= t_max[2] {
+            1
+        } else {
+            2
+        };
+        t = t_max[axis];
+        if t > max_dist {
+            break;
+        }
+        voxel[axis] += step[axis];
+        t_max[axis] += t_delta[axis];
+        normal = [0, 0, 0];
+        normal[axis] = -step[axis];
+    }
+    None
+}
+
+/// Shortlist at most `limit` reachable cells for cover checks. The selection
+/// deliberately mixes cheap cells, far-from-threat cells, high-progress cells
+/// and cells that retreat from the threat, then enforces spatial separation
+/// where possible. It performs no world reads; the caller probes each result.
+pub fn cover_candidates(
+    nodes: &[(Point, f32)],
+    threat: Vector,
+    limit: usize,
+) -> Vec<CoverCandidate> {
+    let limit = limit.min(16);
+    if limit == 0 || nodes.len() <= 1 || !threat.iter().all(|v| v.is_finite()) {
+        return Vec::new();
+    }
+    let origin = nodes[0].0;
+    let origin_center = center(origin);
+    let origin_threat_distance = length(difference(origin_center, threat));
+    let mut all: Vec<(CoverCandidate, f64)> = Vec::with_capacity(nodes.len() - 1);
+    for &(point, cost) in &nodes[1..] {
+        if point == origin || !cost.is_finite() {
+            continue;
+        }
+        let at = center(point);
+        let distance = length(difference(at, threat));
+        all.push((
+            CoverCandidate {
+                point,
+                cost,
+                distance,
+                progress: length(difference(at, origin_center)),
+            },
+            distance - origin_threat_distance,
+        ));
+    }
+    if all.is_empty() {
+        return Vec::new();
+    }
+
+    let indices: Vec<usize> = (0..all.len()).collect();
+    let point_order = |a: usize, b: usize| all[a].0.point.cmp(&all[b].0.point);
+    let mut by_cost = indices.clone();
+    by_cost.sort_by(|&a, &b| {
+        all[a]
+            .0
+            .cost
+            .total_cmp(&all[b].0.cost)
+            .then_with(|| all[b].0.distance.total_cmp(&all[a].0.distance))
+            .then_with(|| point_order(a, b))
+    });
+    let mut by_distance = indices.clone();
+    by_distance.sort_by(|&a, &b| {
+        all[b]
+            .0
+            .distance
+            .total_cmp(&all[a].0.distance)
+            .then_with(|| all[a].0.cost.total_cmp(&all[b].0.cost))
+            .then_with(|| point_order(a, b))
+    });
+    let mut by_progress = indices.clone();
+    by_progress.sort_by(|&a, &b| {
+        all[b]
+            .0
+            .progress
+            .total_cmp(&all[a].0.progress)
+            .then_with(|| all[a].0.cost.total_cmp(&all[b].0.cost))
+            .then_with(|| point_order(a, b))
+    });
+    let mut by_retreat = indices;
+    by_retreat.sort_by(|&a, &b| {
+        all[b]
+            .1
+            .total_cmp(&all[a].1)
+            .then_with(|| all[a].0.cost.total_cmp(&all[b].0.cost))
+            .then_with(|| point_order(a, b))
+    });
+
+    let lists = [&by_cost, &by_distance, &by_progress, &by_retreat];
+    let mut used = vec![false; all.len()];
+    let mut selected = Vec::with_capacity(limit);
+    let separated = |index: usize, selected: &[usize]| {
+        let at = center(all[index].0.point);
+        selected
+            .iter()
+            .all(|&other| length(difference(at, center(all[other].0.point))) >= 2.0)
+    };
+
+    // Round-robin across criteria keeps the shortlist useful in an open field,
+    // at a wall, and near a gate. If the area is too small for separation, a
+    // second pass fills the remaining slots without the spacing constraint.
+    'outer: for _ in 0..limit {
+        let mut picked = false;
+        for list in lists {
+            if let Some(&index) = list
+                .iter()
+                .find(|&&index| !used[index] && separated(index, &selected))
+            {
+                used[index] = true;
+                selected.push(index);
+                picked = true;
+                if selected.len() == limit {
+                    break 'outer;
+                }
+            }
+        }
+        if !picked {
+            break;
+        }
+    }
+    if selected.len() < limit {
+        'fill: for _ in 0..limit {
+            let mut picked = false;
+            for list in lists {
+                if let Some(&index) = list.iter().find(|&&index| !used[index]) {
+                    used[index] = true;
+                    selected.push(index);
+                    picked = true;
+                    if selected.len() == limit {
+                        break 'fill;
+                    }
+                }
+            }
+            if !picked {
+                break;
+            }
+        }
+    }
+
+    selected.sort_by(|&a, &b| {
+        all[a]
+            .0
+            .cost
+            .total_cmp(&all[b].0.cost)
+            .then_with(|| point_order(a, b))
+    });
+    selected.into_iter().map(|index| all[index].0).collect()
 }
 
 impl Preferences {
@@ -222,5 +487,48 @@ mod tests {
         assert_eq!(prefs.choose(&nodes, Some(0.1)), Some([0, -1, 0]));
         prefs.min_cost = 2.;
         assert_eq!(prefs.choose(&nodes, None), None);
+    }
+    #[test]
+    fn voxel_raycast_and_coarse_opacity_match_the_sight_model() {
+        assert!(is_sight_opaque("minecraft:stone"));
+        assert!(!is_sight_opaque("minecraft:glass"));
+        let hit = raycast_voxels([0.5, 0.5, 0.5], [3.5, 0.5, 0.5], |x, _, _| x == 2).unwrap();
+        assert_eq!(hit.block, [2, 0, 0]);
+        assert_eq!(hit.normal, [-1, 0, 0]);
+        assert_eq!(hit.position, [2.0, 0.5, 0.5]);
+        assert_eq!(hit.distance, 1.5);
+    }
+    #[test]
+    fn cover_shortlist_is_bounded_diverse_and_deterministic() {
+        let mut nodes = vec![([0, 0, 0], 0.)];
+        for x in -3..=3 {
+            for z in -2..=2 {
+                if (x, z) != (0, 0) {
+                    let cost = ((x * x + z * z) as f32).sqrt();
+                    nodes.push(([x, 0, z], cost));
+                }
+            }
+        }
+        let threat = [5., 0., 0.];
+        let picked = cover_candidates(&nodes, threat, 8);
+        assert_eq!(picked.len(), 8);
+        assert!(picked.iter().all(|c| c.point != [0, 0, 0]));
+        assert!(picked.iter().any(|c| c.cost == 1.0));
+        assert!(picked.iter().any(|c| c.point[0] == -3 && c.distance >= 7.5));
+        assert_eq!(picked, cover_candidates(&nodes, threat, 8));
+        assert_eq!(cover_candidates(&nodes, threat, 1).len(), 1);
+        assert!(cover_candidates(&nodes[..1], threat, 8).is_empty());
+    }
+    #[test]
+    fn cover_shortlist_keeps_a_corridor_endpoint() {
+        let nodes = [
+            ([0, 0, 0], 0.),
+            ([1, 0, 0], 1.),
+            ([2, 0, 0], 2.),
+            ([3, 0, 0], 3.),
+        ];
+        let picked = cover_candidates(&nodes, [10., 0., 0.], 8);
+        assert_eq!(picked.len(), 3);
+        assert!(picked.iter().any(|candidate| candidate.point == [3, 0, 0]));
     }
 }

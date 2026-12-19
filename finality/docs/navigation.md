@@ -1,6 +1,6 @@
 # Local navigation queries
 
-`finality-nav` searches directed, weighted edges supplied by Horizon. `Finder` owns the temporary native node IDs. The search returns settled nodes in increasing travel cost, then the adapter converts those IDs to block coordinates before dropping the finder. The Luau userdata owns only the result; it cannot read the world again. See [the scripting guide](scripting.md#reachable-destinations) for the API.
+`finality-nav` searches directed, weighted edges supplied by Horizon. `Finder` owns the temporary native node IDs. The search returns settled nodes in increasing travel cost, then the adapter converts those IDs to block coordinates before dropping the finder. The Luau userdata owns only the result; it cannot read the world again. A cover query reuses that same node set, shortlists a bounded subset in `finality-nav`, and lets the goal backend raycast each candidate once before the userdata is returned. Unknown or unloaded cells stay distinct from confirmed cover. See [the scripting guide](scripting.md#reachable-destinations) for the API.
 
 The engine still uses its existing A* search when a script submits a movement command. This first milestone does not cache across mobs or ticks. Shared fields will require reverse edges (a drop can be one-way), compatible movement profiles and invalidation when blocks change.
 
@@ -23,7 +23,7 @@ nav cargo test --locked -p horizon-client-lib --lib finality_reachable_area -- -
 nav cargo test --locked -p horizon-client --lib finality_luau_goal -- --ignored
 ```
 
-The first resource test builds a stone step and a wall in a test world and compares walking with flying. The second loads a temporary Luau goal in Horizon's integrated server fixture and checks the native path selected for a cow. Neither opens a window or touches a saved world.
+The first resource test builds a stone step and a wall in a test world and compares walking with flying. The second loads a temporary Luau goal in Horizon's integrated server fixture and checks the native path selected for a cow. It also probes the wall's cover evidence and rejects the unreachable far side. Separate cover tests exercise open ground, a wall and gate, glass, unloaded chunks, and a Luau goal navigating to a reachable occluded cell. None of them opens a window or touches a saved world.
 
 ## Group benchmark
 
@@ -46,6 +46,19 @@ Reference run: Ryzen 7 7800X3D, Rust 1.100.1, rootless Podman, prepared 26.3 res
 | Weighted wander, cost 12, gate | 0.182 | 2.053 | 10.336 | 20.728 | 20.794 |
 
 The fixture places stationary cows across a 10×10 grid on a 64×64 stone floor. It times sequential goal callbacks and path creation, clearing prior paths before timing. Pursuit uses independent A* searches to the same point 5–14 blocks east. All 4,100 requests in the 100-mob gate case produced paths reaching the target tolerance; sealing the gate produced 4,100 partial paths. The test checks generated paths for wall crossings. It does not simulate physical arrivals, crowd collisions, moving targets, normal world ticks or a populated server's entity snapshots.
+
+### Cover query load
+
+Run the same gate fixture with 100 and 500 stationary cows. Each animal does one
+reachable scan and at most eight cover rays:
+
+```sh
+nav cargo test --locked --profile fast -p horizon-client --lib finality_cover_load -- --ignored --nocapture
+```
+
+`NAV,gate,cover8,...` rows include the actual ray count, confirmed-cover count
+and truncated-scan count. This measures the Rust scan/shortlist/ray path, not
+movement or a full server tick.
 
 On flat terrain the native scan alone took 7.25 ms for 100 cost-7 searches (141 nodes each), 20.72 ms at cost 12 (409 nodes each), and 54.29 ms at cost 24 (all 100 searches truncated at 1,024 nodes). Larger budgets can exhaust a 50 ms tick before scoring or movement.
 

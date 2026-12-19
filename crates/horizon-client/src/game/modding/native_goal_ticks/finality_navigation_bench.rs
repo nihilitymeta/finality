@@ -233,3 +233,100 @@ fn finality_navigation_groups() {
         }
     });
 }
+
+#[test]
+#[ignore = "manual timing benchmark; requires prepared 26.3 data"]
+fn finality_cover_load() {
+    println!("NAV,terrain,case,mobs,samples,mean_ms,p50_ms,p95_ms,max_ms,detail");
+    with_game(|game| {
+        let stone = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:stone")
+            .unwrap();
+        for x in 0..4 {
+            for z in 0..4 {
+                game.world
+                    .chunks
+                    .insert((x, z), Arc::new(horizon_client::chunk::Chunk::empty(x, z)));
+            }
+        }
+        for x in 0..64 {
+            for z in 0..64 {
+                game.world.set(x, 64, z, stone).unwrap();
+            }
+        }
+        for z in 0..64 {
+            if z != 31 {
+                for y in 65..=68 {
+                    game.world.set(35, y, z, stone).unwrap();
+                    game.world
+                        .path_type_block_updated(horizon_core::position::BlockPos::new(35, y, z));
+                }
+            }
+        }
+        let kind = game.res.mob_types().get("minecraft:cow").unwrap().clone();
+        let mut herd: Vec<_> = (0..500)
+            .map(|i| {
+                let slot = (37 * i + 44) % 500;
+                let pos = Vec3::new(
+                    24.5 + f64::from(slot % 10),
+                    65.0,
+                    1.5 + f64::from(slot / 10),
+                );
+                let mut cow = Mob::new(9000 + i, kind.clone(), pos, 0.0);
+                cow.on_ground = true;
+                cow
+            })
+            .collect();
+        let world = game.mob_world_base(&[]);
+        let threat = [40.5, 66.2, 31.5];
+        for count in [100, 500] {
+            let mut times = Vec::new();
+            let mut stats = None;
+            for sample in 0..16 {
+                let mut rays = 0;
+                let mut covered = 0;
+                let mut truncated = 0;
+                let start = Instant::now();
+                for mob in &mut herd[..count] {
+                    let mut nodes = Vec::new();
+                    let limited = mob
+                        .reachable_area(&world, 12.0, &mut |p, c| nodes.push((p, c)))
+                        .unwrap();
+                    let candidates = finality_nav::cover_candidates(&nodes, threat, 8);
+                    let points: Vec<_> =
+                        candidates.iter().map(|candidate| candidate.point).collect();
+                    let cx = GoalCx {
+                        m: &mut *mob,
+                        w: &world,
+                        host: game,
+                    };
+                    let statuses = cx.cover_visibility(threat, 1.2, &points).unwrap();
+                    rays += points.len();
+                    covered += statuses
+                        .iter()
+                        .filter(|status| **status == Some(true))
+                        .count();
+                    truncated += usize::from(limited);
+                }
+                let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+                let current = (rays, covered, truncated);
+                assert_eq!(*stats.get_or_insert(current), current);
+                if sample >= 5 {
+                    times.push(elapsed);
+                }
+            }
+            let (rays, covered, truncated) = stats.unwrap();
+            assert!(rays > 0 && covered > 0);
+            report(
+                "gate",
+                "cover8",
+                count,
+                times,
+                &format!("rays={rays} covered={covered} truncated={truncated}"),
+            );
+        }
+    });
+}

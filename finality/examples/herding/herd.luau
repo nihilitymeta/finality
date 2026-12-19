@@ -43,14 +43,33 @@ function Herd.decide(state, now, position, observations, profile)
         state.lastCenter, state.lastContact, state.returning = nil, nil, nil
     end
 
-    -- A witness can raise vigilance without revealing an unseen predator.
-    -- Re-reading the same report never extends its original deadline.
-    if alarm then
+    -- A witness or a memory can raise vigilance without revealing an unseen
+    -- predator. Deadlines come from the original observation tick, so reading
+    -- the same snapshot again cannot keep the animal alert forever.
+    local alert_signal = observations.alert
+    if type(alert_signal) == "number" then
+        alarm = alarm or {tick = alert_signal}
+    elseif type(alert_signal) == "table" then
+        local tick = alert_signal.tick or now
+        if not alarm or tick > alarm.tick then alarm = {tick = tick} end
+    end
+    if alarm and alarm.tick <= now and now - alarm.tick < profile.alertTicks then
         state.alertUntil = math.max(state.alertUntil or 0, alarm.tick + profile.alertTicks)
     end
-    if observations.threat then
-        state.alertUntil = now + profile.alertTicks
-        return "flee", {away = observations.threat, min_cost = 3}
+
+    -- A threat is normally a live, firsthand vector. A memory adapter may pass
+    -- {position=..., tick=...}; its old tick must not refresh the alert deadline.
+    local threat = observations.threat
+    local threat_tick = now
+    if type(threat) == "table" and threat.position then
+        threat_tick = threat.tick or now
+        threat = threat.position
+    end
+    if threat then
+        if threat_tick <= now and now - threat_tick < profile.alertTicks then
+            state.alertUntil = math.max(state.alertUntil or 0, threat_tick + profile.alertTicks)
+        end
+        return "flee", {away = threat, min_cost = 3}
     end
     local alert = now < (state.alertUntil or 0)
     local anchor = state.lastCenter and recall(state.lastCenter)
@@ -76,6 +95,21 @@ function Herd.decide(state, now, position, observations, profile)
         return "follow", {direction = heading, min_cost = 2}
     end
     return "graze", {min_cost = 2}
+end
+
+-- Choose the cheapest confirmed cover candidate from a reachable area.
+-- Returns the position and the full evidence record, or nil when no cover is
+-- known. Unknown/unloaded cells are deliberately not treated as cover.
+function Herd.cover_target(area)
+    if not area then return nil end
+    local best
+    for _, candidate in ipairs(area:cover() or {}) do
+        if candidate.cover and (not best or candidate.cost < best.cost) then
+            best = candidate
+        end
+    end
+    if best then return best.position, best end
+    return nil
 end
 
 return Herd

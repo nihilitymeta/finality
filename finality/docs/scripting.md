@@ -24,8 +24,8 @@ It stays **headless** (no `egui`, `wgpu`, or `winit` dependency). For the UI/dev
 | `src/lib.rs` | Built-in manifest (`MANIFEST_TOML`), `FinalityLua` `Hooks`, `LuauEntityPart`, `/ai_reload`, action/dirty-state flushing, optional `inspect_entity` callback |
 | `src/runtime.rs` | `LuauRuntime`, sandboxing, `require` alias resolution (`@modkit`, `@<mod_id>/<path>`), `modkit` & `horizon` globals, `AiRegistry`, `call_isolated`, reload |
 | `src/goals.rs` | `LuauGoal` implementing `mod_api::Goal`, `mob` proxy (`data`, `jump`, `look_at`, `navigate_to`, `delta_movement`, senses, raycasting) |
-| `src/navigation.rs` | Goal-only reachability snapshots and destination scoring through `finality-nav` |
-| `src/world_api.rs` | `WorldView` / `SnapshotWorldView`, `surface_height_at` (world-space Y from `Heightmap::MotionBlocking`), 3D Amanatides-Woo DDA `raycast_blocks` & `has_line_of_sight` |
+| `src/navigation.rs` | Goal-only reachability snapshots, bounded cover candidate shortlist and destination scoring through `finality-nav` |
+| `src/world_api.rs` | `WorldView` / `SnapshotWorldView`, `surface_height_at` (world-space Y from `Heightmap::MotionBlocking`), `raycast_blocks` & `has_line_of_sight` over `finality-nav`'s shared DDA |
 | `src/state.rs` | `EntityAiState` (`Wire`) and `AI_STATE_ATTACHMENT` (`finality_lua:state`) with native nested NBT <-> JSON <-> Luau conversion |
 | `src/scripts.rs` | Script discovery/loading from mod folders and `.hmod` archives, FNV-1a bundle fingerprinting |
 | `src/scheduler.rs` | Persistent `game_time`, `horizon.after(ticks, fn)`, end-of-tick `PendingAction` queue |
@@ -62,6 +62,45 @@ end
 - `area:best(options?)` returns the highest scoring destination, breaking ties in travel-cost order. `area:choose_weighted(draw, options?)` samples proportionally using a draw in `[0,1)`. Both exclude the start and return `nil` if no candidate qualifies.
 - `min_cost` filters out shorter trips. `direction` is a preferred 3D heading; `toward` and `away` are world positions. Each preference multiplies the score by a factor from 0.05 to 1 based on heading alignment or straight-line distance. All preferences are optional. For custom scoring, iterate `positions()` instead.
 - Queries describe loaded terrain, including locations outside sight. Apply `mob:has_line_of_sight()` separately if required. A snapshot can go stale after terrain changes; it does not reserve tiles or guarantee that a subsequent movement command will arrive.
+
+### Cover candidates
+
+Pass a last perceived threat position to the same scan to shortlist reachable
+cover without another path search:
+
+```lua
+local area = mob:reachable_area(7, {
+    cover_from = last_threat_position, -- where it was last seen/heard, not a live lookup
+    cover_limit = 8, -- optional, 1..16
+})
+if not area then return end
+for _, candidate in ipairs(area:cover() or {}) do
+    if candidate.cover then
+        -- candidate.position is reachable; candidate.cost is its path cost.
+        -- candidate.distance is to the supplied threat point and
+        -- candidate.progress is straight-line distance from the search origin.
+        mob:navigate_to(candidate.position, 0.9)
+        break
+    end
+end
+```
+
+When `cover_from` is present, the query selects up to `cover_limit` diverse
+cells from the same reachable snapshot, then performs at most one ray per cell
+from candidate eye height.
+Rays are capped at 128 blocks and use the sight opacity rules (glass and water
+are transparent). Each result has `position`, `cost`, `distance`, `progress`,
+and exactly one of `cover`, `visible` or `unknown`:
+
+- `cover`: an opaque block blocks the line to the supplied point.
+- `visible`: the line is clear through loaded terrain.
+- `unknown`: the line enters an unloaded chunk or the query is unavailable.
+  Unknown is never treated as confirmed cover.
+
+`area:cover()` returns `nil` when `cover_from` was not supplied, and an empty
+table when the scan found no candidates. The query never reads a live entity
+position; pass a position the animal actually perceived. Unreachable refuges
+are absent because candidates come only from the reachable snapshot.
 
 ## Persistence & runtime quirks
 

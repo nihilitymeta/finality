@@ -236,6 +236,19 @@ impl<'a> GoalContext<'a> {
     pub fn reachable_area(&self, cost: f32, visit: &mut dyn FnMut([i32; 3], f32)) -> Option<bool> {
         self.inner.reachable_area(cost, visit)
     }
+    /// Finality: classify bounded cover rays from candidate eye positions to a
+    /// caller-supplied last perceived threat. Inner `Some(true)` means occluded,
+    /// `Some(false)` clear, and `None` unknown/unloaded. Outer `None` means the
+    /// query is unavailable.
+    #[doc(hidden)]
+    pub fn cover_visibility(
+        &self,
+        threat: [f64; 3],
+        eye_height: f32,
+        candidates: &[[i32; 3]],
+    ) -> Option<Vec<Option<bool>>> {
+        self.inner.cover_visibility(threat, eye_height, candidates)
+    }
     /// The mob's own random (`mob.getRandom()`): the stream vanilla's goals
     /// draw from, so a mod's draws keep the mob's stream in shape.
     pub fn random(&mut self) -> &mut LegacyRandom {
@@ -310,6 +323,18 @@ impl<'a> GoalContext<'a> {
 #[doc(hidden)]
 pub trait GoalCxBackend {
     fn reachable_area(&self, _cost: f32, _visit: &mut dyn FnMut([i32; 3], f32)) -> Option<bool> {
+        None
+    }
+    /// Finality: classify bounded cover rays from candidate eye positions to a
+    /// caller-supplied last perceived threat. Inner `Some(true)` means occluded,
+    /// `Some(false)` clear, and `None` unknown/unloaded. Outer `None` means the
+    /// query is unavailable.
+    fn cover_visibility(
+        &self,
+        _threat: [f64; 3],
+        _eye_height: f32,
+        _candidates: &[[i32; 3]],
+    ) -> Option<Vec<Option<bool>>> {
         None
     }
     /// `GoalContext::host`.

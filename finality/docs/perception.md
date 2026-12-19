@@ -85,6 +85,14 @@ for queries. Distance and obstacles are evaluated when queried. Sample once
 per decision and reuse the result; each matching in-range event can require
 a block raycast. Store longer memories explicitly in `mob.data`.
 
+For a bounded example that keeps disturbances, firsthand sightings and
+secondhand reports distinct, see
+[`memory.luau`](../examples/herding/README.md#stimulus-memory-and-habituation).
+It deduplicates re-readable sound snapshots, decays confidence from the
+original event tick, habituates repeated harmless noises, and only lets direct
+sight or pain produce a threat position. Its state uses plain coordinates and
+is covered by the entity NBT round-trip test.
+
 ## Populated sensory benchmark
 
 Using the [prepared 26.3 environment](navigation.md), run:

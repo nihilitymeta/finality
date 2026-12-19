@@ -385,6 +385,57 @@ impl GoalCxBackend for GoalCx<'_, '_> {
         self.m.reachable_area(self.w, cost, visit)
     }
 
+    fn cover_visibility(
+        &self,
+        threat: [f64; 3],
+        eye_height: f32,
+        candidates: &[[i32; 3]],
+    ) -> Option<Vec<Option<bool>>> {
+        if !threat.iter().all(|v| v.is_finite())
+            || !eye_height.is_finite()
+            || eye_height < 0.0
+            || candidates.len() > 16
+        {
+            return None;
+        }
+        let mut result = Vec::with_capacity(candidates.len());
+        for &[x, y, z] in candidates {
+            let origin = [
+                f64::from(x) + 0.5,
+                f64::from(y) + f64::from(eye_height),
+                f64::from(z) + 0.5,
+            ];
+            // The DDA helper has a 512-step budget. Keep rays short enough
+            // that a truncated walk can never be mistaken for clear sight.
+            let distance = (0..3)
+                .map(|axis| (origin[axis] - threat[axis]).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            if distance > 128.0 {
+                result.push(None);
+                continue;
+            }
+            let mut unknown = false;
+            let hit = finality_nav::raycast_voxels(origin, threat, |bx, by, bz| {
+                if !self.w.world.loaded(bx, bz) {
+                    unknown = true;
+                    return false;
+                }
+                if by < self.w.world.bottom_y() || by >= self.w.world.top_y() {
+                    return false;
+                }
+                let id = self.w.block_name(bx, by, bz);
+                finality_nav::is_sight_opaque(id)
+            });
+            result.push(match hit {
+                Some(_) if !unknown => Some(true),
+                None if !unknown => Some(false),
+                _ => None,
+            });
+        }
+        Some(result)
+    }
+
     fn host(&self) -> &dyn Host {
         self
     }

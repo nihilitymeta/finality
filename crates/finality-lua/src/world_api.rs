@@ -63,15 +63,7 @@ pub trait WorldView {
 
 /// Shared opacity check used by both live `LevelRef` raycasts and snapshot views.
 pub fn is_opaque_block_id(id: &str) -> bool {
-    !matches!(
-        id,
-        "minecraft:air"
-            | "minecraft:cave_air"
-            | "minecraft:void_air"
-            | "minecraft:water"
-            | "minecraft:glass"
-            | "minecraft:glass_pane"
-    )
+    finality_nav::is_sight_opaque(id)
 }
 
 /// Empty world view used when no level snapshot is active.
@@ -282,92 +274,14 @@ pub fn collect_all_entities(host: &dyn Host, level: LevelRef) -> Vec<NearbyEntit
 pub fn raycast_blocks(
     from: [f64; 3],
     to: [f64; 3],
-    mut is_opaque: impl FnMut(i32, i32, i32) -> bool,
+    is_opaque: impl FnMut(i32, i32, i32) -> bool,
 ) -> Option<RaycastHit> {
-    if !from.iter().chain(to.iter()).all(|c| c.is_finite()) {
-        return None;
-    }
-    let dir = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
-    let max_dist = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
-    if max_dist <= 1e-9 {
-        let bx = from[0].floor() as i32;
-        let by = from[1].floor() as i32;
-        let bz = from[2].floor() as i32;
-        return is_opaque(bx, by, bz).then_some(RaycastHit {
-            block: [bx, by, bz],
-            position: from,
-            normal: [0, 0, 0],
-            distance: 0.0,
-        });
-    }
-    let inv_len = 1.0 / max_dist;
-    let ndir = [dir[0] * inv_len, dir[1] * inv_len, dir[2] * inv_len];
-
-    let mut voxel = [
-        from[0].floor() as i32,
-        from[1].floor() as i32,
-        from[2].floor() as i32,
-    ];
-    let end_voxel = [
-        to[0].floor() as i32,
-        to[1].floor() as i32,
-        to[2].floor() as i32,
-    ];
-
-    let mut step = [0i32; 3];
-    let mut t_max = [f64::INFINITY; 3];
-    let mut t_delta = [f64::INFINITY; 3];
-
-    for axis in 0..3 {
-        if ndir[axis] > 0.0 {
-            step[axis] = 1;
-            let next_boundary = (voxel[axis] + 1) as f64;
-            t_max[axis] = (next_boundary - from[axis]) / ndir[axis];
-            t_delta[axis] = 1.0 / ndir[axis];
-        } else if ndir[axis] < 0.0 {
-            step[axis] = -1;
-            let next_boundary = voxel[axis] as f64;
-            t_max[axis] = (next_boundary - from[axis]) / ndir[axis];
-            t_delta[axis] = -1.0 / ndir[axis];
-        }
-    }
-
-    let mut normal = [0i32; 3];
-    let mut t = 0.0;
-    const MAX_STEPS: usize = 512;
-    for _ in 0..MAX_STEPS {
-        if is_opaque(voxel[0], voxel[1], voxel[2]) {
-            return Some(RaycastHit {
-                block: voxel,
-                position: [
-                    from[0] + ndir[0] * t,
-                    from[1] + ndir[1] * t,
-                    from[2] + ndir[2] * t,
-                ],
-                normal,
-                distance: t,
-            });
-        }
-        if voxel == end_voxel || t > max_dist {
-            break;
-        }
-        let axis = if t_max[0] <= t_max[1] && t_max[0] <= t_max[2] {
-            0
-        } else if t_max[1] <= t_max[2] {
-            1
-        } else {
-            2
-        };
-        t = t_max[axis];
-        if t > max_dist {
-            break;
-        }
-        voxel[axis] += step[axis];
-        t_max[axis] += t_delta[axis];
-        normal = [0, 0, 0];
-        normal[axis] = -step[axis];
-    }
-    None
+    finality_nav::raycast_voxels(from, to, is_opaque).map(|hit| RaycastHit {
+        block: hit.block,
+        position: hit.position,
+        normal: hit.normal,
+        distance: hit.distance,
+    })
 }
 
 /// Returns `true` when the segment from `from` to `to` intersects no opaque block.

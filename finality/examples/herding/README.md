@@ -39,6 +39,108 @@ hears the victim. Retain the original tick and expire old entries. A second-hand
 report causes vigilance or regrouping; it gives no knowledge of the attacker.
 Only set `threat` when this animal has its own evidence of the threat's position.
 
+## Stimulus memory and habituation
+
+`memory.luau` is the companion helper for evidence that outlives one query.
+Keep its state under `mob.data`; it stores plain coordinates, dimensions and
+original ticks, so it survives the normal entity-state NBT round trip. It never
+queries the world or emits a signal.
+
+```lua
+local Memory = require("@my_mod/memory")
+mob.data.stimulusMemory = mob.data.stimulusMemory or Memory.new()
+local memory = mob.data.stimulusMemory
+local now = horizon.ticks()
+
+-- One sample per decision. heard() gives a disturbance location, not an
+-- attacker ID, so do not attach a source to this observation.
+for _, sound in ipairs(mob:heard(nil, 1.0)) do
+    Memory.observe(memory, now, {
+        sense = "hearing", kind = sound.kind, tick = sound.tick,
+        position = sound.position, dimension = mob.dimension,
+        strength = sound.strength,
+    })
+end
+
+-- A social signal is secondhand. Its position is the caller's position.
+for _, call in ipairs(mob:signals("alarm")) do
+    Memory.observe(memory, now, {
+        sense = "report", kind = call.kind, tick = call.tick,
+        position = call.position, dimension = mob.dimension,
+        strength = call.strength, source = call.source,
+    })
+end
+```
+
+For sight, pass a candidate your mod already chose, and set `danger` only when
+your threat logic confirms it. `source` must be a stable `social_id`, not
+`mob.id`. A pain observation can use `sense="pain"`; pain and confirmed danger
+reset novelty to one.
+
+`Memory.observe` returns `record, is_new, status`. Status is `new`, `incident`,
+`coalesced`, `duplicate`, `stale` or `invalid`. Re-reading a ten-tick sound
+snapshot returns `duplicate`/`stale` and does not refresh the memory. Use only
+`new`/`incident` when deciding whether to start a new alarm, and still apply
+your own once-per-incident guard rather than rebroadcasting every observation.
+
+`Memory.recall(state, now, filter)` returns fresh records with lazy
+`confidence`, `salience`, `age` and a reconstructed vector `position`. Filters
+include `dimension`, `sense`, `channel`, `kind`, `source`, `direct`, `danger`,
+`min_confidence` and `min_salience`. Channels are `disturbance`, `sighting`,
+`report` and `pain`; reports always have `direct=false`.
+
+`Memory.assess(state, now, {dimension=...})` maps memory to herd inputs:
+`interest` comes from disturbances, `threat` only from direct sight/pain, and
+`alert` is a table containing the strongest record's original `tick`. Pass
+them without replacing the original tick:
+
+```lua
+local a = Memory.assess(memory, now, {dimension = mob.dimension})
+local input = {peers = seen, interest = a.interest, alert = a.alert}
+if a.threat then
+    input.threat = {position = a.threat, tick = a.threat_tick}
+end
+local mode, prefs = Herd.decide(mob.data.herd, now, mob.position, input, profile)
+```
+
+The defaults keep eight records. Keys use dimension, sense, kind and either a
+known social ID or a four-block coarse location. Confidence halves every 40
+ticks from the original event tick; records below 0.05 confidence or beyond the
+capacity are evicted weakest-first. Harmless repeated incidents reduce novelty,
+while quiet recovers it (`recoveryTicks=120`, `habituationStep=0.25`). A
+report's position is never promoted to a threat position. Use
+`Memory.new({...})` to tune the plain-data configuration.
+
+The memory and integration transitions are tested with:
+
+```sh
+cargo test -p finality-lua --test smoke stimulus_memory_dedupes_habituates_and_round_trips
+```
+
+## Escaping to cover
+
+When `Herd.decide` returns `flee`, use the same reachable scan to look for an
+occluded cell instead of running in a straight line. `cover_from` must be the
+last perceived threat position, such as `a.threat` from `Memory.assess`, not a
+live entity lookup:
+
+```lua
+local area = mob:reachable_area(7, {cover_from = a.threat, cover_limit = 8})
+local target = Herd.cover_target(area)
+if target then
+    mob:navigate_to(target, 1.0)
+    return
+end
+-- No confirmed cover: fall back to the flee preference or another escape.
+```
+
+`Herd.cover_target(area)` returns the cheapest confirmed cover position and its
+evidence record, or `nil` when none is known. Candidates come only from the
+reachable snapshot, so an occluded refuge beyond a wall or outside the travel
+budget is not considered. `unknown` means the ray crossed unloaded terrain and
+is not confirmed cover. The scan happens once; reuse `area` for any other
+destination scoring in the same callback.
+
 ## Goal integration
 
 This adapter considers visible herd members and their most recent calls.
@@ -119,3 +221,5 @@ and independent companions. Change the herd ID only after an explicit decision
 to leave or join. Loss of sensory contact alone can just mean an unloaded chunk.
 
 The example's transitions are tested with `cargo test -p finality-lua --test smoke herd_example`.
+The stimulus-memory and save/load checks use the
+`stimulus_memory_dedupes_habituates_and_round_trips` test in the same file.

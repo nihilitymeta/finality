@@ -2708,6 +2708,7 @@ dependencies = [
  "chrono",
  "crc32fast",
  "finality-lua",
+ "finality-nav",
  "finality-ui",
  "flate2",
  "fs4",

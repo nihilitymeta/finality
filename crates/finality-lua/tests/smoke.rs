@@ -2,7 +2,8 @@ use finality_lua::{
     CommandSpec, EntityAiState, LuauRuntime, ScriptPackage, WorldView, has_line_of_sight,
     load_bundle, raycast_blocks,
 };
-use mlua::Value;
+use finality_lua::state::{lua_table_to_state, state_to_lua_table};
+use mlua::{Function, Table, Value};
 use mod_api::{CommandArgument, CommandArgumentValue, CommandInvocation, DimensionKey};
 use std::collections::HashMap;
 use std::fs;
@@ -63,6 +64,253 @@ horizon.log("herd ok")
     }])
     .unwrap();
     assert_eq!(rt.bridge().lock().unwrap().logs, ["herd ok"]);
+}
+
+#[test]
+fn stimulus_memory_dedupes_habituates_and_round_trips() {
+    let dir = tempdir().unwrap();
+    write_script(
+        dir.path(),
+        "scripts/herd.luau",
+        include_str!("../../../finality/examples/herding/herd.luau"),
+    );
+    write_script(
+        dir.path(),
+        "scripts/memory.luau",
+        include_str!("../../../finality/examples/herding/memory.luau"),
+    );
+    write_script(
+        dir.path(),
+        "scripts/init.luau",
+        r#"
+local Memory = require("@social/memory")
+local Herd = require("@social/herd")
+local DIM = "minecraft:overworld"
+local function at(x, y, z) return vector.create(x, y or 64, z or 0) end
+local function close(a, b) return math.abs(a - b) < 1e-6 end
+
+local state = Memory.new({
+    capacity = 8, halfLife = 40, expireBelow = 0.05,
+    recoveryTicks = 80, habituationStep = 0.25,
+})
+local step = {
+    sense = "hearing", kind = "minecraft:step", tick = 10,
+    position = at(5), dimension = DIM, strength = 0.8,
+    source = "must-not-be-used",
+}
+local record, is_new, status = Memory.observe(state, 10, step)
+assert(is_new and status == "new" and record.channel == "disturbance")
+assert(record.source == nil and record.direct)
+local recalled = Memory.recall(state, 10, {dimension = DIM})
+assert(#recalled == 1 and close(recalled[1].confidence, 0.8))
+assert(recalled[1].position == at(5))
+local assessment = Memory.assess(state, 10, {dimension = DIM})
+assert(assessment.interest == at(5))
+assert(assessment.alert.tick == 10 and assessment.threat == nil)
+
+-- Re-reading the same ten-tick event must not refresh or re-expose it.
+local _, _, repeat_status = Memory.observe(state, 20, step)
+assert(repeat_status == "duplicate")
+assert(#state.records == 1)
+assert(state.records[1].tick == 10 and state.records[1].exposures == 1)
+assert(Memory.recall(state, 20, {dimension = DIM})[1].confidence < 0.8)
+
+-- A new occurrence at the same key is a real incident and habituates.
+local second = {}
+for key, value in pairs(step) do second[key] = value end
+second.tick = 30
+local _, _, incident_status = Memory.observe(state, 30, second)
+assert(incident_status == "incident")
+assert(state.records[1].tick == 30)
+assert(state.records[1].exposures == 2)
+assert(close(state.records[1].novelty, 0.75))
+local _, _, stale_status = Memory.observe(state, 40, step) -- older snapshot
+assert(stale_status == "stale")
+assert(state.records[1].tick == 30 and state.records[1].exposures == 2)
+assert(close(state.records[1].novelty, 0.75))
+
+-- Same-tick sounds at one coarse key coalesce; distant incidents stay separate.
+local same_tick = Memory.new()
+local a = {
+    sense = "hearing", kind = "minecraft:step", tick = 5,
+    position = at(1), dimension = DIM, strength = 0.4,
+}
+local b = {}
+for key, value in pairs(a) do b[key] = value end
+b.strength = 0.6
+Memory.observe(same_tick, 5, a)
+local _, _, same_tick_status = Memory.observe(same_tick, 5, b)
+assert(same_tick_status == "duplicate")
+assert(#same_tick.records == 1 and same_tick.records[1].exposures == 1)
+assert(same_tick.records[1].strength == 0.6)
+local far = {}
+for key, value in pairs(a) do far[key] = value end
+far.position = at(100)
+Memory.observe(same_tick, 5, far)
+assert(#same_tick.records == 2)
+
+-- Quiet restores novelty; pain and confirmed danger override habituation.
+local habit = Memory.new({
+    halfLife = 1000, expireBelow = 0.001,
+    recoveryTicks = 80, habituationStep = 0.25,
+})
+local function noise(tick)
+    return {
+        sense = "hearing", kind = "minecraft:step", tick = tick,
+        position = at(8), dimension = DIM, strength = 1,
+    }
+end
+Memory.observe(habit, 0, noise(0))
+Memory.observe(habit, 10, noise(10))
+local first = habit.records[1].novelty
+Memory.observe(habit, 20, noise(20))
+local repeated = habit.records[1].novelty
+assert(repeated < first)
+Memory.observe(habit, 200, noise(200))
+assert(habit.records[1].novelty > repeated)
+local pain = {
+    sense = "pain", kind = "hurt", tick = 210,
+    position = at(8), dimension = DIM, strength = 1,
+}
+Memory.observe(habit, 210, pain)
+local pain_assessment = Memory.assess(habit, 210, {dimension = DIM})
+assert(pain_assessment.threat == at(8) and pain_assessment.threat_tick == 210)
+assert(pain_assessment.threat_record.novelty == 1)
+
+-- Reports are secondhand and never become a threat position.
+local social = Memory.new()
+Memory.observe(social, 12, {
+    sense = "sight", kind = "minecraft:wolf", tick = 12,
+    position = at(3, 64, 4), dimension = DIM, strength = 1,
+    source = "wolf-social-id", danger = true,
+})
+Memory.observe(social, 14, {
+    sense = "report", kind = "alarm", tick = 14,
+    position = at(9, 64, 9), dimension = DIM, strength = 0.8,
+    source = "herd-social-id",
+})
+local social_assessment = Memory.assess(social, 20, {dimension = DIM})
+assert(social_assessment.threat == at(3, 64, 4))
+assert(social_assessment.threat_tick == 12)
+local reports = Memory.recall(social, 20, {channel = "report"})
+assert(#reports == 1 and not reports[1].direct)
+assert(reports[1].source == "herd-social-id")
+assert(Memory.assess(social, 20, {dimension = "minecraft:the_nether"}).threat == nil)
+
+-- Capacity and lazy expiry are bounded.
+local capped = Memory.new({capacity = 3, expireBelow = 0})
+for index = 1, 6 do
+    Memory.observe(capped, index, {
+        sense = "hearing", kind = "minecraft:step", tick = index,
+        position = at(index * 10), dimension = DIM, strength = index / 10,
+    })
+end
+assert(#capped.records == 3)
+for _, entry in ipairs(capped.records) do assert(entry.tick >= 4) end
+local expiring = Memory.new({halfLife = 40, expireBelow = 0.1})
+local old = {
+    sense = "hearing", kind = "minecraft:step", tick = 0,
+    position = at(2), dimension = DIM, strength = 1,
+}
+Memory.observe(expiring, 0, old)
+Memory.observe(expiring, 200, old)
+assert(#expiring.records == 0)
+Memory.observe(expiring, 200, old)
+assert(#expiring.records == 0) -- the stale snapshot cannot resurrect it
+
+-- Feed original observation ticks into the herd helper. Re-reading the same
+-- assessment does not extend the alert; a new danger can interrupt grazing.
+local herd_state = {}
+local profile = {spacing = 2, rejoin = 3, leash = 9, alertTicks = 10, memoryTicks = 30}
+local input = {peers = {}, alert = {tick = 10}, interest = at(5)}
+assert(Herd.decide(herd_state, 10, at(0), input, profile) == "watch")
+input.interest = nil
+assert(Herd.decide(herd_state, 19, at(0), input, profile) == "watch")
+input.alert = nil
+assert(Herd.decide(herd_state, 20, at(0), input, profile) == "graze")
+local flee_state = {}
+local threat = {position = at(20), tick = 5}
+assert(Herd.decide(flee_state, 4, at(0), {peers = {}}, profile) == "graze")
+local mode, escape = Herd.decide(flee_state, 5, at(0),
+    {peers = {}, threat = threat}, profile)
+assert(mode == "flee" and escape.away == at(20) and flee_state.alertUntil == 15)
+Herd.decide(flee_state, 14, at(0), {peers = {}, threat = threat}, profile)
+assert(flee_state.alertUntil == 15)
+
+local fake_area = {cover = function()
+    return {
+        {position = at(4), cost = 3, cover = true},
+        {position = at(1), cost = 0.5, cover = false, visible = false, unknown = true},
+        {position = at(2), cost = 1, cover = false, visible = true},
+        {position = at(3), cost = 2, cover = true},
+    }
+end}
+local cover_target, cover_evidence = Herd.cover_target(fake_area)
+assert(cover_target == at(3) and cover_evidence.cost == 2)
+assert(Herd.cover_target(nil) == nil)
+assert(Herd.cover_target({cover = function() return {} end}) == nil)
+horizon.log("memory ok")
+"#,
+    );
+    let rt = LuauRuntime::new(vec![ScriptPackage {
+        mod_id: "social".into(),
+        path: dir.path().to_owned(),
+    }])
+    .unwrap();
+    assert_eq!(rt.bridge().lock().unwrap().logs, ["memory ok"]);
+
+    // The state stored in mob.data must survive the real NBT codec. Vectors are
+    // reconstructed by recall(), not saved inside the memory records.
+    let make = rt
+        .lua()
+        .load(
+            r#"
+local Memory = require("@social/memory")
+return function()
+    local state = Memory.new()
+    Memory.observe(state, 12, {
+        sense = "sight", kind = "minecraft:wolf", tick = 12,
+        position = vector.create(3, 64, 4), dimension = "minecraft:overworld",
+        strength = 1, source = "wolf-social-id", danger = true,
+    })
+    Memory.observe(state, 14, {
+        sense = "report", kind = "alarm", tick = 14,
+        position = vector.create(9, 64, 9), dimension = "minecraft:overworld",
+        strength = 0.8, source = "herd-social-id",
+    })
+    return state
+end
+"#,
+        )
+        .eval::<Function>()
+        .unwrap();
+    let state = make.call::<Table>(()).unwrap();
+    let saved = lua_table_to_state(&state).encode_nbt().unwrap();
+    let restored = EntityAiState::decode_nbt(&saved).unwrap();
+    let loaded = state_to_lua_table(rt.lua(), &restored).unwrap();
+    let verify = rt
+        .lua()
+        .load(
+            r#"
+local Memory = require("@social/memory")
+return function(state)
+    assert(type(state.records[1].x) == "number")
+    assert(state.records[1].position == nil)
+    local records = Memory.recall(state, 20, {dimension = "minecraft:overworld"})
+    assert(#records == 2)
+    for _, record in ipairs(records) do
+        assert(type(record.x) == "number" and type(record.position) == "vector")
+    end
+    local assessment = Memory.assess(state, 20, {dimension = "minecraft:overworld"})
+    assert(assessment.threat == vector.create(3, 64, 4))
+    assert(assessment.threat_tick == 12)
+    return true
+end
+"#,
+        )
+        .eval::<Function>()
+        .unwrap();
+    assert!(verify.call::<bool>(loaded).unwrap());
 }
 
 impl WorldView for TestWorld {
