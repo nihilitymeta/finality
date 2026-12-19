@@ -531,7 +531,12 @@ pub(crate) fn install<'s, 'env: 's>(
                 .raw_get::<Option<Table>>(KEY)?
                 .map(|t| t.raw_get::<String>("id"))
                 .transpose()?;
-            let now = bridge.lock().unwrap().scheduler.game_time();
+            // The clock is only needed for reports, so animals using plain signals
+            // never take the bridge lock here.
+            let mut clock = None;
+            let mut now = || {
+                *clock.get_or_insert_with(|| bridge.lock().unwrap().scheduler.game_time())
+            };
             // (signal, distance, received strength)
             let mut heard: Vec<(&Signal, f64, f64)> = Vec::new();
             for s in &population.signals {
@@ -545,7 +550,7 @@ pub(crate) fn install<'s, 'env: 's>(
                 // Our own report coming back around a loop is not news.
                 if let Some(r) = &s.report
                     && (own.as_ref() == Some(&r.origin)
-                        || now.saturating_sub(r.observed) > MAX_REPORT_AGE)
+                        || now().saturating_sub(r.observed) > MAX_REPORT_AGE)
                 {
                     continue;
                 }
@@ -562,7 +567,7 @@ pub(crate) fn install<'s, 'env: 's>(
             }
             // One copy per incident: fewest hops, then strongest reception.
             let mut best: HashMap<(&str, &str, &str), usize> = HashMap::new();
-            let mut dropped = vec![false; heard.len()];
+            let mut dropped: Vec<bool> = Vec::new();
             for (i, (s, _, strength)) in heard.iter().enumerate() {
                 let Some(r) = &s.report else { continue };
                 match best.entry((s.kind.as_str(), r.origin.as_str(), r.incident.as_str())) {
@@ -573,6 +578,9 @@ pub(crate) fn install<'s, 'env: 's>(
                         let j = *slot.get();
                         let rival = &heard[j];
                         let rival_hops = rival.0.report.as_ref().map_or(0, |r| r.hops);
+                        if dropped.is_empty() {
+                            dropped = vec![false; heard.len()];
+                        }
                         if (r.hops, -*strength) < (rival_hops, -rival.2) {
                             dropped[j] = true;
                             slot.insert(i);
@@ -584,7 +592,7 @@ pub(crate) fn install<'s, 'env: 's>(
             }
             let out = lua.create_table()?;
             for (i, (s, distance, strength)) in heard.into_iter().enumerate() {
-                if dropped[i] {
+                if dropped.get(i).copied().unwrap_or(false) {
                     continue;
                 }
                 let record = lua.create_table()?;
@@ -598,7 +606,7 @@ pub(crate) fn install<'s, 'env: 's>(
                     let report = lua.create_table()?;
                     report.set("subject", vec3_to_lua(r.subject))?;
                     report.set("observed", r.observed)?;
-                    report.set("age", now.saturating_sub(r.observed))?;
+                    report.set("age", now().saturating_sub(r.observed))?;
                     report.set("origin", r.origin.as_str())?;
                     report.set("incident", r.incident.as_str())?;
                     report.set("confidence", r.confidence)?;
