@@ -123,6 +123,12 @@ impl LuauGoal {
         let baby = mob_ref.living().baby(host).unwrap_or(false);
         let nav_done = mob_ref.is_done(host).unwrap_or(false);
         let level_opt = entity.level(host);
+        // Goals run inside the tick, before `server_tick` syncs the scheduler. On
+        // the first tick after a world load that left `horizon.ticks()` at 0 (and
+        // made reports about the past look like they were from the future).
+        if let Some(now) = level_opt.and_then(|lvl| lvl.game_time(host)) {
+            rt.bridge().lock().unwrap().scheduler.set_game_time(now.max(0) as u64);
+        }
 
         // Snapshot fallback lists refreshed each `server_tick`.
         let population = rt.bridge().lock().unwrap().social.population(level_opt);
