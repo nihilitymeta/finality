@@ -194,9 +194,11 @@ subject), nothing was re-shared, and all of it expired on schedule.
 
 Limits of that check: one run, five cows, a clean `save-all` then stop (not a
 crash), and it exercises a mod's own memory, not a shared herd store, which
-does not exist. On the first tick after a load `horizon.ticks()` can still read
-0 until the server's first tick syncs it; `Memory.report_for` returns `"future"`
-for a record newer than `now` instead of letting `emit_signal` raise.
+does not exist. Goal callbacks read the live game time before they run, so
+`horizon.ticks()` is correct on the first tick after a load (it used to read 0
+until the server's first tick; the live run now shows the real tick there).
+`Memory.report_for` still returns `"future"` for a record newer than `now`
+rather than letting `emit_signal` raise.
 
 ```sh
 cargo test -p finality-lua --lib social

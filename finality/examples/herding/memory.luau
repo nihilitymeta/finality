@@ -307,8 +307,8 @@ end
 -- and confidence unchanged. Returns nil and a reason when it should not be
 -- shared: "faded", "old", "hops", "own" (it came back to its origin),
 -- "unattributed" (a bare alarm has no subject to relay) or "future" (the record
--- is newer than `now`: on the first tick after a world load `horizon.ticks()`
--- can still read 0, and the engine would refuse such a report).
+-- is newer than `now`, which the engine would refuse; a clock that is behind,
+-- for example after `/time set`, can cause this).
 -- `options.origin` is this animal's `mob:social_id()`.
 function Memory.report_for(state, now, record, options)
     options = options or {}
