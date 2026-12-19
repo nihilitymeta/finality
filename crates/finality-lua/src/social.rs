@@ -1250,4 +1250,45 @@ mod tests {
             r#"assert(#mob:signals("danger") == 0)"#,
         )
     }
+
+    /// Cost of `signals()` for a 100-animal herd with live alarms, the shape of
+    /// the documented populated-goals fixture (no reports, no group churn). Run:
+    /// `cargo test --release -p finality-lua --lib signals_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "timing probe"]
+    fn signals_cost_with_a_populated_herd() -> Result<()> {
+        let rig = Rig::new();
+        let a = level(DimensionKey::OVERWORLD);
+        rig.time(100);
+        let herd: Vec<Table> = (0..100).map(|_| rig.animal()).collect();
+        for (i, animal) in herd.iter().enumerate() {
+            let script = format!(
+                r#"mob:set_group("family", "f{}")
+                   if {i} % 5 == 0 then mob:emit_signal("alarm", {{group="family", radius=24, duration=40}}) end"#,
+                i % 10
+            );
+            rig.run(animal, a, i as f64 * 0.3, "demo", &script)?;
+        }
+        rig.publish(&[a]);
+        let mut samples = Vec::new();
+        for _ in 0..41 {
+            let start = std::time::Instant::now();
+            for (i, animal) in herd.iter().enumerate() {
+                rig.run(
+                    animal,
+                    a,
+                    i as f64 * 0.3,
+                    "demo",
+                    r#"for _, call in ipairs(mob:signals("alarm")) do local _ = call.strength end"#,
+                )?;
+            }
+            samples.push(start.elapsed().as_secs_f64() * 1000.);
+        }
+        samples.sort_by(f64::total_cmp);
+        println!(
+            "SIGNALS_COST 100 callbacks: median {:.3} ms, p95 {:.3} ms",
+            samples[20], samples[38]
+        );
+        Ok(())
+    }
 }
