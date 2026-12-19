@@ -52,3 +52,23 @@ On flat terrain the native scan alone took 7.25 ms for 100 cost-7 searches (141 
 For `stagger12`, every goal still runs, but only mobs with `(mob.id + horizon.game_time()) % 20 == 0` make decisions. After one warmup cycle, 100 batches of five decisions measured 1.75 ms median / 1.78 ms p95 on flat terrain and 1.61 / 1.75 ms at the gate. Each cow makes one decision per 20 calls. This spreads work and reduces peak cost; it does not accelerate a single query. For infrequent goal callbacks, schedule a per-mob next-due time instead of assuming every tick is observed.
 
 Start with staggered local queries and direct A* for known targets. Compare future shared routing against the pursuit rows using the same terrain and group sizes. Include field construction and invalidation costs, and test longer routes before deciding where to switch algorithms.
+
+### Optimization follow-up
+
+Same fixture and machine, fresh baseline at `448b675` and two runs with indexed
+node costs and one evaluation per weighted candidate. Median ms per 100 mobs:
+
+| Case | Before | After | Repeat |
+| --- | ---: | ---: | ---: |
+| Flat scan, cost 12 | 20.62 | 18.98 | 18.82 |
+| Flat scan, cost 24 | 54.06 | 47.97 | 47.67 |
+| Flat wander, cost 7 | 8.54 | 7.91 | 7.74 |
+| Flat wander, cost 12 | 23.02 | 21.08 | 20.83 |
+| Gate wander, cost 12 | 20.58 | 18.62 | 18.70 |
+| Staggered flat wander, cost 12 | 1.77 | 1.63 | 1.62 |
+
+The cost-24 scans still all hit the node cap. Thread-local search buffer
+reuse gave inconsistent timings in separate comparisons and was removed.
+These timings exclude the [herding example](../examples/herding/README.md)
+and its observation gathering. Profile populated entity snapshots before
+extrapolating these numbers to a herd that evaluates social relationships.

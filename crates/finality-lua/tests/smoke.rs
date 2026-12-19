@@ -13,6 +13,58 @@ struct TestWorld {
     blocks: HashMap<(i32, i32, i32), String>,
 }
 
+#[test]
+fn herd_example_respects_bonds_alarm_expiry_and_return_distance() {
+    let dir = tempdir().unwrap();
+    write_script(
+        dir.path(),
+        "scripts/herd.luau",
+        include_str!("../../../finality/examples/herding/herd.luau"),
+    );
+    write_script(
+        dir.path(),
+        "scripts/init.luau",
+        r#"
+local herd = require("@social/herd")
+local profile = {spacing=2, rejoin=3, leash=9, alertTicks=10, memoryTicks=30}
+local state = {}
+local function at(x) return vector.create(x,0,0) end
+local parent = {position=at(12), bond=4, heading=at(1)}
+local neighbor = {position=at(2), bond=1}
+local obs = {peers={parent,neighbor}, interest=at(-6)}
+local function decide(t, x) return herd.decide(state,t,at(x),obs,profile) end
+local mode, prefs = decide(0,0)
+assert(mode == "regroup" and prefs.toward == at(10))
+assert(decide(1,5) == "regroup") -- inside leash, still returning
+assert(decide(2,8) == "stray")
+obs.interest = nil
+assert(decide(3,8) == "follow")
+assert(decide(4,11) == "space")
+parent.alarm = {tick=5}
+assert(decide(5,8) == "watch")
+assert(decide(6,5) == "regroup")
+obs.threat = at(20)
+local action, escape = decide(7,8)
+assert(action == "flee" and escape.away == at(20))
+obs.threat = nil
+assert(decide(16,8) == "watch")
+assert(decide(17,8) == "follow")
+obs.peers = {}
+assert(decide(18,0) == "regroup")
+assert(decide(47,0) == "graze" and state.lastCenter == nil)
+obs.peers = {{position=at(16), bond=0, alarm={tick=48}}}
+assert(decide(48,0) == "graze")
+horizon.log("herd ok")
+"#,
+    );
+    let rt = LuauRuntime::new(vec![ScriptPackage {
+        mod_id: "social".into(),
+        path: dir.path().to_owned(),
+    }])
+    .unwrap();
+    assert_eq!(rt.bridge().lock().unwrap().logs, ["herd ok"]);
+}
+
 impl WorldView for TestWorld {
     fn block_id(&self, x: i32, y: i32, z: i32) -> Option<String> {
         self.blocks.get(&(x, y, z)).cloned()

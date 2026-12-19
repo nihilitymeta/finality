@@ -22,6 +22,27 @@ impl PartialOrd for Visit {
     }
 }
 
+// Finder assigns consecutive IDs, including to rejected neighbors. Keep the
+// common case indexed without allocating gigabytes for sparse custom graphs.
+#[derive(Default)]
+struct Costs {
+    dense: Vec<f32>,
+    sparse: HashMap<u32, f32>,
+}
+
+impl Costs {
+    fn slot(&mut self, id: u32) -> &mut f32 {
+        let index = id as usize;
+        if index >= MAX_NODES * 32 {
+            return self.sparse.entry(id).or_insert(f32::INFINITY);
+        }
+        if index >= self.dense.len() {
+            self.dense.resize(index + 1, f32::INFINITY);
+        }
+        &mut self.dense[index]
+    }
+}
+
 /// Dijkstra over stable node IDs. Only finalized nodes are returned, in
 /// increasing cost order. `true` means the node cap cut the search short.
 pub fn reachable(
@@ -31,11 +52,12 @@ pub fn reachable(
 ) -> (Vec<(u32, f32)>, bool) {
     let limit = max_cost.clamp(0.0, MAX_COST);
     let mut queue = BinaryHeap::from([Reverse(Visit(0.0, start))]);
-    let mut best = HashMap::from([(start, 0.0)]);
+    let mut best = Costs::default();
+    *best.slot(start) = 0.0;
     let mut result = Vec::new();
     let mut edges = Vec::new();
     while let Some(Reverse(Visit(cost, id))) = queue.pop() {
-        if cost > best[&id] {
+        if cost > *best.slot(id) {
             continue;
         }
         if result.len() == MAX_NODES {
@@ -49,7 +71,7 @@ pub fn reachable(
             if step < 0.0 || !(0.0..=limit).contains(&total) {
                 continue;
             }
-            let old = best.entry(next).or_insert(f32::INFINITY);
+            let old = best.slot(next);
             if total < *old {
                 *old = total;
                 queue.push(Reverse(Visit(total, next)));
@@ -111,14 +133,22 @@ impl Preferences {
     /// [0,1) samples proportional to score, keeping RNG policy with the caller.
     pub fn choose(&self, nodes: &[(Point, f32)], draw: Option<f64>) -> Option<Point> {
         let origin = nodes.first()?.0;
-        let scores = nodes
-            .iter()
-            .map(|&(p, c)| (p, self.score(origin, p, c)))
-            .filter(|&(_, s)| s > 0.0);
         if let Some(draw) = draw {
-            let mut threshold = draw * scores.clone().map(|(_, s)| s).sum::<f64>();
+            // Keep the original summation and subtraction order, including
+            // the choice at exact bucket boundaries. Evaluate each weight once.
+            let mut weights = Vec::with_capacity(nodes.len());
+            let mut total = 0.0;
+            for &(p, cost) in nodes {
+                let weight = self.score(origin, p, cost);
+                total += weight;
+                weights.push(weight);
+            }
+            let mut threshold = draw * total;
             let mut last = None;
-            for (p, s) in scores {
+            for (&(p, _), s) in nodes.iter().zip(weights) {
+                if s == 0.0 {
+                    continue;
+                }
                 last = Some(p);
                 threshold -= s;
                 if threshold < 0.0 {
@@ -127,7 +157,10 @@ impl Preferences {
             }
             last
         } else {
-            scores
+            nodes
+                .iter()
+                .map(|&(p, c)| (p, self.score(origin, p, c)))
+                .filter(|&(_, s)| s > 0.0)
                 .reduce(|a, b| if b.1 > a.1 { b } else { a })
                 .map(|v| v.0)
         }
@@ -150,6 +183,26 @@ mod tests {
             (vec![(0, 0.0), (2, 1.0), (1, 2.0)], false)
         );
         assert_eq!(reachable(5, 5.0, expand).0, [(5, 0.0)]);
+    }
+    #[test]
+    fn sparse_ids_and_nested_queries_do_not_share_costs() {
+        for _ in 0..2 {
+            let result = reachable(u32::MAX, 5.0, |id, out| {
+                if id == u32::MAX {
+                    let inner = reachable(0, 1.0, |_, _| {});
+                    assert_eq!(inner, (vec![(0, 0.0)], false));
+                    out.extend([(0, 3.0), (u32::MAX - 1, 2.0)]);
+                }
+            });
+            assert_eq!(result.0, [(u32::MAX, 0.0), (u32::MAX - 1, 2.0), (0, 3.0)]);
+        }
+    }
+    #[test]
+    fn weighted_boundaries_skip_ineligible_nodes() {
+        let nodes = [([0, 0, 0], 0.), ([1, 0, 0], 1.), ([2, 0, 0], 2.)];
+        let prefs = Preferences::default();
+        assert_eq!(prefs.choose(&nodes, Some(0.5)), Some([2, 0, 0]));
+        assert_eq!(prefs.choose(&nodes[..1], Some(0.0)), None);
     }
     #[test]
     fn limits_zero_cost_edges() {
