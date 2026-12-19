@@ -125,9 +125,15 @@ impl LuauGoal {
         let level_opt = entity.level(host);
         // Goals run inside the tick, before `server_tick` syncs the scheduler. On
         // the first tick after a world load that left `horizon.ticks()` at 0 (and
-        // made reports about the past look like they were from the future).
+        // made reports about the past look like they were from the future). Only
+        // ever move the clock forward: a host whose own clock lags the scheduler
+        // (a test fixture driving `tick_scheduler`) must not rewind it.
         if let Some(now) = level_opt.and_then(|lvl| lvl.game_time(host)) {
-            rt.bridge().lock().unwrap().scheduler.set_game_time(now.max(0) as u64);
+            let now = now.max(0) as u64;
+            let mut b = rt.bridge().lock().unwrap();
+            if now > b.scheduler.game_time() {
+                b.scheduler.set_game_time(now);
+            }
         }
 
         // Snapshot fallback lists refreshed each `server_tick`.
