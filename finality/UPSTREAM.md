@@ -6,6 +6,14 @@ Finality is a standalone private repo sharing Git history with `horizon-rust/hor
 - **Original upstream `AGENTS.md`:** archived at [`UPSTREAM_AGENTS.md`](UPSTREAM_AGENTS.md)
 - **Upstream reference docs:** left untouched in `docs/` to avoid merge conflicts during syncs
 
+## Disabled upstream GitHub Actions workflows
+
+The workflow files in `.github/workflows/` are unmodified upstream copies. Upstream's scheduled and push-triggered automation (release launcher, Mojang republish, parity runs, runner watch, issue/PR housekeeping) fails or idles on this private repo and only produces failure emails, so these workflows are **disabled in the repository's Actions settings** (state `disabled_manually`) rather than deleted. That keeps the files identical to upstream and avoids merge conflicts on sync.
+
+Disabled: `launcher`, `mojang republish`, `parity-hosted`, `parity-main`, `parity-fuzz`, `runner watch`, `perf-wasm`, `pack load bench`, `cargo-horizon-mod`, `mod-registry`, `telemetry-server`, `crowdin`, `claim command`, `needs info`, `stale pull requests`.
+
+Left enabled: `checks` (`ci.yml`) and the pull-request, comment and reusable workflows. Disabling is a repo setting, not a file change, so a sync does not undo it; after a sync, check that newly added upstream workflows are not scheduled or push-triggered before leaving them enabled. To re-enable one: `gh api -X PUT repos/whos-carmen/finality/actions/workflows/<id>/enable`.
+
 ## Modified upstream files
 
 Keep this table up to date whenever a Finality change edits a file outside `crates/finality-lua/`, `crates/finality-ui/`, `crates/finality-nav/`, or `finality/`.
