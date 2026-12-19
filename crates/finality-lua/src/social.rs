@@ -534,9 +534,8 @@ pub(crate) fn install<'s, 'env: 's>(
             // The clock is only needed for reports, so animals using plain signals
             // never take the bridge lock here.
             let mut clock = None;
-            let mut now = || {
-                *clock.get_or_insert_with(|| bridge.lock().unwrap().scheduler.game_time())
-            };
+            let mut now =
+                || *clock.get_or_insert_with(|| bridge.lock().unwrap().scheduler.game_time());
             // (signal, distance, received strength)
             let mut heard: Vec<(&Signal, f64, f64)> = Vec::new();
             for s in &population.signals {
