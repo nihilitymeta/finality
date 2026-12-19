@@ -7,6 +7,158 @@ use std::time::Instant;
 
 #[test]
 #[ignore = "requires prepared 26.3 data"]
+fn finality_perception_load() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("scripts")).unwrap();
+    std::fs::write(
+        dir.path().join("scripts/init.luau"),
+        r#"
+local kit = require("@modkit")
+kit.mod("probe"):entity("minecraft:cow"):goals({{1, kit.Goal({
+    name="sense", flags={"look"},
+    can_use=function(self, mob)
+        local case = math.floor(horizon.ticks()/100)
+        if case == 1 or case == 4 or case == 5 then
+            local p = mob.eye_position
+            assert(mob:can_see(p + vector.create(0,0,3)))
+            assert(not mob:can_see(p + vector.create(0,0,24)))
+            assert(not mob:can_see(p - vector.create(0,0,3)))
+        end
+        if case >= 2 then
+            local sounds = mob:heard()
+            if case == 2 then return #sounds == 0 end
+            if case == 3 or case == 5 then return #sounds == 16 and sounds[1].muffled end
+            return #sounds == 1 and sounds[1].muffled
+        end
+        return true
+    end,
+})}})
+"#,
+    )
+    .unwrap();
+    with_game(|game| {
+        let stone = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:stone")
+            .unwrap();
+        for x in 0..2 {
+            for z in 0..3 {
+                game.world
+                    .chunks
+                    .insert((x, z), Arc::new(horizon_client::chunk::Chunk::empty(x, z)));
+            }
+        }
+        for x in 0..32 {
+            for y in 64..69 {
+                game.world.set(x, y, 23, stone).unwrap();
+            }
+        }
+        let level = game.level(game.dim.id()).unwrap();
+        let kind = game.res.mob_types().get("minecraft:cow").unwrap().clone();
+        let mut added = 0;
+        for count in [100, 250, 500] {
+            for i in added..count {
+                let p = Vec3::new((i % 25) as f64 + 0.5, 65., (i / 25) as f64 + 0.5);
+                game.mobs.push(Mob::new(9000 + i, kind.clone(), p, 0.));
+            }
+            added = count;
+            game.reset_entity_residency();
+            for (case, label) in ["idle", "vision", "far512", "burst16", "mixed1", "mixed16"]
+                .iter()
+                .enumerate()
+            {
+                let rt = Arc::new(Mutex::new(
+                    LuauRuntime::new(vec![ScriptPackage {
+                        mod_id: "probe".into(),
+                        path: dir.path().to_owned(),
+                    }])
+                    .unwrap(),
+                ));
+                let mut goals: Vec<_> = (0..count)
+                    .map(|_| {
+                        LuauGoal::new(
+                            rt.clone(),
+                            "probe".into(),
+                            "minecraft:cow".into(),
+                            "sense".into(),
+                            GoalFlags::LOOK,
+                        )
+                    })
+                    .collect();
+                let mut times = vec![];
+                let mut prep = vec![];
+                for tick in 0..24 {
+                    let start = Instant::now();
+                    let peers = collect_all_entities(game, level);
+                    {
+                        let runtime = rt.lock().unwrap();
+                        runtime.tick_scheduler(Some(case as u64 * 100 + tick));
+                        if tick % 10 == 0 {
+                            let n = match case {
+                                2 => 512,
+                                3 | 5 => 16,
+                                4 => 1,
+                                _ => 0,
+                            };
+                            for j in 0..n {
+                                let x = if case == 2 { 200. } else { 4.5 + j as f64 };
+                                runtime.observe_game_event(
+                                    level,
+                                    "minecraft:explode",
+                                    [x, 65., 28.5],
+                                    None,
+                                );
+                            }
+                        }
+                        runtime.publish_population(vec![(level, vec![], peers)]);
+                    }
+                    let publish = start.elapsed();
+                    let mut mobs = std::mem::take(&mut game.mobs);
+                    let mut world = game.mob_world_base(&[]);
+                    world.goal_host = Some(game);
+                    let start = Instant::now();
+                    let mut calls = 0;
+                    for (cow, goal) in mobs
+                        .iter_mut()
+                        .filter(|m| (9000..9000 + count).contains(&m.id))
+                        .zip(&mut goals)
+                    {
+                        let mut backend = GoalCx {
+                            m: cow,
+                            w: &world,
+                            host: game,
+                        };
+                        assert!(
+                            goal.can_use(&mut GoalContext::new(&mut backend)),
+                            "{label} tick {tick}, cow {}",
+                            cow.id
+                        );
+                        calls += 1;
+                    }
+                    assert_eq!(calls, count);
+                    if tick >= 3 {
+                        times.push(start.elapsed());
+                        prep.push(publish);
+                    }
+                    game.mobs = mobs;
+                }
+                times.sort();
+                prep.sort();
+                println!(
+                    "SENSE,{label},{count},{:.4},{:.4},{:.4}",
+                    times[10].as_secs_f64() * 1000.,
+                    times[19].as_secs_f64() * 1000.,
+                    prep[10].as_secs_f64() * 1000.
+                );
+            }
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires prepared 26.3 data"]
 fn finality_social_populated_goals() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("scripts")).unwrap();

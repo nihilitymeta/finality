@@ -122,23 +122,47 @@ pub(crate) struct Listener<'a> {
 }
 
 impl Listener<'_> {
-    fn blocked(&self, target: Pos, sound: bool) -> bool {
+    fn blocked(&self, target: Pos, mut sound_cache: Option<&mut SoundCache>) -> bool {
         let Some(level) = self.level else { return true };
         let end = target.map(|v| v.floor() as i32);
+        let mut last = None;
         raycast_blocks(self.eyes, target, |x, y, z| {
+            let pos = [x, y, z];
             // Breaking or placing a block often puts the sound inside that block.
-            if sound && [x, y, z] == end {
+            if sound_cache.is_some() && pos == end {
                 return false;
             }
-            level.block(self.host, [x, y, z]).is_none_or(|block| {
+            // Only cache clear cells. Collisions simply cause another host read.
+            let slot =
+                (x as usize ^ (y as usize).wrapping_mul(37) ^ (z as usize).wrapping_mul(17)) & 127;
+            if sound_cache
+                .as_ref()
+                .is_some_and(|cells| cells[slot] == Some(pos))
+            {
+                return false;
+            }
+            let blocked = level.block(self.host, pos).is_none_or(|block| {
+                // Consecutive air cells share a key; resolve its name once.
+                if last == Some(block) {
+                    return false;
+                }
+                last = Some(block);
                 let id = block.id(self.host);
                 is_opaque_block_id(&id)
-                    || (sound && matches!(id.as_str(), "minecraft:glass" | "minecraft:glass_pane"))
-            })
+                    || (sound_cache.is_some()
+                        && matches!(id.as_str(), "minecraft:glass" | "minecraft:glass_pane"))
+            });
+            if !blocked && let Some(cells) = sound_cache.as_mut() {
+                cells[slot] = Some(pos);
+            }
+            blocked
         })
         .is_some()
     }
 }
+
+// Shared only by the rays of one heard() call, never across world edits.
+type SoundCache = [Option<[i32; 3]>; 128];
 
 pub(crate) fn install<'s, 'env: 's>(
     scope: &'s Scope<'s, 'env>,
@@ -165,7 +189,7 @@ pub(crate) fn install<'s, 'env: 's>(
                 Ok(sight
                     .facing
                     .is_some_and(|dir| in_cone(sight.eyes, dir, point, range, fov))
-                    && !sight.blocked(point, false))
+                    && !sight.blocked(point, None))
             },
         )?,
     )?;
@@ -177,19 +201,26 @@ pub(crate) fn install<'s, 'env: 's>(
                 if !(0.0..=2.0).contains(&sensitivity) {
                     return Err(Error::runtime("sensitivity must be 0..2"));
                 }
-                let out = lua.create_table()?;
+                let out = lua.create_table_with_capacity(listener.noises.len().min(16), 0)?;
+                if sensitivity == 0. || listener.noises.is_empty() {
+                    return Ok(out);
+                }
+                let mut cells = [None; 128];
                 for n in listener.noises {
                     if n.cause == Some(listener.id) || kind.as_ref().is_some_and(|k| k != &n.kind) {
                         continue;
                     }
                     let range = (n.radius * sensitivity).min(64.);
+                    if (listener.eyes[0] - n.position[0]).abs() >= range {
+                        continue;
+                    }
                     let d = distance(listener.eyes, n.position);
                     if d >= range {
                         continue;
                     }
-                    let muffled = listener.blocked(n.position, true);
+                    let muffled = listener.blocked(n.position, Some(&mut cells));
                     let strength = (1. - d / range) * if muffled { 0.25 } else { 1. };
-                    let t = lua.create_table()?;
+                    let t = lua.create_table_with_capacity(0, 5)?;
                     t.set("kind", n.kind.as_str())?;
                     t.set("tick", n.tick)?;
                     t.set("position", vec3_to_lua(n.position))?;
