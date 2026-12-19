@@ -8,11 +8,12 @@ Finality is a standalone private repo sharing Git history with `horizon-rust/hor
 
 ## Disabled upstream GitHub Actions workflows
 
-The workflow files in `.github/workflows/` are unmodified upstream copies. Upstream's scheduled and push-triggered automation (release launcher, Mojang republish, parity runs, runner watch, issue/PR housekeeping) fails or idles on this private repo and only produces failure emails, so these workflows are **disabled in the repository's Actions settings** (state `disabled_manually`) rather than deleted. That keeps the files identical to upstream and avoids merge conflicts on sync.
+Policy: **no workflow runs unless the owner asks for one.** Every workflow in `.github/workflows/` is **disabled in the repository's Actions settings** (state `disabled_manually`). The files are unmodified upstream copies, so syncs do not conflict; disabling is a repo setting and survives a sync.
 
-Disabled: `launcher`, `mojang republish`, `parity-hosted`, `parity-main`, `parity-fuzz`, `runner watch`, `perf-wasm`, `pack load bench`, `cargo-horizon-mod`, `mod-registry`, `telemetry-server`, `crowdin`, `claim command`, `needs info`, `stale pull requests`.
-
-Left enabled: `checks` (`ci.yml`) and the pull-request, comment and reusable workflows. Disabling is a repo setting, not a file change, so a sync does not undo it; after a sync, check that newly added upstream workflows are not scheduled or push-triggered before leaving them enabled. To re-enable one: `gh api -X PUT repos/whos-carmen/finality/actions/workflows/<id>/enable`.
+- Upstream's scheduled and push-triggered automation (release launcher, Mojang republish, parity runs, runner watch, issue/PR housekeeping) failed or idled on this private repo and only produced failure emails.
+- **Newly added upstream workflows start enabled.** After each sync, disable any new workflow file: `gh api -X PUT repos/whos-carmen/finality/actions/workflows/<id>/disable` (ids from `gh api repos/whos-carmen/finality/actions/workflows`).
+- **To do a run when asked:** enable that one workflow (`.../enable`), run it (`gh workflow run` or the Actions tab; a disabled workflow cannot be dispatched), then disable it again.
+- **Dependabot Updates** is a dynamic workflow driven by `.github/dependabot.yml` (monthly, `github-actions` ecosystem). It cannot be disabled through the workflows API; turn it off in the repo's Settings, Advanced Security, Dependabot version updates.
 
 ## Modified upstream files
 
