@@ -4,3 +4,4 @@ version = "0.1.0"
 description = "Test mod: cows share and relay a bounded danger report and log what each one remembers, to verify save and reopen."
 api = "0.2"
 side = "both"
+capabilities = ["registries"]

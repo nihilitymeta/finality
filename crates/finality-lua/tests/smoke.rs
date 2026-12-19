@@ -413,6 +413,7 @@ return function()
     capped.hops = 3
     assert(select(2, Memory.report_for(state, 100, capped, {{origin = "me"}})) == "hops")
     assert(select(2, Memory.report_for(state, 800, mine, {{origin = "me"}})) == "old")
+    assert(select(2, Memory.report_for(state, 10, mine, {{origin = "me"}})) == "future")
     assert(select(2, Memory.report_for(state, 100, rec, {{origin = "me", min_confidence = 0.95}})) == "faded")
     return state
 end

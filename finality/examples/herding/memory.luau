@@ -305,8 +305,10 @@ end
 -- record: a firsthand record is shared as this animal's own (hops 0), a report
 -- is relayed one hop further with its origin, incident, subject, original tick
 -- and confidence unchanged. Returns nil and a reason when it should not be
--- shared: "faded", "old", "hops", "own" (it came back to its origin) or
--- "unattributed" (a bare alarm has no subject to relay).
+-- shared: "faded", "old", "hops", "own" (it came back to its origin),
+-- "unattributed" (a bare alarm has no subject to relay) or "future" (the record
+-- is newer than `now`: on the first tick after a world load `horizon.ticks()`
+-- can still read 0, and the engine would refuse such a report).
 -- `options.origin` is this animal's `mob:social_id()`.
 function Memory.report_for(state, now, record, options)
     options = options or {}
@@ -316,6 +318,7 @@ function Memory.report_for(state, now, record, options)
         and finite(record.z) and finite(record.tick)) then
         return nil, "invalid"
     end
+    if record.tick > now then return nil, "future" end
     if now - record.tick > setting(state, "reportMaxAge") then return nil, "old" end
     local threshold = options.min_confidence
     if threshold == nil then threshold = setting(state, "shareThreshold") end

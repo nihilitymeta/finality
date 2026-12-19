@@ -47,7 +47,8 @@ local function step(mob)
     -- The cow with the lowest social ID among its visible herd saw the danger.
     if not rl.shared and now - rl.first >= 60 then
         local herd = mob:group_neighbors(GROUP, 24)
-        if herd and herd.count >= 2 then
+        -- Wait until the whole pen is visible so every cow elects the same witness.
+        if herd and herd.count >= 4 then
             local lowest = true
             for _, peer in ipairs(herd.members) do
                 if peer.social_id and peer.social_id < id then lowest = false end

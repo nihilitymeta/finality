@@ -181,20 +181,27 @@ it; its own sightings remain. On rejoining, still-live signals deliver again
 and incidents it already holds are ignored as duplicates. Everything fades below
 `expireBelow` (default 0.05) and is removed, so no report becomes permanent.
 
-**Reload.** Records are plain data and round-trip through the entity-state NBT;
-signals are transient and not saved. After a restart only an animal's own
-memory remains. This is covered by an in-process codec round trip; see the note
-below about a real world save.
+**Reload.** Records are plain data under `mob.data` and are saved with the
+entity's AI state; signals and the engine's incident ledger are transient and
+not saved. After a restart only an animal's own memory remains, and it keeps
+aging from the **original** observation tick. The NBT round trip is covered by
+tests, and a real world save/reopen was run on a dedicated 26.3 server with the
+[`reports_live`](../reports_live/README.md) mod: five cows, one witness, one
+relayed incident (one `reported` and three `rumor` copies, plus the witness's
+own sighting). After `save-all`, stop and restart, every cow had exactly the
+records it had before (provenance, origin, incident, hops, original tick,
+subject), nothing was re-shared, and all of it expired on schedule.
+
+Limits of that check: one run, five cows, a clean `save-all` then stop (not a
+crash), and it exercises a mod's own memory, not a shared herd store, which
+does not exist. On the first tick after a load `horizon.ticks()` can still read
+0 until the server's first tick syncs it; `Memory.report_for` returns `"future"`
+for a record newer than `now` instead of letting `emit_signal` raise.
 
 ```sh
 cargo test -p finality-lua --lib social
 cargo test -p finality-lua --test smoke collective_reports
 ```
-
-> **Not yet verified:** the tests above run the engine and the helper in
-> process. A live server that saves a world, reopens it, and shows the
-> remembered reports in a real herd has not been run, so durable group
-> knowledge across a real save/reopen is not claimed.
 
 ## Escaping to cover
 
