@@ -108,7 +108,7 @@ known social ID or a four-block coarse location. Confidence halves every 40
 ticks from the original event tick; records below 0.05 confidence or beyond the
 capacity are evicted weakest-first. Harmless repeated incidents reduce novelty,
 while quiet recovers it (`recoveryTicks=120`, `habituationStep=0.25`). A
-report's position is never promoted to a threat position. Use
+bare alarm's position is the caller's and is never promoted to a threat position. Use
 `Memory.new({...})` to tune the plain-data configuration.
 
 The memory and integration transitions are tested with:
@@ -116,6 +116,85 @@ The memory and integration transitions are tested with:
 ```sh
 cargo test -p finality-lua --test smoke stimulus_memory_dedupes_habituates_and_round_trips
 ```
+
+## Collective knowledge
+
+Herd members can pass on bounded reports of water or danger. Each animal still
+keeps **its own** memory under `mob.data`; a report only becomes knowledge when
+that animal's goal stores it. Nothing here builds a shared herd registry. See
+[collective reports](../../docs/social.md#collective-reports) for the engine
+rules (hop and age caps, per-incident ledger, delivery checks).
+
+```lua
+local id = mob:social_id()
+
+-- 1. Share your own firsthand record. The report names the subject's position,
+--    not yours, and keeps the original observation tick.
+local seen = Memory.recall(memory, now, {direct = true, danger = true})[1]
+local report = seen and Memory.report_for(memory, now, seen, {origin = id})
+if report then
+    mob:emit_signal("danger", {group = "herd", radius = 24, report = report})
+end
+
+-- 2. Hear the herd. Only the report's subject is stored, never call.position.
+for _, call in ipairs(mob:signals("danger")) do
+    local record, is_new = Memory.observe_report(memory, now, call, {
+        dimension = mob.dimension,
+    })
+    -- 3. Pass a new item on once, one hop further. nil means: capped, faded,
+    --    too old, or it came home to its origin.
+    local onward = is_new and Memory.report_for(memory, now, record, {origin = id})
+    if onward then
+        mob:emit_signal("danger", {group = "herd", radius = 24, report = onward})
+    end
+end
+```
+
+What the memory records, for every report: `origin`, `incident`, `hops`,
+`reported` (the sender's confidence) and `provenance`:
+
+| provenance | meaning |
+| --- | --- |
+| `witnessed` / `heard` | This animal's own sight, pain or hearing. `direct = true`. |
+| `reported` | A herd member says it saw the subject itself (`hops == 0`). |
+| `rumor` | Relayed at least once (`hops >= 1`). |
+| `reported` without `incident` | A bare alarm. The position is the caller's; it cannot be relayed. |
+
+Belief is the sender's confidence times `hopDecay^hops` (default 0.7), and it
+ages from the **original** observation tick, so a slow relay or a loop never
+makes news look fresher. The call's reception `strength` only gates audibility
+(`min_strength`, default 0.1). A report is never a `threat`: `Memory.assess`
+returns the strongest one as `assessment.reported` (position, tick, origin,
+incident, hops, provenance, confidence) for the mod to weigh. A second copy of
+the same incident returns `duplicate`, never moves the tick, and at most
+improves provenance when it arrived with fewer hops.
+
+`Memory.conflicts(state, now, {kind = "danger"})` lists pairs of fresh reports
+of one kind whose subjects are more than `conflictDistance` (16) apart. They are
+not merged: choose by provenance, hops and confidence, or stay cautious of both.
+Reports about water use the same calls; use your own `kind`, for example
+`"water"`.
+
+**Departure and rejoin.** Leaving a herd keeps the animal's own memory. Call
+`Memory.forget(state, {channel = "report"})` to also discard what the herd told
+it; its own sightings remain. On rejoining, still-live signals deliver again
+and incidents it already holds are ignored as duplicates. Everything fades below
+`expireBelow` (default 0.05) and is removed, so no report becomes permanent.
+
+**Reload.** Records are plain data and round-trip through the entity-state NBT;
+signals are transient and not saved. After a restart only an animal's own
+memory remains. This is covered by an in-process codec round trip; see the note
+below about a real world save.
+
+```sh
+cargo test -p finality-lua --lib social
+cargo test -p finality-lua --test smoke collective_reports
+```
+
+> **Not yet verified:** the tests above run the engine and the helper in
+> process. A live server that saves a world, reopens it, and shows the
+> remembered reports in a real herd has not been run, so durable group
+> knowledge across a real save/reopen is not claimed.
 
 ## Escaping to cover
 

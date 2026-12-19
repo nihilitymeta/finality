@@ -1,11 +1,11 @@
 //! Per-level immutable populations and tick-delayed, local animal signals.
 use crate::perception::Noise;
-use crate::runtime::{SharedBridge, nearby_to_lua, vec3_to_lua};
+use crate::runtime::{SharedBridge, nearby_to_lua, value_to_vec3, vec3_to_lua};
 use crate::state::EntityAiState;
 use crate::world_api::{NearbyEntitySnapshot as Peer, PlayerSnapshot};
-use mlua::{Error, Lua, Result, Scope, Table};
+use mlua::{Error, Lua, Result, Scope, Table, Value};
 use mod_api::LevelRef;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
 use std::sync::{Arc, Mutex};
 
 type Pos = [f64; 3];
@@ -13,6 +13,13 @@ type LevelSnapshot = (LevelRef, Vec<PlayerSnapshot>, Vec<Peer>);
 const KEY: &str = "__finality_social";
 const MAX_GROUPS: usize = 8;
 const MAX_SIGNALS: usize = 1024;
+/// Relays beyond this many hops are refused (`emit_signal` returns false).
+const MAX_HOPS: u64 = 3;
+/// A report is neither emitted nor delivered once its observation is older.
+const MAX_REPORT_AGE: u64 = 600;
+/// Active incident records, so a loop cannot grow the ledger without bound.
+const MAX_INCIDENTS: usize = 1024;
+const MAX_COORD: f64 = 3.0e7;
 
 #[derive(serde::Deserialize)]
 struct Profile {
@@ -127,6 +134,39 @@ impl Population {
     }
 }
 
+/// Optional bounded claim about a remembered subject, carried by a signal.
+/// Unlike `Signal::position` (the caller), `subject` is where the observer
+/// believes the water or danger is.
+struct Report {
+    subject: Pos,
+    observed: u64,
+    origin: String,
+    incident: String,
+    confidence: f64,
+    hops: u64,
+}
+
+/// Identity of one incident within a mod and level. Different origins or
+/// incident IDs are never merged, so conflicting reports stay distinguishable.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct IncidentKey {
+    level: LevelRef,
+    owner: String,
+    kind: String,
+    origin: String,
+    incident: String,
+}
+
+/// What the first emission fixed. Relays may not alter it or raise confidence,
+/// and each animal may emit an incident once, so no loop can refresh it.
+struct Incident {
+    subject: Pos,
+    observed: u64,
+    confidence: f64,
+    senders: HashSet<String>,
+    until_frame: u64,
+}
+
 struct Signal {
     level: LevelRef,
     owner: String,
@@ -139,6 +179,7 @@ struct Signal {
     tick: u64,
     start: u64,
     duration: u64,
+    report: Option<Report>,
 }
 
 #[derive(Default)]
@@ -147,10 +188,43 @@ pub(crate) struct SocialWorld {
     profiles: HashMap<u32, Arc<Profile>>,
     populations: HashMap<LevelRef, Arc<Population>>,
     signals: Vec<Arc<Signal>>,
+    incidents: HashMap<IncidentKey, Incident>,
     frame: u64,
 }
 
 impl SocialWorld {
+    /// Record one emission of a report. False when the incident was already
+    /// emitted by this animal (or, for an origin, by anyone), when a relay has
+    /// no known origin or alters its subject, observation tick or confidence,
+    /// or when the ledger is full. Nothing is recorded on refusal.
+    fn admit(&mut self, key: IncidentKey, sender: &str, report: &Report, now: u64) -> bool {
+        let (full, frame) = (self.incidents.len() >= MAX_INCIDENTS, self.frame);
+        match self.incidents.entry(key) {
+            Entry::Occupied(mut known) => {
+                let known = known.get_mut();
+                let faithful = known.subject == report.subject
+                    && known.observed == report.observed
+                    && report.confidence <= known.confidence;
+                if report.hops == 0 || !faithful || !known.senders.insert(sender.to_owned()) {
+                    return false;
+                }
+            }
+            Entry::Vacant(slot) => {
+                if report.hops != 0 || full {
+                    return false;
+                }
+                slot.insert(Incident {
+                    subject: report.subject,
+                    observed: report.observed,
+                    confidence: report.confidence,
+                    senders: HashSet::from([sender.to_owned()]),
+                    until_frame: frame + MAX_REPORT_AGE - (now - report.observed),
+                });
+            }
+        }
+        true
+    }
+
     pub fn record(&mut self, noise: Noise) {
         if self.noises.len() >= 512 {
             self.noises.pop_front();
@@ -184,6 +258,8 @@ impl SocialWorld {
         self.noises.retain(|(until, _)| self.frame <= *until);
         self.populations.clear();
         self.signals.retain(|s| self.frame < s.start + s.duration);
+        let frame = self.frame;
+        self.incidents.retain(|_, i| frame <= i.until_frame);
         for (level, players, peers) in levels {
             let mut pop = Population {
                 noises: self
@@ -250,6 +326,57 @@ fn group_id(data: &Table, slot: &str) -> Result<Option<String>> {
         return groups.raw_get(slot);
     }
     Ok(None)
+}
+
+/// Parse `options.report`. Malformed input raises; a well-formed report that
+/// exceeds the hop cap yields `None` so a relay chain simply stops.
+fn parse_report(t: &Table, source: &str, now: u64) -> Result<Option<Report>> {
+    let bad = |what: &str| Error::runtime(format!("report: {what}"));
+    let subject = value_to_vec3(&t.get::<Value>("subject")?)?;
+    if subject
+        .iter()
+        .any(|v| !v.is_finite() || v.abs() > MAX_COORD)
+    {
+        return Err(bad("subject must be finite within +-3e7"));
+    }
+    // Lua vectors are f32. Quantize so a relayed copy compares equal.
+    let subject = subject.map(|v| v as f32 as f64);
+    let whole = |key: &str, default: Option<f64>| -> Result<u64> {
+        let v = t.get::<Option<f64>>(key)?.or(default);
+        v.filter(|v| v.is_finite() && *v >= 0. && v.fract() == 0. && *v <= 1.0e15)
+            .map(|v| v as u64)
+            .ok_or_else(|| bad(&format!("{key} must be a non-negative integer")))
+    };
+    let observed = whole("observed", None)?;
+    if observed > now || now - observed > MAX_REPORT_AGE {
+        return Err(bad("observed must be a past tick no older than 600"));
+    }
+    let hops = whole("hops", Some(0.))?;
+    let confidence = t.get::<Option<f64>>("confidence")?.unwrap_or(1.);
+    if !(0.0..=1.0).contains(&confidence) {
+        return Err(bad("confidence must be 0..1"));
+    }
+    let incident = t.get::<String>("incident")?;
+    name(&incident)?;
+    let origin = t.get::<Option<String>>("origin")?;
+    if let Some(origin) = &origin {
+        name(origin)?;
+    }
+    let origin = origin.unwrap_or_else(|| source.to_owned());
+    if (origin == source) != (hops == 0) {
+        return Err(bad("hops must be 0 exactly when the sender is the origin"));
+    }
+    if hops > MAX_HOPS {
+        return Ok(None);
+    }
+    Ok(Some(Report {
+        subject,
+        observed,
+        origin,
+        incident,
+        confidence,
+        hops,
+    }))
 }
 
 pub(crate) struct Observer<'a> {
@@ -352,6 +479,13 @@ pub(crate) fn install<'s, 'env: 's>(
             let source = profile(lua, data)?.raw_get::<String>("id")?;
             let mut b = bridge.lock().unwrap();
             let tick = b.scheduler.game_time();
+            let report = match options.get::<Option<Table>>("report")? {
+                Some(t) => match parse_report(&t, &source, tick)? {
+                    Some(report) => Some(report),
+                    None => return Ok(false),
+                },
+                None => None,
+            };
             let world = &mut b.social;
             let start = world.frame + 1;
             if world.signals.len() >= MAX_SIGNALS
@@ -360,6 +494,18 @@ pub(crate) fn install<'s, 'env: 's>(
                 })
             {
                 return Ok(false);
+            }
+            if let Some(report) = &report {
+                let key = IncidentKey {
+                    level,
+                    owner: owner.to_owned(),
+                    kind: kind.clone(),
+                    origin: report.origin.clone(),
+                    incident: report.incident.clone(),
+                };
+                if !world.admit(key, &source, report, tick) {
+                    return Ok(false);
+                }
             }
             world.signals.push(Arc::new(Signal {
                 level,
@@ -373,6 +519,7 @@ pub(crate) fn install<'s, 'env: 's>(
                 tick,
                 start,
                 duration: duration as u64,
+                report,
             }));
             Ok(true)
         })?,
@@ -380,15 +527,25 @@ pub(crate) fn install<'s, 'env: 's>(
     mob.set(
         "signals",
         scope.create_function(move |lua, (_, kind): (Table, Option<String>)| {
-            let out = lua.create_table()?;
             let own = data
                 .raw_get::<Option<Table>>(KEY)?
                 .map(|t| t.raw_get::<String>("id"))
                 .transpose()?;
+            let now = bridge.lock().unwrap().scheduler.game_time();
+            // (signal, distance, received strength)
+            let mut heard: Vec<(&Signal, f64, f64)> = Vec::new();
             for s in &population.signals {
                 if s.owner != owner
+                    || level != Some(s.level)
                     || own.as_ref() == Some(&s.source)
                     || kind.as_ref().is_some_and(|k| *k != s.kind)
+                {
+                    continue;
+                }
+                // Our own report coming back around a loop is not news.
+                if let Some(r) = &s.report
+                    && (own.as_ref() == Some(&r.origin)
+                        || now.saturating_sub(r.observed) > MAX_REPORT_AGE)
                 {
                     continue;
                 }
@@ -401,13 +558,54 @@ pub(crate) fn install<'s, 'env: 's>(
                 {
                     continue;
                 }
+                heard.push((s, distance, s.strength * (1. - distance / s.radius)));
+            }
+            // One copy per incident: fewest hops, then strongest reception.
+            let mut best: HashMap<(&str, &str, &str), usize> = HashMap::new();
+            let mut dropped = vec![false; heard.len()];
+            for (i, (s, _, strength)) in heard.iter().enumerate() {
+                let Some(r) = &s.report else { continue };
+                match best.entry((s.kind.as_str(), r.origin.as_str(), r.incident.as_str())) {
+                    Entry::Vacant(slot) => {
+                        slot.insert(i);
+                    }
+                    Entry::Occupied(mut slot) => {
+                        let j = *slot.get();
+                        let rival = &heard[j];
+                        let rival_hops = rival.0.report.as_ref().map_or(0, |r| r.hops);
+                        if (r.hops, -*strength) < (rival_hops, -rival.2) {
+                            dropped[j] = true;
+                            slot.insert(i);
+                        } else {
+                            dropped[i] = true;
+                        }
+                    }
+                }
+            }
+            let out = lua.create_table()?;
+            for (i, (s, distance, strength)) in heard.into_iter().enumerate() {
+                if dropped[i] {
+                    continue;
+                }
                 let record = lua.create_table()?;
                 record.set("kind", s.kind.as_str())?;
                 record.set("source", s.source.as_str())?;
                 record.set("position", vec3_to_lua(s.position))?;
                 record.set("tick", s.tick)?;
                 record.set("distance", distance)?;
-                record.set("strength", s.strength * (1. - distance / s.radius))?;
+                record.set("strength", strength)?;
+                if let Some(r) = &s.report {
+                    let report = lua.create_table()?;
+                    report.set("subject", vec3_to_lua(r.subject))?;
+                    report.set("observed", r.observed)?;
+                    report.set("age", now.saturating_sub(r.observed))?;
+                    report.set("origin", r.origin.as_str())?;
+                    report.set("incident", r.incident.as_str())?;
+                    report.set("confidence", r.confidence)?;
+                    report.set("hops", r.hops)?;
+                    report.set("relayed", r.hops > 0)?;
+                    record.set("report", report)?;
+                }
                 out.raw_push(record)?;
             }
             Ok(out)
@@ -562,6 +760,494 @@ mod tests {
             mob:set_group("family",nil)
             assert(mob:group_neighbors("family")==nil)
         "#,
+        )
+    }
+
+    struct Rig {
+        lua: Lua,
+        bridge: Arc<Mutex<SharedBridge>>,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let lua = Lua::new();
+            lua.sandbox(true).unwrap();
+            Rig {
+                lua,
+                bridge: Arc::new(Mutex::new(SharedBridge::default())),
+            }
+        }
+
+        fn animal(&self) -> Table {
+            self.lua.create_table().unwrap()
+        }
+
+        fn time(&self, tick: u64) {
+            self.bridge.lock().unwrap().scheduler.set_game_time(tick);
+        }
+
+        fn publish(&self, levels: &[LevelRef]) {
+            let levels = levels.iter().map(|l| (*l, vec![], vec![])).collect();
+            self.bridge.lock().unwrap().social.publish(levels);
+        }
+
+        fn run(
+            &self,
+            data: &Table,
+            level: LevelRef,
+            x: f64,
+            owner: &str,
+            script: &str,
+        ) -> Result<()> {
+            let population = self.bridge.lock().unwrap().social.population(Some(level));
+            self.lua
+                .scope(|scope| {
+                    let mob = self.lua.create_table()?;
+                    install(
+                        scope,
+                        &mob,
+                        Observer {
+                            id: 1,
+                            pos: [x, 0., 0.],
+                            level: Some(level),
+                            owner,
+                            data,
+                            bridge: &self.bridge,
+                            population: &population,
+                        },
+                    )?;
+                    self.lua.globals().set("mob", mob)?;
+                    self.lua.load(script).exec()
+                })
+                .map_err(|e| Error::runtime(format!("{e}\n--- script ---{script}")))
+        }
+    }
+
+    const ORIGIN: &str = r#"
+        mob:set_group("herd", "h")
+        ORIGIN = mob:social_id()
+        SUBJECT = vector.create(40, 64, -12)
+        assert(mob:emit_signal("danger", {group="herd", radius=16, duration=20, report={
+            subject=SUBJECT, observed=95, confidence=0.9, incident="wolf-1"}}))
+    "#;
+    // Relay everything heard, one hop further and a little less sure.
+    const RELAY: &str = r#"
+        mob:set_group("herd", "h")
+        local calls = mob:signals("danger")
+        assert(#calls == 1, "expected one report, got " .. #calls)
+        local r = calls[1].report
+        HEARD = r
+        RELAYED = mob:emit_signal("danger", {group="herd", radius=16, report={
+            subject=r.subject, observed=r.observed, origin=r.origin,
+            incident=r.incident, confidence=r.confidence * 0.7, hops=r.hops + 1}})
+    "#;
+
+    #[test]
+    fn report_keeps_subject_apart_from_caller_and_validates_fields() -> Result<()> {
+        let rig = Rig::new();
+        let a = level(DimensionKey::OVERWORLD);
+        rig.time(100);
+        let (sender, receiver) = (rig.animal(), rig.animal());
+        rig.run(&sender, a, 0., "demo", ORIGIN)?;
+        rig.run(
+            &sender,
+            a,
+            0.,
+            "demo",
+            r#"assert(not mob:emit_signal("danger", {group="herd", report={
+            subject=SUBJECT, observed=95, incident="wolf-1"}}))"#,
+        )?;
+        rig.publish(&[a]);
+        rig.run(
+            &receiver,
+            a,
+            4.,
+            "demo",
+            r#"
+            mob:set_group("herd", "h")
+            local calls = mob:signals("danger")
+            assert(#calls == 1 and calls[1].strength == 0.75)
+            -- The caller's position stays the caller's; the subject is separate.
+            assert(calls[1].position == vector.create(0, 0, 0))
+            local r = calls[1].report
+            assert(r.subject == SUBJECT and r.observed == 95 and r.age == 5)
+            assert(r.origin == ORIGIN and r.incident == "wolf-1")
+            assert(r.confidence == 0.9 and r.hops == 0 and not r.relayed)
+            assert(calls[1].source == ORIGIN)
+            assert(mob:emit_signal("alarm", {group="herd"}))
+        "#,
+        )?;
+        // Reading is not consuming, and plain signals gain no report field.
+        rig.publish(&[a]);
+        rig.run(
+            &receiver,
+            a,
+            4.,
+            "demo",
+            r#"assert(#mob:signals("danger") == 1 and mob:signals("alarm")[1] == nil)"#,
+        )?;
+        rig.run(
+            &sender,
+            a,
+            0.,
+            "demo",
+            r#"assert(#mob:signals("danger") == 0)"#,
+        )?;
+        // One emission per origin incident: re-emitting cannot refresh it.
+        rig.run(
+            &sender,
+            a,
+            0.,
+            "demo",
+            r#"assert(not mob:emit_signal("danger", {group="herd", report={
+            subject=SUBJECT, observed=95, incident="wolf-1"}}))"#,
+        )?;
+
+        let bad = |report: &str| {
+            let script = format!(
+                r#"assert(not pcall(function() mob:emit_signal("danger", {{report={report}}}) end), "accepted")"#
+            );
+            rig.run(&sender, a, 0., "demo", &script)
+        };
+        for report in [
+            r#"{observed=95, incident="x"}"#,
+            r#"{subject=vector.create(0,0,0), incident="x"}"#,
+            r#"{subject=vector.create(0,0,0), observed=95}"#,
+            r#"{subject=vector.create(0/0,0,0), observed=95, incident="x"}"#,
+            r#"{subject=vector.create(1e9,0,0), observed=95, incident="x"}"#,
+            r#"{subject=vector.create(0,0,0), observed=101, incident="x"}"#,
+            r#"{subject=vector.create(0,0,0), observed=95.5, incident="x"}"#,
+            r#"{subject=vector.create(0,0,0), observed=95, incident=""}"#,
+            r#"{subject=vector.create(0,0,0), observed=95, incident="x", confidence=1.5}"#,
+            r#"{subject=vector.create(0,0,0), observed=95, incident="x", hops=1}"#,
+            r#"{subject=vector.create(0,0,0), observed=95, incident="x", origin="o"}"#,
+        ] {
+            bad(report)?;
+        }
+        rig.time(1000);
+        bad(r#"{subject=vector.create(0,0,0), observed=300, incident="old"}"#)
+    }
+
+    #[test]
+    fn chain_is_hop_capped_and_loops_cannot_refresh_or_forge() -> Result<()> {
+        let rig = Rig::new();
+        let a = level(DimensionKey::OVERWORLD);
+        rig.time(100);
+        let herd: Vec<(Table, f64)> = (0..5).map(|i| (rig.animal(), i as f64 * 10.)).collect();
+        rig.run(&herd[0].0, a, 0., "demo", ORIGIN)?;
+        for (i, (animal, x)) in herd.iter().enumerate().skip(1) {
+            rig.publish(&[a]);
+            rig.run(animal, a, *x, "demo", RELAY)?;
+            // Hops 1, 2, 3 relay; the fourth hop is refused, not raised.
+            let hops = i as u64;
+            rig.run(
+                animal,
+                a,
+                *x,
+                "demo",
+                &format!(
+                    "assert(HEARD.hops == {} and HEARD.relayed == {}); assert(RELAYED == {})
+                     assert(HEARD.subject == SUBJECT and HEARD.observed == 95 and HEARD.origin == ORIGIN)
+                     assert(math.abs(HEARD.confidence - 0.9 * 0.7 ^ {}) < 1e-9)",
+                    hops - 1,
+                    hops > 1,
+                    hops <= 3,
+                    hops - 1
+                ),
+            )?;
+        }
+        rig.publish(&[a]);
+        // The origin ignores its own report coming back round the loop.
+        rig.run(
+            &herd[0].0,
+            a,
+            0.,
+            "demo",
+            "assert(#mob:signals('danger') == 0)",
+        )?;
+        // B hears the origin and later relays; it keeps the fewest-hop copy
+        // and cannot relay the incident a second time.
+        rig.run(
+            &herd[1].0,
+            a,
+            10.,
+            "demo",
+            r#"
+            local calls = mob:signals("danger")
+            assert(#calls == 1 and calls[1].report.hops == 0 and calls[1].source == ORIGIN)
+            assert(not mob:emit_signal("danger", {group="herd", report={
+                subject=SUBJECT, observed=95, origin=ORIGIN, incident="wolf-1", hops=1}}))
+        "#,
+        )?;
+        // A middle animal cannot move the subject, backdate it or add confidence.
+        let forged = |fields: &str| {
+            format!(
+                r#"assert(not mob:emit_signal("danger", {{group="herd", report={{
+                    origin=ORIGIN, incident="wolf-1", hops=1, {fields}}}}}))"#
+            )
+        };
+        let fresh = rig.animal();
+        for fields in [
+            "subject=vector.create(41,64,-12), observed=95, confidence=0.5",
+            "subject=SUBJECT, observed=96, confidence=0.5",
+            "subject=SUBJECT, observed=95, confidence=0.95",
+        ] {
+            rig.run(
+                &fresh,
+                a,
+                5.,
+                "demo",
+                &format!("mob:set_group('herd','h') {}", forged(fields)),
+            )?;
+        }
+        // An unknown origin cannot be relayed, nor a known one in another mod.
+        rig.run(
+            &fresh,
+            a,
+            5.,
+            "demo",
+            r#"assert(not mob:emit_signal("danger", {report={subject=SUBJECT, observed=95,
+                origin="ghost", incident="wolf-1", hops=1}}))"#,
+        )?;
+        rig.run(
+            &fresh,
+            a,
+            5.,
+            "other",
+            &format!(
+                "mob:set_group('herd','h') {}",
+                forged("subject=SUBJECT, observed=95, confidence=0.5")
+            ),
+        )
+    }
+
+    #[test]
+    fn conflicts_membership_isolation_and_expiry() -> Result<()> {
+        let rig = Rig::new();
+        let (a, b) = (level(DimensionKey::OVERWORLD), level(DimensionKey::NETHER));
+        rig.time(100);
+        let (west, east, rover) = (rig.animal(), rig.animal(), rig.animal());
+        let report = |name: &str, x: i32, incident: &str| {
+            format!(
+                r#"mob:set_group("herd", "h"); {name} = mob:social_id()
+                assert(mob:emit_signal("danger", {{group="herd", radius=30, duration=30, report={{
+                    subject=vector.create({x}, 64, 0), observed=90, incident="{incident}"}}}}))"#
+            )
+        };
+        rig.run(&west, a, -10., "demo", &report("WEST", -50, "wolf-west"))?;
+        rig.run(&east, a, 10., "demo", &report("EAST", 50, "wolf-east"))?;
+        rig.publish(&[a, b]);
+        let join = r#"mob:set_group("herd", "h")"#;
+        rig.run(
+            &rover,
+            a,
+            0.,
+            "demo",
+            &format!(
+                r#"{join}
+                local calls = mob:signals("danger")
+                -- Conflicting reports stay separate with their own provenance.
+                assert(#calls == 2)
+                local by = {{}}
+                for _, c in ipairs(calls) do by[c.report.incident] = c.report end
+                assert(by["wolf-west"].subject.x == -50 and by["wolf-west"].origin == WEST)
+                assert(by["wolf-east"].subject.x == 50 and by["wolf-east"].origin == EAST)"#
+            ),
+        )?;
+        let count = |data: &Table, level, x, owner, expect: usize| {
+            rig.run(
+                data,
+                level,
+                x,
+                owner,
+                &format!("assert(#mob:signals('danger') == {expect})"),
+            )
+        };
+        // Loss of contact: out of range means nothing is delivered; no group
+        // membership is lost and nothing is remembered by the engine.
+        count(&rover, a, 35., "demo", 1)?; // only the east caller is within 30
+        count(&rover, a, 100., "demo", 0)?;
+        // Isolation by level and by mod.
+        count(&rover, b, 0., "demo", 0)?;
+        count(&rover, a, 0., "other", 0)?;
+        // Departure: leaving the herd stops delivery; a departed animal cannot
+        // address the herd either. Rejoining the same key sees live reports
+        // again, a different key does not.
+        rig.run(&rover, a, 0., "demo", r#"mob:set_group("herd", nil)"#)?;
+        count(&rover, a, 0., "demo", 0)?;
+        rig.run(
+            &rover,
+            a,
+            0.,
+            "demo",
+            r#"assert(not mob:emit_signal("danger", {group="herd", report={
+            subject=vector.create(0,0,0), observed=90, incident="late"}}))"#,
+        )?;
+        rig.run(&rover, a, 0., "demo", r#"mob:set_group("herd", "other")"#)?;
+        count(&rover, a, 0., "demo", 0)?;
+        rig.run(&rover, a, 0., "demo", join)?;
+        count(&rover, a, 0., "demo", 2)?;
+        // Past the signal's own duration it is gone for everyone.
+        for _ in 0..30 {
+            rig.publish(&[a, b]);
+        }
+        count(&rover, a, 0., "demo", 0)
+    }
+
+    #[test]
+    fn report_expires_at_delivery_and_ledger_is_bounded() -> Result<()> {
+        let rig = Rig::new();
+        let a = level(DimensionKey::OVERWORLD);
+        rig.time(600);
+        let (sender, receiver) = (rig.animal(), rig.animal());
+        rig.run(
+            &sender,
+            a,
+            0.,
+            "demo",
+            r#"assert(mob:emit_signal("water", {duration=200, report={
+                subject=vector.create(5,63,5), observed=20, incident="pond"}}))"#,
+        )?;
+        rig.publish(&[a]);
+        let seen = |expect: usize| {
+            rig.run(
+                &receiver,
+                a,
+                1.,
+                "demo",
+                &format!("assert(#mob:signals('water') == {expect})"),
+            )
+        };
+        seen(1)?; // age 580
+        rig.time(630); // age 610: the signal is live, the observation is not
+        seen(0)?;
+        assert_eq!(rig.bridge.lock().unwrap().social.incidents.len(), 1);
+        for _ in 0..700 {
+            rig.publish(&[a]);
+        }
+        assert!(rig.bridge.lock().unwrap().social.incidents.is_empty());
+        // Several kinds per frame so incidents (live 600 frames) outnumber
+        // signals (live 20): the ledger, not the signal queue, must say no.
+        let animal = rig.animal();
+        rig.time(1000);
+        let mut accepted = 0;
+        for n in 0..MAX_INCIDENTS + 16 {
+            if n % 4 == 0 {
+                rig.publish(&[a]);
+            }
+            let script = format!(
+                r#"OK = mob:emit_signal("k{}", {{radius=1, report={{
+                    subject=vector.create(0,0,0), observed=1000, incident="p{n}"}}}})"#,
+                n % 4
+            );
+            rig.run(&animal, a, 0., "demo", &script)?;
+            accepted += usize::from(rig.lua.globals().get::<bool>("OK")?);
+        }
+        assert_eq!(accepted, MAX_INCIDENTS);
+        assert_eq!(
+            rig.bridge.lock().unwrap().social.incidents.len(),
+            MAX_INCIDENTS
+        );
+        Ok(())
+    }
+
+    /// Engine and `memory.luau` together: firsthand sighting, relayed rumors,
+    /// the hop cap, and the loop back to the origin.
+    #[test]
+    fn memory_helper_shares_and_relays_reports_end_to_end() -> Result<()> {
+        let rig = Rig::new();
+        let a = level(DimensionKey::OVERWORLD);
+        let memory = rig
+            .lua
+            .load(include_str!(
+                "../../../finality/examples/herding/memory.luau"
+            ))
+            .eval::<Table>()?;
+        rig.lua.globals().set("Memory", memory)?;
+        rig.time(100);
+        let herd: Vec<(Table, f64)> = (0..5).map(|i| (rig.animal(), i as f64 * 10.)).collect();
+        let hear = r#"
+            mob:set_group("herd", "h")
+            STATES = STATES or {}
+            STATES[mob:social_id()] = STATES[mob:social_id()] or Memory.new()
+            STATE = STATES[mob:social_id()] -- one memory per animal
+            local now = horizon_now
+            LAST = nil
+            for _, call in ipairs(mob:signals("danger")) do
+                local record, is_new, status = Memory.observe_report(
+                    STATE, now, call, {dimension = "minecraft:overworld"})
+                assert(record and status == "new", tostring(status))
+                assert(call.position ~= call.report.subject)
+                LAST = record
+            end
+            if LAST then
+                local report, why = Memory.report_for(STATE, now, LAST, {origin = mob:social_id()})
+                SHARED = report and mob:emit_signal("danger",
+                    {group = "herd", radius = 16, report = report})
+                WHY = why
+            end
+        "#;
+        // The origin saw the wolf itself and shares it as its own report.
+        rig.run(
+            &herd[0].0,
+            a,
+            0.,
+            "demo",
+            r#"
+            mob:set_group("herd", "h")
+            local state = Memory.new()
+            local record = Memory.observe(state, 100, {
+                sense = "sight", kind = "wolf", tick = 97, danger = true,
+                position = vector.create(40, 64, -12), dimension = "minecraft:overworld"})
+            assert(record.provenance == "witnessed")
+            local report = Memory.report_for(state, 100, Memory.recall(state, 100)[1],
+                {origin = mob:social_id()})
+            assert(report.hops == 0 and report.observed == 97 and report.origin == mob:social_id())
+            assert(mob:emit_signal("danger", {group = "herd", radius = 16, report = report}))
+            -- Bare alarms carry no subject, so there is nothing to relay.
+            Memory.observe(state, 100, {sense = "report", kind = "alarm", tick = 99,
+                position = vector.create(1, 2, 3), source = "x"})
+            local bare = Memory.recall(state, 100, {channel = "report"})[1]
+            local none, why = Memory.report_for(state, 100, bare, {origin = mob:social_id()})
+            assert(none == nil and why == "unattributed")
+        "#,
+        )?;
+        let expect = [("reported", 0), ("rumor", 1), ("rumor", 2), ("rumor", 3)];
+        for (i, (provenance, hops)) in expect.iter().enumerate() {
+            rig.publish(&[a]);
+            rig.lua.globals().set("horizon_now", 100)?;
+            let (animal, x) = &herd[i + 1];
+            rig.run(animal, a, *x, "demo", hear)?;
+            rig.run(
+                animal,
+                a,
+                *x,
+                "demo",
+                &format!(
+                    r#"
+                    assert(LAST.provenance == "{provenance}" and LAST.hops == {hops})
+                    assert(LAST.tick == 97 and LAST.direct == false)
+                    assert(LAST.x == 40 and LAST.z == -12) -- never the caller's position
+                    local view = Memory.assess(STATE, 100, {{dimension = "minecraft:overworld"}})
+                    assert(view.threat == nil, "a report is not a threat")
+                    assert(view.reported.position == vector.create(40, 64, -12))
+                    assert(view.reported.hops == {hops} and view.reported.provenance == "{provenance}")
+                    -- Each hop is discounted, and the report is capped at three hops.
+                    assert(math.abs(LAST.strength - 0.7 ^ {hops}) < 1e-6)
+                    assert(SHARED == {}, tostring(WHY)) -- nil: capped, nothing was emitted
+                    assert({hops} < 3 or WHY == "hops")"#,
+                    if *hops < 3 { "true" } else { "nil" }
+                ),
+            )?;
+        }
+        // The loop closes: the origin hears its own report back and ignores it.
+        rig.publish(&[a]);
+        rig.run(
+            &herd[0].0,
+            a,
+            0.,
+            "demo",
+            r#"assert(#mob:signals("danger") == 0)"#,
         )
     }
 }

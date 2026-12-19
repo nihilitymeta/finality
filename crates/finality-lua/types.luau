@@ -103,11 +103,38 @@ export type GroupNeighbors = {
     spread: number?,
 }
 
+-- Optional bounded claim about a remembered subject. `subject` is where the
+-- observer believes the water or danger is; the signal's own `position` stays
+-- the caller's. Hops are capped at 3 and `observed` may be at most 600 ticks
+-- old. A relay keeps `origin`, `incident`, `subject`, `observed` and cannot
+-- exceed the origin's `confidence`; `hops` is 0 exactly when the sender is the
+-- origin. Violations raise; a refused relay returns false from emit_signal.
+export type SignalReportOptions = {
+    subject: vector,
+    observed: number, -- original observation tick (integer, <= horizon.game_time())
+    incident: string, -- 1..96 bytes, unique per origin
+    origin: string?, -- social_id of the first observer; omit when it is the sender
+    confidence: number?, -- 0..1, default 1
+    hops: number?, -- 0..3, default 0
+}
+
+export type SignalReport = {
+    subject: vector,
+    observed: number,
+    age: number, -- game ticks since `observed`
+    origin: string,
+    incident: string,
+    confidence: number,
+    hops: number,
+    relayed: boolean, -- hops > 0: a rumor, not the sender's own sighting
+}
+
 export type SignalOptions = {
     group: string?,
     radius: number?,
     duration: number?,
     strength: number?,
+    report: SignalReportOptions?,
 }
 
 export type SocialSignal = {
@@ -117,6 +144,7 @@ export type SocialSignal = {
     distance: number,
     strength: number,
     tick: number,
+    report: SignalReport?,
 }
 
 export type HeardEvent = {

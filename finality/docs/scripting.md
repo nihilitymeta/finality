@@ -36,7 +36,7 @@ It stays **headless** (no `egui`, `wgpu`, or `winit` dependency). For the UI/dev
 
 See [Sight and hearing](perception.md) for directional vision, recent server events and a short-term memory example.
 
-See [Social perception](social.md) for goal methods that expose group membership, local movement and calls.
+See [Social perception](social.md) for goal methods that expose group membership, local movement and calls, including bounded collective reports that carry a remembered subject position.
 
 For a reusable decision helper that combines family bonds, separation, alarms and exploration, see the [herding example](../examples/herding/README.md).
 

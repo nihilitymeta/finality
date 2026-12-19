@@ -82,6 +82,92 @@ signals across the runtime). Invalid parameters raise a Luau error. Calls
 are transient. See the [herding example](../examples/herding/README.md)
 for translating observations into decisions.
 
+## Collective reports
+
+A signal can carry an optional `report`: a bounded claim about where something
+*is*, separate from where the caller *stands*. Use it to share water or danger
+without any global herd registry. Each animal keeps its own memory; the report
+only travels through the same local, next-snapshot signal delivery.
+
+```lua
+-- The witness shares what it saw. `subject` is the wolf, not the witness.
+mob:emit_signal("danger", {group="herd", radius=24, report={
+    subject=wolf_position, observed=horizon.ticks() - 3,
+    incident="wolf@" .. tick, confidence=0.9,
+}})
+
+-- A herd member hears it and may pass it on, one hop further.
+for _, call in ipairs(mob:signals("danger")) do
+    local r = call.report
+    if r and r.hops < 3 then
+        mob:emit_signal("danger", {group="herd", report={
+            subject=r.subject, observed=r.observed, origin=r.origin,
+            incident=r.incident, confidence=r.confidence, hops=r.hops + 1,
+        }})
+    end
+end
+```
+
+Fields (all validated at emission; limits are in ticks, blocks or bytes):
+
+| Field | Rule |
+| --- | --- |
+| `subject` | Finite vector, each coordinate within ±3e7. Never replaced by the caller position. |
+| `observed` | Integer game tick, not in the future and at most 600 ticks old. |
+| `incident` | Required name (1–96 bytes). Unique per origin; a new event needs a new ID. |
+| `origin` | `social_id` of the first observer. Omit when the sender is the origin. |
+| `confidence` | 0–1 (default 1), the observer's belief at `observed`. |
+| `hops` | Integer 0–3 (default 0). It must be 0 exactly when the sender is the origin. |
+
+Invalid fields raise. Policy refusals return `false`: a fourth hop, a second
+emission of the same incident by the same animal, a relay whose origin is
+unknown to this runtime, a relay that changes the subject or `observed`, or one
+with more confidence than the origin claimed, and a full ledger (1,024 active
+incidents). The ledger is per mod, level and kind and expires incidents when
+their observation passes 600 ticks. It is not saved: after a restart a chain in
+flight cannot be extended, which fails safe.
+
+Delivery adds `report` to `signals()` entries with `subject`, `observed`, `age`,
+`origin`, `incident`, `confidence`, `hops` and `relayed`. In addition to the
+usual level, mod, group and radius checks, a report is hidden when its origin is
+the listener (a loop returning home) or when its observation is more than 600
+ticks old, even if the signal itself has duration left. Only one copy per
+kind, origin and incident is returned: the fewest hops, then the strongest
+reception. So a loop or a late duplicate cannot refresh a listener's
+confidence or expiry, and reports from different origins or incidents are
+**never merged**, which keeps conflicting accounts distinguishable.
+
+Provenance is what the receiver can tell, not what the engine can prove:
+`hops == 0` means the sender claims it saw the subject itself, `relayed` means a
+rumor. A relay cannot lower its `hops`, but nothing verifies that a sender
+actually heard what it relays beyond the ledger rules above. Treat all reports
+as evidence of a place to check, never as a confirmed target.
+
+Normal knowledge stays per animal. A report only becomes knowledge when a goal
+stores it (see `Memory.observe_report` in the [herding example](../examples/herding/README.md)).
+An opt-in hive that shares one pool across a herd would be a separate policy
+and is deliberately not part of this API.
+
+### Walls and range
+
+Local signals, collective reports included, ignore walls: a member behind a
+cliff hears a call within `radius`. Vanilla game events are handled separately
+by [hearing](perception.md), which does muffle by terrain. If a mod wants a
+report to count only with a clear path, check `mob:has_line_of_sight` or a
+reachable-area query before trusting it; the engine does not.
+
+### Contact, departure and rejoin
+
+- **Loss of contact** (out of `radius`, or the signal expires): nothing more is
+  delivered. Reports already stored in memory keep fading from `observed`.
+- **Departure** (`set_group("herd", nil)`): live signals for that group stop
+  reaching the animal, and it can no longer address the group (`emit_signal`
+  returns false). What it already knows stays its own, including reports from
+  others; call `Memory.forget(state, {channel="report"})` to drop those.
+- **Rejoin** with the same key receives signals that are still live and
+  duplicates of incidents it already remembers are ignored. A different key
+  never receives the old group's calls.
+
 ## Reproducing the populated goal test
 
 With the [prepared 26.3 environment](navigation.md), run:

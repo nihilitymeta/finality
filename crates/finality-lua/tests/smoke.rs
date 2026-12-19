@@ -313,6 +313,159 @@ end
     assert!(verify.call::<bool>(loaded).unwrap());
 }
 
+#[test]
+fn collective_reports_stay_distinct_expire_and_survive_reload() {
+    let dir = tempdir().unwrap();
+    write_script(
+        dir.path(),
+        "scripts/memory.luau",
+        include_str!("../../../finality/examples/herding/memory.luau"),
+    );
+    write_script(dir.path(), "scripts/init.luau", "");
+    let rt = LuauRuntime::new(vec![ScriptPackage {
+        mod_id: "social".into(),
+        path: dir.path().to_owned(),
+    }])
+    .unwrap();
+    let prelude = r#"
+local Memory = require("@social/memory")
+local DIM = {dimension = "minecraft:overworld"}
+-- Shaped exactly like an entry of mob:signals(); `position` is the CALLER.
+local function call(origin, incident, x, hops, confidence, observed, strength)
+    return {
+        kind = "danger", source = "relayer", position = vector.create(0, 64, 0),
+        tick = 99, distance = 3, strength = strength or 0.5,
+        report = {
+            subject = vector.create(x, 64, 0), observed = observed or 95,
+            age = 0, origin = origin, incident = incident,
+            confidence = confidence, hops = hops, relayed = hops > 0,
+        },
+    }
+end
+"#;
+    let make = rt
+        .lua()
+        .load(format!(
+            r#"{prelude}
+return function()
+    local state = Memory.new()
+    -- Own firsthand evidence, kept apart from what the herd says.
+    Memory.observe(state, 100, {{sense = "sight", kind = "danger", tick = 98,
+        position = vector.create(3, 64, 4), dimension = DIM.dimension, danger = true}})
+    local east = call("east-id", "wolf-east", 50, 0, 0.9)
+    local west = call("west-id", "wolf-west", -50, 2, 0.8, 96)
+    local r1, new1, s1 = Memory.observe_report(state, 100, east, DIM)
+    local r2, new2, s2 = Memory.observe_report(state, 100, west, DIM)
+    assert(new1 and s1 == "new" and new2 and s2 == "new")
+    assert(r1.x == 50 and r1.z == 0, "subject, not the caller")
+    assert(r1.provenance == "reported" and r1.hops == 0 and not r1.direct)
+    assert(r2.provenance == "rumor" and r2.hops == 2 and r2.origin == "west-id")
+    assert(math.abs(r1.strength - 0.9) < 1e-9 and math.abs(r2.strength - 0.8 * 0.49) < 1e-9)
+    assert(r1.tick == 95 and r2.tick == 96, "ages from the original observation")
+
+    -- Conflicting reports remain two records with their own provenance.
+    local clash = Memory.conflicts(state, 100, {{kind = "danger", dimension = DIM.dimension}})
+    assert(#clash == 1 and math.abs(clash[1].distance - 100) < 1e-4)
+    assert(clash[1].a.incident ~= clash[1].b.incident)
+    assert(#Memory.recall(state, 100, {{channel = "report"}}) == 2)
+    local view = Memory.assess(state, 100, DIM)
+    assert(view.threat == vector.create(3, 64, 4), "only firsthand evidence is a threat")
+    assert(view.reported.provenance == "reported" and view.reported.position == vector.create(50, 64, 0))
+
+    -- Hearing the same incident again, even via a shorter path or a loop, never
+    -- refreshes the original tick or the strength; it only improves provenance.
+    local again = Memory.observe_report(state, 130, call("west-id", "wolf-west", -50, 2, 0.8, 96), DIM)
+    local _, was_new, status = Memory.observe_report(state, 130,
+        call("west-id", "wolf-west", -50, 1, 0.8, 96), DIM)
+    assert(not was_new and status == "duplicate" and again.tick == 96)
+    assert(r2.hops == 1 and r2.provenance == "rumor" and r2.tick == 96)
+    assert(Memory.observe_report(state, 130, call("west-id", "wolf-west", -50, 0, 0.8, 96), DIM).provenance == "reported")
+    -- A copy that is further along (a loop) changes nothing at all.
+    local _, _, loop = Memory.observe_report(state, 140, call("west-id", "wolf-west", -50, 3, 0.8, 96), DIM)
+    assert(loop == "duplicate" and r2.hops == 0 and r2.tick == 96)
+    assert(#state.records == 3 and math.abs(r2.strength - 0.8) < 1e-9)
+
+    -- Bad reports are refused and leave the memory alone.
+    for _, bad in ipairs({{
+        call("a", "i", 1, 4, 0.9), -- beyond the hop cap
+        call("a", "i", 1, 0, 0), -- no confidence
+        call("a", "i", 1, 0, 0.9, 101), -- observed in the future
+        call("a", "i", 1, 0, 0.9, -600), -- observed too long ago
+        {{kind = "danger", position = vector.create(1, 2, 3), strength = 1}}, -- no report
+    }}) do
+        local record, _, why = Memory.observe_report(state, 100, bad, DIM)
+        assert(record == nil and why == "invalid")
+    end
+    local _, _, faint = Memory.observe_report(state, 100, call("a", "i", 1, 0, 0.9, 95, 0.05), DIM)
+    assert(faint == "faint" and #state.records == 3)
+
+    -- Sharing: relay is one hop further with the origin's claim unchanged.
+    local rec = Memory.recall(state, 100, {{channel = "report", source = "east-id"}})[1]
+    local out = Memory.report_for(state, 100, rec, {{origin = "me"}})
+    assert(out.hops == 1 and out.origin == "east-id" and out.incident == "wolf-east")
+    assert(out.observed == 95 and out.confidence == 0.9 and out.subject == vector.create(50, 64, 0))
+    local _, why = Memory.report_for(state, 100, rec, {{origin = "east-id"}})
+    assert(why == "own")
+    local mine = Memory.recall(state, 100, {{direct = true}})[1]
+    local own = Memory.report_for(state, 100, mine, {{origin = "me"}})
+    assert(own.hops == 0 and own.origin == "me" and own.observed == 98 and #own.incident <= 96)
+    local capped = Memory.recall(state, 100, {{source = "west-id"}})[1]
+    capped.hops = 3
+    assert(select(2, Memory.report_for(state, 100, capped, {{origin = "me"}})) == "hops")
+    assert(select(2, Memory.report_for(state, 800, mine, {{origin = "me"}})) == "old")
+    assert(select(2, Memory.report_for(state, 100, rec, {{origin = "me", min_confidence = 0.95}})) == "faded")
+    return state
+end
+"#
+        ))
+        .set_name("=make_state")
+        .eval::<Function>()
+        .unwrap();
+    let state = make.call::<Table>(()).unwrap();
+
+    // Reload: only what the animal itself remembers is saved; signals are not.
+    let saved = lua_table_to_state(&state).encode_nbt().unwrap();
+    let restored = EntityAiState::decode_nbt(&saved).unwrap();
+    let loaded = state_to_lua_table(rt.lua(), &restored).unwrap();
+    let verify = rt
+        .lua()
+        .load(format!(
+            r#"{prelude}
+return function(state)
+    local reports = Memory.recall(state, 100, {{channel = "report"}})
+    assert(#reports == 2)
+    for _, r in ipairs(reports) do
+        assert(type(r.origin) == "string" and type(r.incident) == "string")
+        assert(type(r.hops) == "number" and type(r.reported) == "number")
+        assert(r.position.x == 50 or r.position.x == -50)
+    end
+    local east = Memory.recall(state, 100, {{source = "east-id"}})[1]
+    assert(east.provenance == "reported" and east.tick == 95)
+    -- Re-delivery after the reload is still a duplicate, not fresh news.
+    local _, was_new, status = Memory.observe_report(state, 140,
+        call("east-id", "wolf-east", 50, 0, 0.9), DIM)
+    assert(not was_new and status == "duplicate")
+    assert(Memory.recall(state, 140, {{source = "east-id"}})[1].tick == 95)
+    -- Leaving the herd keeps what the animal saw; the herd's word is forgotten.
+    assert(Memory.forget(state, {{channel = "report"}}) == 2)
+    local left = Memory.recall(state, 140)
+    assert(#left == 1 and left[1].direct and left[1].provenance == "witnessed")
+    -- Rejoining delivers new reports, never the forgotten ones' old confidence.
+    local back, was_back = Memory.observe_report(state, 150,
+        call("east-id", "wolf-east", 50, 0, 0.9), DIM)
+    assert(was_back and back.tick == 95 and back.provenance == "reported")
+    -- Everything fades below the floor and goes: no permanent knowledge.
+    assert(#Memory.recall(state, 400) == 0 and #state.records == 0)
+    return true
+end
+"#
+        ))
+        .set_name("=verify_state")
+        .eval::<Function>()
+        .unwrap();
+    assert!(verify.call::<bool>(loaded).unwrap());
+}
+
 impl WorldView for TestWorld {
     fn block_id(&self, x: i32, y: i32, z: i32) -> Option<String> {
         self.blocks.get(&(x, y, z)).cloned()

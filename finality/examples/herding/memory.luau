@@ -2,6 +2,8 @@
 -- Store the returned state in mob.data; all saved positions are plain numbers.
 -- Hearing produces disturbances (never an inferred attacker identity), sight
 -- produces firsthand sightings, and social signals produce secondhand reports.
+-- A report is either a bare alarm (the position is the caller's) or a bounded
+-- report with its own subject position. Reports never become a threat.
 local Memory = {}
 
 local DEFAULTS = {
@@ -15,6 +17,13 @@ local DEFAULTS = {
     alertThreshold = 0.2,
     threatThreshold = 0.1,
     interestThreshold = 0.05,
+    -- Collective reports. maxHops and reportMaxAge mirror the engine's caps
+    -- (3 and 600): the engine refuses anything beyond them.
+    maxHops = 3,
+    reportMaxAge = 600,
+    hopDecay = 0.7,
+    shareThreshold = 0.2,
+    conflictDistance = 16,
 }
 
 local CHANNELS = {
@@ -126,6 +135,20 @@ function Memory.observe(state, now, observation)
     if sense ~= "hearing" and observation.source ~= nil then
         source = tostring(observation.source)
     end
+    -- A bounded report names its origin and incident; those, not the relaying
+    -- animal, identify it, so every path to one incident coalesces.
+    local origin, incident, hops
+    if sense == "report" and observation.incident ~= nil then
+        origin = if observation.origin ~= nil then tostring(observation.origin) else ""
+        incident = tostring(observation.incident)
+        hops = observation.hops
+        if hops == nil then hops = 0 end
+        if origin == "" or incident == "" or not finite(hops) or hops < 0
+            or hops ~= math.floor(hops) then
+            return nil, false, "invalid"
+        end
+        source = origin
+    end
     local coarse = math.max(1, setting(state, "coarse"))
     local cell = string.format(
         "%d:%d:%d",
@@ -134,7 +157,8 @@ function Memory.observe(state, now, observation)
         math.floor(z / coarse)
     )
     -- Stable social identity when known, otherwise a deliberately coarse place.
-    local identity = if source then "id:" .. source else "at:" .. cell
+    local identity = if incident then "rep:" .. origin .. ":" .. incident
+        elseif source then "id:" .. source else "at:" .. cell
     local key = table.concat({dimension, sense, kind, identity}, "|")
     -- heard() has no event ID. Coalesce same-tick events at the same memory key;
     -- an optional caller-provided ID can distinguish genuinely different events.
@@ -143,6 +167,11 @@ function Memory.observe(state, now, observation)
         else "tick:" .. tostring(tick) .. ":" .. key
 
     local direct = sense ~= "report"
+    local provenance = if sense == "hearing" then "heard"
+        elseif direct then "witnessed"
+        elseif hops == 0 then "reported" -- the sender saw it itself
+        elseif hops then "rumor" -- relayed at least once
+        else "reported"
     local danger = observation.danger == true or sense == "pain"
     local harm = observation.pain == true or sense == "pain"
 
@@ -159,11 +188,21 @@ function Memory.observe(state, now, observation)
         if tick < (record.tick or tick) then
             return record, false, "stale"
         end
+        -- A closer copy of the same report is better evidence of who saw it,
+        -- but it never moves the original tick, so it cannot extend the memory.
+        local function closer()
+            if hops and hops < (record.hops or math.huge) then
+                record.hops = hops
+                record.provenance = provenance
+                record.reported = observation.reported
+            end
+        end
         if event == record.event then
             if tick == record.tick then
                 record.strength = math.max(record.strength or 0, strength)
                 record.danger = record.danger or danger
                 record.harm = record.harm or harm
+                closer()
             end
             return record, false, "duplicate"
         end
@@ -172,6 +211,7 @@ function Memory.observe(state, now, observation)
             record.strength = math.max(record.strength or 0, strength)
             record.danger = record.danger or danger
             record.harm = record.harm or harm
+            closer()
             return record, false, "coalesced"
         end
 
@@ -192,6 +232,7 @@ function Memory.observe(state, now, observation)
         record.event = event
         record.danger = record.danger or danger
         record.harm = record.harm or harm
+        closer()
         Memory.prune(state, now)
         return record, false, "incident"
     end
@@ -215,10 +256,144 @@ function Memory.observe(state, now, observation)
         direct = direct,
         danger = danger,
         harm = harm,
+        provenance = provenance,
+        origin = origin,
+        incident = incident,
+        hops = hops,
+        reported = if incident then observation.reported else nil,
     }
     table.insert(state.records, record)
     Memory.prune(state, now)
     return record, true, "new"
+end
+
+-- Remember a bounded report from `mob:signals()`. Only the report's own
+-- subject is used: the call's position belongs to the caller and is ignored.
+-- Reception strength only gates audibility (`options.min_strength`, default
+-- 0.1, returns "faint"): how loud a call was says nothing about where the
+-- subject is. Belief is the sender's confidence discounted once per hop, and
+-- the memory ages from the ORIGINAL observation tick, so a loop or a slow
+-- relay cannot make news look fresher than it is.
+-- `options.dimension` is the receiver's `mob.dimension`.
+function Memory.observe_report(state, now, call, options)
+    if type(state) ~= "table" or type(call) ~= "table"
+        or type(call.report) ~= "table" then
+        return nil, false, "invalid"
+    end
+    local report = call.report
+    local hops, confidence = report.hops, report.confidence
+    if not (finite(hops) and finite(confidence) and finite(call.strength)
+        and finite(report.observed)) or hops < 0 or hops > setting(state, "maxHops")
+        or confidence <= 0 or call.strength <= 0 or report.observed > now
+        or now - report.observed > setting(state, "reportMaxAge")
+        or type(report.origin) ~= "string" or type(report.incident) ~= "string" then
+        return nil, false, "invalid"
+    end
+    local gate = options and options.min_strength
+    if gate == nil then gate = 0.1 end
+    if call.strength < gate then return nil, false, "faint" end
+    local strength = math.min(1, confidence) * setting(state, "hopDecay") ^ hops
+    return Memory.observe(state, now, {
+        sense = "report", kind = call.kind, tick = report.observed,
+        position = report.subject, dimension = options and options.dimension,
+        strength = strength, origin = report.origin, incident = report.incident,
+        hops = hops, reported = math.min(1, confidence),
+    })
+end
+
+-- Build the `report` option for `mob:emit_signal` from a recalled or stored
+-- record: a firsthand record is shared as this animal's own (hops 0), a report
+-- is relayed one hop further with its origin, incident, subject, original tick
+-- and confidence unchanged. Returns nil and a reason when it should not be
+-- shared: "faded", "old", "hops", "own" (it came back to its origin) or
+-- "unattributed" (a bare alarm has no subject to relay).
+-- `options.origin` is this animal's `mob:social_id()`.
+function Memory.report_for(state, now, record, options)
+    options = options or {}
+    local own = options.origin
+    if type(own) ~= "string" or own == "" then return nil, "origin" end
+    if type(record) ~= "table" or not (finite(record.x) and finite(record.y)
+        and finite(record.z) and finite(record.tick)) then
+        return nil, "invalid"
+    end
+    if now - record.tick > setting(state, "reportMaxAge") then return nil, "old" end
+    local threshold = options.min_confidence
+    if threshold == nil then threshold = setting(state, "shareThreshold") end
+    if confidence(state, record, now) < threshold then return nil, "faded" end
+
+    local report = {
+        subject = vector.create(record.x, record.y, record.z),
+        observed = record.tick,
+    }
+    if record.direct then
+        local coarse = math.max(1, setting(state, "coarse"))
+        report.origin = own
+        report.hops = 0
+        report.confidence = math.min(1, record.strength or 0)
+        report.incident = string.sub(string.format("%s:%d:%d:%d:%d", record.kind,
+            record.tick, math.floor(record.x / coarse), math.floor(record.y / coarse),
+            math.floor(record.z / coarse)), 1, 96)
+    else
+        if not (record.origin and record.incident and record.hops and record.reported) then
+            return nil, "unattributed"
+        end
+        if record.origin == own then return nil, "own" end
+        if record.hops + 1 > setting(state, "maxHops") then return nil, "hops" end
+        report.origin = record.origin
+        report.incident = record.incident
+        report.hops = record.hops + 1
+        report.confidence = record.reported
+    end
+    return report
+end
+
+-- Drop records matching a recall-style filter (dimension, sense, channel, kind,
+-- source, direct) and return how many were removed. An animal that leaves a
+-- herd keeps what it saw itself; call this with {channel = "report"} to also
+-- discard what the herd told it.
+function Memory.forget(state, filter)
+    if type(state) ~= "table" or type(state.records) ~= "table" then return 0 end
+    filter = filter or {}
+    local removed = 0
+    for index = #state.records, 1, -1 do
+        local record = state.records[index]
+        if (filter.dimension == nil or record.dimension == filter.dimension)
+            and (filter.sense == nil or record.sense == filter.sense)
+            and (filter.channel == nil or record.channel == filter.channel)
+            and (filter.kind == nil or record.kind == filter.kind)
+            and (filter.source == nil or record.source == filter.source)
+            and (filter.direct == nil or record.direct == filter.direct) then
+            table.remove(state.records, index)
+            removed += 1
+        end
+    end
+    return removed
+end
+
+-- Fresh reports of one kind that disagree about where the subject is. They are
+-- never merged: each pair is returned as {a, b, distance} for the mod to weigh
+-- by provenance, hops and confidence. `filter.distance` overrides the setting.
+function Memory.conflicts(state, now, filter)
+    filter = filter or {}
+    local limit = filter.distance
+    if limit == nil then limit = setting(state, "conflictDistance") end
+    local reports = Memory.recall(state, now, {
+        dimension = filter.dimension, kind = filter.kind, channel = "report",
+        min_confidence = filter.min_confidence,
+    })
+    local pairs_ = {}
+    for i = 1, #reports do
+        for j = i + 1, #reports do
+            local a, b = reports[i], reports[j]
+            if a.kind == b.kind and a.incident ~= nil and b.incident ~= nil then
+                local distance = vector.magnitude(a.position - b.position)
+                if distance > limit then
+                    table.insert(pairs_, {a = a, b = b, distance = distance})
+                end
+            end
+        end
+    end
+    return pairs_
 end
 
 -- Return fresh record copies with lazy confidence/salience and vector positions.
@@ -286,6 +461,20 @@ function Memory.assess(state, now, filter)
             assessment.threat = record.position
             assessment.threat_tick = record.tick
             assessment.threat_record = record
+        end
+    end
+
+    -- The strongest bounded report: where someone else says the subject is.
+    -- It is a rumor to weigh, never a threat or a confirmed position.
+    for _, record in ipairs(records) do
+        if record.channel == "report" and record.incident ~= nil
+            and record.salience >= alert_threshold then
+            assessment.reported = {
+                position = record.position, tick = record.tick, kind = record.kind,
+                origin = record.origin, incident = record.incident, hops = record.hops,
+                provenance = record.provenance, confidence = record.confidence,
+            }
+            break
         end
     end
 
