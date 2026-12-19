@@ -24,12 +24,38 @@ It stays **headless** (no `egui`, `wgpu`, or `winit` dependency). For the UI/dev
 | `src/lib.rs` | Built-in manifest (`MANIFEST_TOML`), `FinalityLua` `Hooks`, `LuauEntityPart`, `/ai_reload`, action/dirty-state flushing, optional `inspect_entity` callback |
 | `src/runtime.rs` | `LuauRuntime`, sandboxing, `require` alias resolution (`@modkit`, `@<mod_id>/<path>`), `modkit` & `horizon` globals, `AiRegistry`, `call_isolated`, reload |
 | `src/goals.rs` | `LuauGoal` implementing `mod_api::Goal`, `mob` proxy (`data`, `jump`, `look_at`, `navigate_to`, `delta_movement`, senses, raycasting) |
+| `src/navigation.rs` | Goal-only reachability snapshots and destination scoring through `finality-nav` |
 | `src/world_api.rs` | `WorldView` / `SnapshotWorldView`, `surface_height_at` (world-space Y from `Heightmap::MotionBlocking`), 3D Amanatides-Woo DDA `raycast_blocks` & `has_line_of_sight` |
 | `src/state.rs` | `EntityAiState` (`Wire`) and `AI_STATE_ATTACHMENT` (`finality_lua:state`) with native nested NBT <-> JSON <-> Luau conversion |
 | `src/scripts.rs` | Script discovery/loading from mod folders and `.hmod` archives, FNV-1a bundle fingerprinting |
 | `src/scheduler.rs` | Persistent `game_time`, `horizon.after(ticks, fn)`, end-of-tick `PendingAction` queue |
 | `src/commands.rs` | `CommandSpec` parser/matcher bridging mod command syntax to `mod_api::Command` |
 | `tests/smoke.rs` | Unit/smoke tests (`cargo test -p finality-lua`) |
+
+## Reachable destinations
+
+In a `modkit.Goal` callback, call `mob:reachable_area(max_cost)` once when choosing a new destination. This synchronous search uses the mob's native walking, amphibious, swimming or flying neighbors. It does not change the current path or consume the mob's random stream. Event callbacks such as `on_tick` lack a live goal context.
+
+```lua
+-- Inside a goal's tick callback:
+if mob.navigation_done and self:every("wander", 40) then
+    local area = mob:reachable_area(7)
+    if not area then return end
+    local yaw = math.rad(mob.yaw)
+    local target = area:choose_weighted(math.random(), {
+        min_cost = 3,
+        direction = vector.create(-math.sin(yaw), 0, math.cos(yaw)),
+    })
+    if target then mob:navigate_to(target, 0.8) end
+end
+```
+
+- `max_cost` is a finite travel budget from 0 to 32. It includes native step distance and terrain penalties. A second scan in the same callback raises an error. Reuse the result; avoid scanning on every tick.
+- `nil` means navigation cannot currently start. Otherwise `count` includes the origin. `truncated` indicates that additional candidates remained at the 1,024-node limit. A missing node only means it was absent from this bounded snapshot.
+- `area:positions()` returns node centers (X/Z + 0.5, integer Y) ordered by travel cost. `area:contains(pos)` and `area:cost(pos)` floor each coordinate to a block. Missing costs are `nil`. For wide mobs, nodes identify the pathfinder's footprint corner. Physical position can differ from the node center.
+- `area:best(options?)` returns the highest scoring destination, breaking ties in travel-cost order. `area:choose_weighted(draw, options?)` samples proportionally using a draw in `[0,1)`. Both exclude the start and return `nil` if no candidate qualifies.
+- `min_cost` filters out shorter trips. `direction` is a preferred 3D heading; `toward` and `away` are world positions. Each preference multiplies the score by a factor from 0.05 to 1 based on heading alignment or straight-line distance. All preferences are optional. For custom scoring, iterate `positions()` instead.
+- Queries describe loaded terrain, including locations outside sight. Apply `mob:has_line_of_sight()` separately if required. A snapshot can go stale after terrain changes; it does not reserve tiles or guarantee that a subsequent movement command will arrive.
 
 ## Persistence & runtime quirks
 

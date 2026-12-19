@@ -158,6 +158,9 @@ impl LuauGoal {
                 mob_table.set("baby", baby)?;
                 mob_table.set("in_water", in_water)?;
                 mob_table.set("navigation_done", nav_done)?;
+                crate::navigation::install(scope, &mob_table, |cost, visit| {
+                    cx.reachable_area(cost, visit)
+                })?;
                 mob_table.set("data", data_table.clone())?;
                 if let Some(np) = &nearest_player {
                     mob_table.set("nearest_player", player_to_lua(lua, np)?)?;

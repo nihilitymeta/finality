@@ -1759,6 +1759,50 @@ impl<'a, 'w> Finder<'a, 'w> {
             && m(self, west_down);
         push(self, swd, ok, out);
     }
+    fn neighbors(&mut self, current: u32, out: &mut Neighbors) {
+        out.clear();
+        match self.eval {
+            Evaluator::Walk | Evaluator::Amphibious { .. } => self.walk_neighbors(current, out),
+            Evaluator::Swim { .. } => self.swim_neighbors(current, out),
+            Evaluator::Fly => self.fly_neighbors(current, out),
+        }
+    }
+
+    pub(super) fn reachable_area(
+        mut self,
+        cost: f32,
+        visit: &mut dyn FnMut([i32; 3], f32),
+    ) -> Option<bool> {
+        let start = self.start()?;
+        let mut neighbors = Neighbors::new();
+        let (nodes, truncated) = finality_nav::reachable(start, cost, |current, edges| {
+            self.nodes[current as usize].closed = true;
+            self.neighbors(current, &mut neighbors);
+            let from = &self.nodes[current as usize];
+            for &id in neighbors.as_slice() {
+                let n = &self.nodes[id as usize];
+                if n.cost_malus < 0.0
+                    || !self.w.world.loaded(n.x, n.z)
+                    || n.y < self.w.world.bottom_y()
+                    || n.y >= self.w.world.top_y()
+                {
+                    continue;
+                }
+                let step = if self.horizontal_step_cost {
+                    n.distance_xz(from.x, from.z)
+                } else {
+                    n.distance(from.x, from.y, from.z)
+                };
+                edges.push((id, step + n.cost_malus));
+            }
+        });
+        for (id, cost) in nodes {
+            let n = &self.nodes[id as usize];
+            visit([n.x, n.y, n.z], cost);
+        }
+        Some(truncated)
+    }
+
     // --- PathFinder.findPath ------------------------------------------------
     fn best_h(&self, n: u32, targets: &mut [Target]) -> f32 {
         let mut best = f32::MAX;
@@ -1831,14 +1875,7 @@ impl<'a, 'w> Finder<'a, 'w> {
             if self.nodes[current as usize].distance(fx, fy, fz) >= max_path_length {
                 continue;
             }
-            neighbors.clear();
-            match self.eval {
-                Evaluator::Walk | Evaluator::Amphibious { .. } => {
-                    self.walk_neighbors(current, &mut neighbors)
-                }
-                Evaluator::Swim { .. } => self.swim_neighbors(current, &mut neighbors),
-                Evaluator::Fly => self.fly_neighbors(current, &mut neighbors),
-            }
+            self.neighbors(current, &mut neighbors);
             for &neighbor in neighbors.as_slice() {
                 let (cx, cy, cz, cg, cw) = {
                     let c = &self.nodes[current as usize];
@@ -2324,6 +2361,52 @@ mod tests {
             stands_on_lava: false,
             home: None,
         }
+    }
+
+    #[test]
+    #[ignore = "requires prepared 26.3 data"]
+    fn finality_reachable_area_respects_walls_steps_and_flight() {
+        let ran = crate::mobs::world::with_built_test_world(
+            &[],
+            |world, registry| {
+                world
+                    .chunks
+                    .insert((0, 0), std::sync::Arc::new(Chunk::empty(0, 0)));
+                let stone = registry.default_state("minecraft:stone").unwrap();
+                for x in 0..16 {
+                    for z in 0..16 {
+                        world.set(x, 64, z, stone).unwrap();
+                    }
+                }
+                for z in 0..16 {
+                    for y in 65..=68 {
+                        world.set(8, y, z, stone).unwrap();
+                    }
+                }
+                world.set(5, 65, 7, stone).unwrap();
+            },
+            |w, _| {
+                let mob = test_path_mob(Vec3::new(6.5, 65.0, 7.5), 0.6, 1.8);
+                let mut ground = HashMap::new();
+                assert_eq!(
+                    Finder::new(w, &mob, Evaluator::Walk).reachable_area(5.0, &mut |p, c| {
+                        assert!(ground.insert(p, c).is_none());
+                    }),
+                    Some(false)
+                );
+                assert_eq!(ground[&[6, 65, 7]], 0.0);
+                assert_eq!(ground[&[5, 66, 7]], 2.0_f32.sqrt());
+                assert!(!ground.contains_key(&[6, 66, 7]));
+                assert!(ground.keys().all(|p| p[0] < 8));
+                let mut air = Vec::new();
+                Finder::new(w, &mob, Evaluator::Fly)
+                    .reachable_area(5.0, &mut |p, _| air.push(p))
+                    .unwrap();
+                assert!(air.contains(&[6, 66, 7]));
+                assert!(!air.contains(&[8, 66, 7]));
+            },
+        );
+        assert!(ran, "prepared vanilla test resources required");
     }
 
     /// `Warden.createNavigation`: its path finder walks a staircase of eight

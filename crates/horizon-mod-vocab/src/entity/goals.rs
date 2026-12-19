@@ -230,6 +230,12 @@ impl<'a> GoalContext<'a> {
     pub fn host(&self) -> &dyn Host {
         self.inner.host()
     }
+    /// Finality: visit native path nodes in travel-cost order. `None` means
+    /// unavailable; `Some(true)` means the search hit its node budget.
+    #[doc(hidden)]
+    pub fn reachable_area(&self, cost: f32, visit: &mut dyn FnMut([i32; 3], f32)) -> Option<bool> {
+        self.inner.reachable_area(cost, visit)
+    }
     /// The mob's own random (`mob.getRandom()`): the stream vanilla's goals
     /// draw from, so a mod's draws keep the mob's stream in shape.
     pub fn random(&mut self) -> &mut LegacyRandom {
@@ -303,6 +309,9 @@ impl<'a> GoalContext<'a> {
 // hidden: a game-side helper, not part of the mod surface
 #[doc(hidden)]
 pub trait GoalCxBackend {
+    fn reachable_area(&self, _cost: f32, _visit: &mut dyn FnMut([i32; 3], f32)) -> Option<bool> {
+        None
+    }
     /// `GoalContext::host`.
     fn host(&self) -> &dyn Host;
     /// `GoalContext::mob`.

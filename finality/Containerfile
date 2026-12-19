@@ -1,0 +1,12 @@
+FROM docker.io/library/rust:bookworm
+
+# Native dependencies for the Horizon client and its headless game tests.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    clang cmake libasound2-dev libudev-dev libvulkan1 libwayland-dev \
+    libx11-dev libxkbcommon-dev lld \
+    && rm -rf /var/lib/apt/lists/* \
+    && rustup component add clippy rustfmt
+
+WORKDIR /src
+ENV CARGO_HOME=/work/cargo CARGO_TARGET_DIR=/work/target \
+    CARGO_PROFILE_DEV_DEBUG=0 HORIZON_TEST_RESOURCES=/work/prepared

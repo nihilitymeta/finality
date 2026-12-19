@@ -72,6 +72,7 @@ members = [
     "crates/horizon-mod-package",
     "crates/horizon-mod-wasm",
     "crates/finality-lua",
+    "crates/finality-nav",
     "crates/finality-ui",
     "crates/horizon-mod-api-gen",
     "crates/horizon-stage",

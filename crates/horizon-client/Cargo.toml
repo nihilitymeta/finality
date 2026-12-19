@@ -209,6 +209,7 @@ required-features = ["structures-reach-bench"]
 workspace = true
 
 [dev-dependencies]
+finality-lua = { path = "../finality-lua" }
 socket2 = "0.5"
 # The word list `text_allowed` answers from in a unit test, as the game installs it
 # (`horizon_server_files::chat_guard`).

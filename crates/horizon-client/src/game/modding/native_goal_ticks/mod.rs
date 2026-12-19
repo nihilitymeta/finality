@@ -21,6 +21,10 @@ use mod_api::{
 };
 
 #[cfg(test)]
+mod finality_navigation_bench;
+#[cfg(test)]
+mod finality_navigation_tests;
+#[cfg(test)]
 mod interception_tests;
 mod live_backend;
 mod live_entity;
@@ -375,6 +379,10 @@ impl GoalCx<'_, '_> {
 }
 
 impl GoalCxBackend for GoalCx<'_, '_> {
+    fn reachable_area(&self, cost: f32, visit: &mut dyn FnMut([i32; 3], f32)) -> Option<bool> {
+        self.m.reachable_area(self.w, cost, visit)
+    }
+
     fn host(&self) -> &dyn Host {
         self
     }

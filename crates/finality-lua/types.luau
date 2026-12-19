@@ -60,14 +60,35 @@ export type Mob = {
     add_delta_movement: (self: Mob, delta: vector) -> boolean,
 }
 
+export type PositionPreferences = {
+    min_cost: number?,
+    direction: vector?,
+    toward: vector?,
+    away: vector?,
+}
+
+export type ReachableArea = {
+    count: number,
+    truncated: boolean,
+    contains: (self: ReachableArea, position: vector) -> boolean,
+    cost: (self: ReachableArea, position: vector) -> number?,
+    positions: (self: ReachableArea) -> { vector },
+    best: (self: ReachableArea, options: PositionPreferences?) -> vector?,
+    choose_weighted: (self: ReachableArea, draw: number, options: PositionPreferences?) -> vector?,
+}
+
+export type GoalMob = Mob & {
+    reachable_area: (self: GoalMob, max_cost: number) -> ReachableArea?,
+}
+
 export type GoalDef = {
     name: string,
     flags: { GoalFlag }?,
-    can_use: ((self: any, mob: Mob) -> boolean)?,
-    can_continue: ((self: any, mob: Mob) -> boolean)?,
-    start: ((self: any, mob: Mob) -> ())?,
-    tick: ((self: any, mob: Mob) -> ())?,
-    stop: ((self: any, mob: Mob) -> ())?,
+    can_use: ((self: any, mob: GoalMob) -> boolean)?,
+    can_continue: ((self: any, mob: GoalMob) -> boolean)?,
+    start: ((self: any, mob: GoalMob) -> ())?,
+    tick: ((self: any, mob: GoalMob) -> ())?,
+    stop: ((self: any, mob: GoalMob) -> ())?,
     every: (self: any, timer_name: string, interval_ticks: number) -> boolean,
 }
 

@@ -386,6 +386,25 @@ impl Mob {
             FoundPath::New(p) => Some(p),
         }
     }
+    /// A read-only query: even a flyer's randomized start must leave the
+    /// mob's RNG and current path untouched.
+    pub fn reachable_area(
+        &self,
+        w: &MobWorld,
+        cost: f32,
+        visit: &mut dyn FnMut([i32; 3], f32),
+    ) -> Option<bool> {
+        if !self.can_update_path() || self.navigation_position().y < f64::from(w.world.bottom_y()) {
+            return None;
+        }
+        let pm = self.path_mob(w.attributes, w.difficulty.id);
+        let mut random = self.random.clone();
+        Finder::new(w, &pm, self.ai.nav.evaluator())
+            .horizontal_step_cost(self.ai.nav.horizontal_step_cost)
+            .with_random(&mut random)
+            .reachable_area(cost, visit)
+    }
+
     fn create_path_to_found(&mut self, w: &MobWorld, mut p: [i32; 3], reach: i32) -> FoundPath {
         match self.ai.nav.kind {
             NavKind::Ground | NavKind::WallClimber => {

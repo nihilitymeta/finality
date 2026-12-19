@@ -6,6 +6,7 @@
 
 pub mod commands;
 pub mod goals;
+mod navigation;
 pub mod runtime;
 pub mod scheduler;
 pub mod scripts;
