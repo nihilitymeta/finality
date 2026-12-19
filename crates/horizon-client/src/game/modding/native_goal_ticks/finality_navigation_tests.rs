@@ -6,6 +6,69 @@ use std::sync::{Arc, Mutex};
 
 #[test]
 #[ignore = "requires prepared 26.3 data"]
+fn finality_hears_server_step() {
+    if crate::game::native_entity_refs::tests::run_fresh_cases(
+        "game::native_goal_ticks::finality_navigation_tests::finality_hears_server_step",
+        "FINALITY_STEP_TEST",
+        &["step"],
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("scripts")).unwrap();
+    std::fs::write(
+        dir.path().join("scripts/init.luau"),
+        r#"
+        local kit = require("@modkit")
+        local cow = kit.mod("ears"):entity("minecraft:cow")
+        cow:goals({{1, kit.Goal({
+            name="listen", flags={"look"},
+            can_use=function(self, mob)
+                local events = mob:heard("minecraft:step")
+                return #events == 1 and events[1].position.x == 3.5
+            end,
+        })}})
+    "#,
+    )
+    .unwrap();
+    finality_lua::register_packages(vec![ScriptPackage {
+        mod_id: "ears".into(),
+        path: dir.path().to_owned(),
+    }]);
+    mod_platform::testing::with_mods(vec![finality_lua::mod_entry()].into(), || {
+        with_game(|game| {
+            let rt = finality_lua::runtime().unwrap();
+            let kind = game.res.mob_types().get("minecraft:cow").unwrap().clone();
+            game.mobs
+                .push(Mob::new(9002, kind.clone(), Vec3::new(3.5, 65., 7.5), 0.));
+            let source = game.entity(9002).unwrap();
+            assert!(game.entity_game_event(source, "minecraft:step"));
+            let level = game.level(game.dim.id()).unwrap();
+            rt.lock()
+                .unwrap()
+                .publish_population(vec![(level, vec![], vec![])]);
+            let mut goal = LuauGoal::new(
+                rt,
+                "ears".into(),
+                "minecraft:cow".into(),
+                "listen".into(),
+                GoalFlags::LOOK,
+            );
+            let mut cow = Mob::new(9001, kind, Vec3::new(5.5, 65., 7.5), 0.);
+            let mut world = game.mob_world_base(&[]);
+            world.goal_host = Some(game);
+            let mut backend = GoalCx {
+                m: &mut cow,
+                w: &world,
+                host: game,
+            };
+            assert!(goal.can_use(&mut GoalContext::new(&mut backend)));
+        });
+    });
+}
+
+#[test]
+#[ignore = "requires prepared 26.3 data"]
 fn finality_luau_goal_chooses_a_reachable_destination() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("scripts")).unwrap();
@@ -18,6 +81,15 @@ fn finality_luau_goal_chooses_a_reachable_destination() {
             name = "probe",
             flags = {"move"},
             can_use = function(self, mob)
+                local eye = mob.eye_position
+                assert(mob:can_see(eye + vector.create(0,0,3)))
+                assert(not mob:can_see(eye - vector.create(0,0,3)))
+                assert(mob:can_see(eye - vector.create(0,0,3), 8, 360))
+                assert(not mob:can_see(eye + vector.create(4,0,0), 8, 360))
+                local steps = mob:heard("minecraft:step")
+                assert(#steps == 2 and steps[1].muffled and not steps[2].muffled)
+                assert(math.abs(steps[1].strength * 4 - steps[2].strength) < 0.001)
+                assert(#mob:heard(nil, 0.1) == 0)
                 local area = mob:reachable_area(5)
                 assert(area and not area.truncated and area:cost(mob.position) == 0)
                 local target = vector.create(9.5,65,7.5)
@@ -35,8 +107,9 @@ fn finality_luau_goal_chooses_a_reachable_destination() {
         path: dir.path().to_owned(),
     }])
     .unwrap();
+    let runtime = Arc::new(Mutex::new(runtime));
     let mut goal = LuauGoal::new(
-        Arc::new(Mutex::new(runtime)),
+        runtime.clone(),
         "nav_probe".into(),
         "minecraft:cow".into(),
         "probe".into(),
@@ -62,6 +135,14 @@ fn finality_luau_goal_chooses_a_reachable_destination() {
         }
         let kind = game.res.mob_types().get("minecraft:cow").unwrap().clone();
         let mut cow = Mob::new(9001, kind, Vec3::new(5.5, 65.0, 7.5), 0.0);
+        {
+            let rt = runtime.lock().unwrap();
+            let level = game.level(game.dim.id()).unwrap();
+            for (x, cause) in [(1.5, None), (9.5, Some(9002)), (5.5, Some(9001))] {
+                rt.observe_game_event(level, "minecraft:step", [x, 65., 7.5], cause);
+            }
+            rt.publish_population(vec![(level, vec![], vec![])]);
+        }
         cow.on_ground = true;
         let mut world = game.mob_world_base(&[]);
         world.goal_host = Some(game);

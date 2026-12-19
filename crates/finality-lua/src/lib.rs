@@ -7,6 +7,7 @@
 pub mod commands;
 pub mod goals;
 mod navigation;
+mod perception;
 pub mod runtime;
 pub mod scheduler;
 pub mod scripts;
@@ -335,6 +336,20 @@ impl Hooks for FinalityLua {
         };
         flush_actions(host, actions);
         flush_dirty_states(host, &rt);
+    }
+
+    fn vanilla_game_event(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut mod_api::VanillaGameEventEvent<'_>,
+    ) -> mod_api::Flow {
+        if let Some(level) = host.level(event.dimension)
+            && let Ok(rt) = runtime()
+        {
+            let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+            rt.observe_game_event(level, event.event, event.pos, event.cause);
+        }
+        mod_api::Flow::Continue
     }
 
     fn server_stopped(&self, _: &mut dyn ServerHost, _: &mut mod_api::ServerStoppedEvent) {

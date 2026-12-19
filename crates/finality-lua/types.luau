@@ -103,7 +103,18 @@ export type SocialSignal = {
     tick: number,
 }
 
+export type HeardEvent = {
+    kind: string,
+    tick: number,
+    position: vector,
+    strength: number,
+    muffled: boolean,
+}
+
 export type GoalMob = Mob & {
+    eye_position: vector,
+    can_see: (self: GoalMob, point: vector, range: number?, fov: number?) -> boolean,
+    heard: (self: GoalMob, kind: string?, sensitivity: number?) -> { HeardEvent },
     dimension: string?,
     social_id: (self: GoalMob) -> string,
     group: (self: GoalMob, slot: string) -> string?,

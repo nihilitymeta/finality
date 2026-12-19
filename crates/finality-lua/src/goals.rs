@@ -140,6 +140,8 @@ impl LuauGoal {
         };
 
         let eye_pos = [pos[0], pos[1] + 1.2, pos[2]];
+        let eyes = entity.eye_position(host).unwrap_or(eye_pos);
+        let facing = entity.view_vector(host);
 
         let pop = population.as_ref();
         let neighbors = move |r: f64| {
@@ -164,6 +166,9 @@ impl LuauGoal {
                 })?;
                 mob_table.set("data", data_table.clone())?;
                 mob_table.set("dimension", dimension.as_deref())?;
+                crate::perception::install(scope, &mob_table, crate::perception::Listener {
+                    id: entity_id, eyes, facing, noises: &pop.noises, level: level_opt, host,
+                })?;
                 crate::social::install(scope, &mob_table, crate::social::Observer {
                     id: entity_id, pos, level: level_opt, owner: &self.mod_id,
                     data: &data_table, bridge: rt.bridge(), population: pop,

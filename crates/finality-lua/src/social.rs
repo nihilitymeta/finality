@@ -1,4 +1,5 @@
 //! Per-level immutable populations and tick-delayed, local animal signals.
+use crate::perception::Noise;
 use crate::runtime::{SharedBridge, nearby_to_lua, vec3_to_lua};
 use crate::state::EntityAiState;
 use crate::world_api::{NearbyEntitySnapshot as Peer, PlayerSnapshot};
@@ -22,6 +23,7 @@ struct Profile {
 
 #[derive(Default)]
 pub(crate) struct Population {
+    pub noises: Vec<Arc<Noise>>,
     pub players: Vec<PlayerSnapshot>,
     cells: HashMap<[i32; 3], Vec<Peer>>,
     profiles: HashMap<u32, Arc<Profile>>,
@@ -141,6 +143,7 @@ struct Signal {
 
 #[derive(Default)]
 pub(crate) struct SocialWorld {
+    noises: std::collections::VecDeque<(u64, Arc<Noise>)>,
     profiles: HashMap<u32, Arc<Profile>>,
     populations: HashMap<LevelRef, Arc<Population>>,
     signals: Vec<Arc<Signal>>,
@@ -148,6 +151,13 @@ pub(crate) struct SocialWorld {
 }
 
 impl SocialWorld {
+    pub fn record(&mut self, noise: Noise) {
+        if self.noises.len() >= 512 {
+            self.noises.pop_front();
+        }
+        self.noises.push_back((self.frame + 10, Arc::new(noise)));
+    }
+
     pub fn restore(&mut self, id: u32, state: &EntityAiState) {
         self.remove(id);
         if state.json.contains(KEY)
@@ -171,10 +181,18 @@ impl SocialWorld {
 
     fn publish(&mut self, levels: Vec<LevelSnapshot>) {
         self.frame += 1;
+        self.noises.retain(|(until, _)| self.frame <= *until);
         self.populations.clear();
         self.signals.retain(|s| self.frame < s.start + s.duration);
         for (level, players, peers) in levels {
             let mut pop = Population {
+                noises: self
+                    .noises
+                    .iter()
+                    .rev()
+                    .filter(|(_, n)| n.level == level)
+                    .map(|(_, n)| n.clone())
+                    .collect(),
                 players,
                 signals: self
                     .signals
@@ -194,6 +212,8 @@ impl SocialWorld {
         }
         self.signals
             .retain(|s| self.populations.contains_key(&s.level));
+        self.noises
+            .retain(|(_, n)| self.populations.contains_key(&n.level));
     }
 }
 

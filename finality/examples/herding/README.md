@@ -54,7 +54,7 @@ local function observe(mob, bonds)
         if call.strength >= 0.2 then calls[call.source] = call end
     end
     for _, peer in ipairs(herd.members) do
-        if mob:has_line_of_sight(peer.position + vector.create(0, 1, 0)) then
+        if mob:can_see(peer.position + vector.create(0, 1, 0), 24, 270) then
             local moving = vector.magnitude(peer.velocity) > 0.01
             table.insert(seen, {
                 position = peer.position,
