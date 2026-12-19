@@ -23,6 +23,7 @@ pub struct RaycastHit {
 #[derive(Clone, Debug, PartialEq)]
 pub struct NearbyEntitySnapshot {
     pub id: u32,
+    pub velocity: [f64; 3],
     pub kind: String,
     pub position: [f64; 3],
     pub distance: f64,
@@ -228,6 +229,7 @@ pub fn collect_nearby(
         let hostile = matches!(entity.classification(host), Some(MobCategory::Monster));
         out.push(NearbyEntitySnapshot {
             id,
+            velocity: entity.velocity(host).unwrap_or_default(),
             kind,
             position: pos,
             distance: dist_sq.sqrt(),
@@ -266,6 +268,7 @@ pub fn collect_all_entities(host: &dyn Host, level: LevelRef) -> Vec<NearbyEntit
             let hostile = matches!(entity.classification(host), Some(MobCategory::Monster));
             Some(NearbyEntitySnapshot {
                 id: entity.id(),
+                velocity: entity.velocity(host).unwrap_or_default(),
                 kind,
                 position: pos,
                 distance: 0.0,

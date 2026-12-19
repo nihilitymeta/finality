@@ -6,7 +6,7 @@
 //! `LevelRef` directly with zero `unsafe` and zero stale block caches.
 
 use crate::runtime::{
-    LuauRuntime, hit_to_lua, nearby_to_lua, player_to_lua, value_to_vec3, vec3_to_lua,
+    LuauRuntime, hit_to_lua, player_to_lua, value_to_vec3, vec3_to_lua,
 };
 use crate::state::{lua_table_to_state, state_to_lua_table};
 use crate::world_api::{
@@ -125,18 +125,14 @@ impl LuauGoal {
         let level_opt = entity.level(host);
 
         // Snapshot fallback lists refreshed each `server_tick`.
-        let (snap_players, snap_entities) = {
-            let b = rt.bridge().lock().unwrap();
-            (b.players.clone(), b.entities.clone())
-        };
+        let population = rt.bridge().lock().unwrap().social.population(level_opt);
+        let dimension = level_opt.and_then(|lvl| lvl.dimension().id(host));
+        let live_players = level_opt
+            .map(|lvl| collect_players(host, lvl, dimension.as_deref().unwrap_or_default()))
+            .unwrap_or_default();
         let nearest_player = {
-            let mut players = level_opt
-                .map(|lvl| collect_players(host, lvl, ""))
-                .unwrap_or_default();
-            if players.is_empty() {
-                players = snap_players;
-            }
-            players.into_iter().min_by(|a, b| {
+            let players = if live_players.is_empty() { &population.players } else { &live_players };
+            players.iter().min_by(|a, b| {
                 let da = dist_sq(a.position, pos);
                 let db = dist_sq(b.position, pos);
                 da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
@@ -145,7 +141,12 @@ impl LuauGoal {
 
         let eye_pos = [pos[0], pos[1] + 1.2, pos[2]];
 
-        let snap_entities_nearest = snap_entities.clone();
+        let pop = population.as_ref();
+        let neighbors = move |r: f64| {
+            if !r.is_finite() || r < 0.0 { return Vec::new(); }
+            let live = level_opt.map(|lvl| collect_nearby(host, lvl, entity_id, pos, r)).unwrap_or_default();
+            if live.is_empty() { pop.nearby(entity_id, pos, r) } else { live }
+        };
         // `lua.scope` safely borrows `host` for the exact duration of this callback.
         let result = lua
             .scope(|scope| {
@@ -162,7 +163,12 @@ impl LuauGoal {
                     cx.reachable_area(cost, visit)
                 })?;
                 mob_table.set("data", data_table.clone())?;
-                if let Some(np) = &nearest_player {
+                mob_table.set("dimension", dimension.as_deref())?;
+                crate::social::install(scope, &mob_table, crate::social::Observer {
+                    id: entity_id, pos, level: level_opt, owner: &self.mod_id,
+                    data: &data_table, bridge: rt.bridge(), population: pop,
+                })?;
+                if let Some(np) = nearest_player {
                     mob_table.set("nearest_player", player_to_lua(lua, np)?)?;
                 }
 
@@ -184,15 +190,10 @@ impl LuauGoal {
                     "nearby",
                     scope.create_function(move |lua, (_self, range): (Table, Option<f64>)| {
                         let r = range.unwrap_or(16.0);
-                        let mut list = level_opt
-                            .map(|lvl| collect_nearby(host, lvl, entity_id, pos, r))
-                            .unwrap_or_default();
-                        if list.is_empty() {
-                            list = nearby_from_snapshot(&snap_entities, entity_id, pos, r);
-                        }
+                        let list = neighbors(r);
                         let out = lua.create_table_with_capacity(list.len(), 0)?;
                         for (i, n) in list.iter().enumerate() {
-                            out.set(i + 1, nearby_to_lua(lua, n)?)?;
+                            out.set(i + 1, pop.peer_table(lua, n)?)?;
                         }
                         Ok(out)
                     })?,
@@ -202,15 +203,9 @@ impl LuauGoal {
                     scope.create_function(
                         move |lua, (_self, kind, range): (Table, String, Option<f64>)| {
                             let r = range.unwrap_or(24.0);
-                            let mut list = level_opt
-                                .map(|lvl| collect_nearby(host, lvl, entity_id, pos, r))
-                                .unwrap_or_default();
-                            if list.is_empty() {
-                                list = nearby_from_snapshot(&snap_entities_nearest, entity_id, pos, r);
-                            }
-                            let found = list.into_iter().find(|n| n.kind == kind);
+                            let found = neighbors(r).into_iter().find(|n| n.kind == kind);
                             match found {
-                                Some(n) => Ok(Value::Table(nearby_to_lua(lua, &n)?)),
+                                Some(n) => Ok(Value::Table(pop.peer_table(lua, &n)?)),
                                 None => Ok(Value::Nil),
                             }
                         },
@@ -348,6 +343,7 @@ impl LuauGoal {
         let updated_state = lua_table_to_state(&data_table);
         if updated_state != saved_state {
             let mut b = rt.bridge().lock().unwrap();
+            b.social.restore(entity_id, &updated_state);
             b.entity_states.insert(entity_id, updated_state);
             b.dirty_states.insert(entity_id);
         }
@@ -385,7 +381,6 @@ impl LuauGoal {
         result
     }
 }
-
 impl Goal for LuauGoal {
     fn flags(&self) -> GoalFlags {
         self.flags
@@ -453,31 +448,4 @@ fn parse_nav_args(
         }
         _ => Ok((value_to_vec3(&a)?, b)),
     }
-}
-
-fn nearby_from_snapshot(
-    entities: &[crate::world_api::NearbyEntitySnapshot],
-    self_id: u32,
-    origin: [f64; 3],
-    range: f64,
-) -> Vec<crate::world_api::NearbyEntitySnapshot> {
-    let range_sq = range * range;
-    let mut out: Vec<_> = entities
-        .iter()
-        .filter(|e| e.id != self_id)
-        .filter_map(|e| {
-            let d2 = dist_sq(e.position, origin);
-            (d2 <= range_sq).then(|| {
-                let mut cloned = e.clone();
-                cloned.distance = d2.sqrt();
-                cloned
-            })
-        })
-        .collect();
-    out.sort_by(|a, b| {
-        a.distance
-            .partial_cmp(&b.distance)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    out
 }

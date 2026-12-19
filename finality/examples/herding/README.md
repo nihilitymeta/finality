@@ -11,9 +11,9 @@ deleting its family relationships.
 
 ## Inputs
 
-Keep a herd ID, family ID and individual bonds in the mod's persistent data.
-Use stable mod-assigned keys for long-lived relationships. A runtime mob ID
-can change across reloads. Use it only to look up the current observation.
+Use the [social goal API](../../docs/social.md) to assign a herd and family.
+Store individual bonds in the mod's persistent data keyed by `mob:social_id()`.
+A runtime mob ID can change across reloads.
 
 For each sensed companion, pass a record like:
 
@@ -27,20 +27,46 @@ For each sensed companion, pass a record like:
 ```
 
 The weights are **from the observer's perspective**. A calf can follow its
-mother much more strongly than she follows it. Estimate heading from successive
-observed positions; omit it for a stationary animal. Give a stranger zero bond
+mother much more strongly than she follows it. Normalize `peer.velocity`
+for heading; omit it for a stationary animal. Give a stranger zero bond
 to keep personal space without following it. Filter observations by dimension,
-range, sensory evidence and age before passing them in. `mob:nearby()` alone
-does not establish perception, kinship, or even same-level membership in the
-current fallback snapshot. Never turn every nearby animal into a trusted peer.
+range, sensory evidence and age before passing them in. `mob:nearby()` and
+`mob:group_neighbors()` are level-local but do not establish perception.
 
-`on_hurt` supplies the victim ID and kind. Record the tick in a short-lived
-table keyed by that ID. Only include the report for an observer that sees or
+On first detecting danger, call `mob:emit_signal("alarm", {group="herd"})`
+from the witness's goal. Only include the report for an observer that sees or
 hears the victim. Retain the original tick and expire old entries. A second-hand
 report causes vigilance or regrouping; it gives no knowledge of the attacker.
 Only set `threat` when this animal has its own evidence of the threat's position.
 
 ## Goal integration
+
+This adapter considers visible herd members and their most recent calls.
+`bonds` maps social IDs to the observer's trust weights. A mod can separately
+handle calls from unseen animals as sounds.
+
+```lua
+local function observe(mob, bonds)
+    local herd = mob:group_neighbors("herd", 24)
+    if not herd then return {} end
+    local calls, seen = {}, {}
+    for _, call in ipairs(mob:signals("alarm")) do
+        if call.strength >= 0.2 then calls[call.source] = call end
+    end
+    for _, peer in ipairs(herd.members) do
+        if mob:has_line_of_sight(peer.position + vector.create(0, 1, 0)) then
+            local moving = vector.magnitude(peer.velocity) > 0.01
+            table.insert(seen, {
+                position = peer.position,
+                bond = bonds[peer.social_id] or 1,
+                heading = moving and vector.normalize(peer.velocity) or nil,
+                alarm = calls[peer.social_id],
+            })
+        end
+    end
+    return seen
+end
+```
 
 ```lua
 local Herd = require("@my_mod/herd")

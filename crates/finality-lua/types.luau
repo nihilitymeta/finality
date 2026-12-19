@@ -13,6 +13,8 @@ export type RaycastHit = {
 
 export type NearbyEntity = {
     id: number,
+    social_id: string?,
+    velocity: vector,
     kind: string,
     position: vector,
     distance: number,
@@ -77,7 +79,38 @@ export type ReachableArea = {
     choose_weighted: (self: ReachableArea, draw: number, options: PositionPreferences?) -> vector?,
 }
 
+export type GroupNeighbors = {
+    members: { NearbyEntity },
+    count: number,
+    center: vector?,
+    velocity: vector?,
+    spread: number?,
+}
+
+export type SignalOptions = {
+    group: string?,
+    radius: number?,
+    duration: number?,
+    strength: number?,
+}
+
+export type SocialSignal = {
+    kind: string,
+    source: string,
+    position: vector,
+    distance: number,
+    strength: number,
+    tick: number,
+}
+
 export type GoalMob = Mob & {
+    dimension: string?,
+    social_id: (self: GoalMob) -> string,
+    group: (self: GoalMob, slot: string) -> string?,
+    set_group: (self: GoalMob, slot: string, id: string?) -> (),
+    group_neighbors: (self: GoalMob, slot: string, range: number?) -> GroupNeighbors?,
+    emit_signal: (self: GoalMob, kind: string, options: SignalOptions) -> boolean,
+    signals: (self: GoalMob, kind: string?) -> { SocialSignal },
     reachable_area: (self: GoalMob, max_cost: number) -> ReachableArea?,
 }
 

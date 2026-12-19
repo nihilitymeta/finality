@@ -10,6 +10,7 @@ mod navigation;
 pub mod runtime;
 pub mod scheduler;
 pub mod scripts;
+mod social;
 pub mod state;
 pub mod world_api;
 
@@ -177,11 +178,9 @@ impl EntityPart for LuauEntityPart {
         let (mod_id, func_opt, updated) = {
             let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(init) = initial {
-                rt.bridge()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .entity_states
-                    .insert(entity_id, init);
+                let mut bridge = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
+                bridge.social.restore(entity_id, &init);
+                bridge.entity_states.insert(entity_id, init);
             }
             let maybe_cb = {
                 let b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
@@ -306,25 +305,21 @@ impl Hooks for FinalityLua {
 
         // Refresh live online player and entity snapshots across loaded levels.
         let mut players = Vec::new();
-        let mut entities = Vec::new();
+        let mut populations = Vec::new();
         for level in &levels {
-            let dim = level
-                .dimension_shape(host)
-                .map(|_| String::new())
-                .unwrap_or_default();
-            players.extend(world_api::collect_players(host, *level, &dim));
-            entities.extend(world_api::collect_all_entities(host, *level));
+            let dim = level.dimension().id(host).unwrap_or_default();
+            let local = world_api::collect_players(host, *level, &dim);
+            players.extend(local.iter().cloned());
+            populations.push((*level, local, world_api::collect_all_entities(host, *level)));
         }
 
         let actions = {
             let mut rt = rt.lock().unwrap_or_else(|e| e.into_inner());
             {
+                rt.publish_population(populations);
                 let mut b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
-                b.players = players.clone();
-                b.entities = entities.clone();
                 b.call_context.world = Box::new(world_api::SnapshotWorldView {
                     players,
-                    entities,
                     ..Default::default()
                 });
             }
@@ -340,6 +335,27 @@ impl Hooks for FinalityLua {
         };
         flush_actions(host, actions);
         flush_dirty_states(host, &rt);
+    }
+
+    fn server_stopped(&self, _: &mut dyn ServerHost, _: &mut mod_api::ServerStoppedEvent) {
+        if let Ok(rt) = runtime() {
+            let rt = rt.lock().unwrap();
+            let mut b = rt.bridge().lock().unwrap();
+            b.social = Default::default();
+            b.entity_states.clear();
+            b.dirty_states.clear();
+            b.call_context = Default::default();
+        }
+    }
+
+    fn entity_leave_level(&self, _: &mut dyn ServerHost, event: &mut mod_api::EntityLeaveLevelEvent<'_>) {
+        if let Ok(rt) = runtime() {
+            let rt = rt.lock().unwrap();
+            let mut b = rt.bridge().lock().unwrap();
+            b.social.remove(event.entity);
+            b.entity_states.remove(&event.entity);
+            b.dirty_states.remove(&event.entity);
+        }
     }
 
     fn register_commands(&self, _host: &mut dyn ServerHost, event: &mut RegisterCommandsEvent<'_>) {
@@ -411,6 +427,7 @@ impl Hooks for FinalityLua {
             if let Ok(Some(saved)) = LuauEntityPart::state_existing(host, entity_ref) {
                 let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
                 let mut b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
+                b.social.restore(event.entity, &saved);
                 b.entity_states.insert(event.entity, saved);
             }
         }
@@ -523,6 +540,7 @@ impl Hooks for FinalityLua {
             }
             let mut b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
             b.entity_states.remove(&event.entity);
+            b.social.remove(event.entity);
             b.dirty_states.remove(&event.entity);
             b.scheduler.take_actions()
         };

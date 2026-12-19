@@ -91,10 +91,7 @@ pub struct SharedBridge {
     pub entity_states: HashMap<u32, EntityAiState>,
     /// Latest log lines emitted via `horizon.log(...)` (useful for tests & diagnostics).
     pub logs: Vec<String>,
-    /// Latest resident entity snapshots refreshed each `server_tick` for `mob:nearby()`.
-    pub entities: Vec<NearbyEntitySnapshot>,
-    /// Latest online player snapshots refreshed each `server_tick` for `mob.nearest_player`.
-    pub players: Vec<PlayerSnapshot>,
+    pub(crate) social: crate::social::SocialWorld,
     /// Entity IDs whose `EntityAiState` changed in memory and need committing to NBT.
     pub dirty_states: HashSet<u32>,
 }
@@ -1076,6 +1073,7 @@ pub fn player_to_lua(lua: &Lua, p: &PlayerSnapshot) -> mlua::Result<Table> {
 pub fn nearby_to_lua(lua: &Lua, n: &NearbyEntitySnapshot) -> mlua::Result<Table> {
     let t = lua.create_table()?;
     t.set("id", n.id)?;
+    t.set("velocity", vec3_to_lua(n.velocity))?;
     t.set("kind", n.kind.as_str())?;
     t.set("position", vec3_to_lua(n.position))?;
     t.set("distance", n.distance)?;

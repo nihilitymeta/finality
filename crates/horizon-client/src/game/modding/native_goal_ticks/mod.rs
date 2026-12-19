@@ -25,6 +25,8 @@ mod finality_navigation_bench;
 #[cfg(test)]
 mod finality_navigation_tests;
 #[cfg(test)]
+mod finality_social_tests;
+#[cfg(test)]
 mod interception_tests;
 mod live_backend;
 mod live_entity;

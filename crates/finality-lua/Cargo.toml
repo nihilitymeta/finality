@@ -9,6 +9,7 @@ description = "Sandboxed Luau scripting runtime for Finality (mod-bundled script
 
 [dependencies]
 finality-nav = { path = "../finality-nav" }
+uuid = { version = "1", features = ["v4"] }
 horizon-core = { path = "../horizon-core" }
 mod-api = { package = "horizon-mod-api", path = "../horizon-mod-api" }
 mlua = { version = "0.12.3", features = ["luau", "vendored", "serialize", "send"] }
