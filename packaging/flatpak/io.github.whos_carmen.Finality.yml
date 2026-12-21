@@ -1,0 +1,45 @@
+app-id: io.github.whos_carmen.Finality
+runtime: org.freedesktop.Platform
+runtime-version: '26.08'
+sdk: org.freedesktop.Sdk
+command: horizon-launcher
+build-options:
+  no-debuginfo: true
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --socket=pulseaudio
+  - --device=all
+  - --talk-name=org.freedesktop.Notifications
+  # Read-only access to common Minecraft launcher folders so resource preparation finds them.
+  - --filesystem=~/.minecraft:ro
+  - --filesystem=~/.var/app/com.mojang.Minecraft/.minecraft:ro
+  - --filesystem=~/.var/app/org.prismlauncher.PrismLauncher/data/PrismLauncher:ro
+  - --filesystem=~/.var/app/com.modrinth.ModrinthApp/data/ModrinthApp:ro
+  - --filesystem=~/.var/app/com.atlauncher.ATLauncher/data/atlauncher:ro
+  - --filesystem=xdg-data/PrismLauncher:ro
+  - --filesystem=xdg-data/ModrinthApp:ro
+  - --filesystem=xdg-data/atlauncher:ro
+modules:
+  - name: finality
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 bin/horizon-launcher /app/bin/horizon-launcher
+      - install -Dm755 bin/horizon-client /app/bin/horizon-client
+      - install -Dm755 bin/horizon-ctl /app/bin/horizon-ctl
+      - install -Dm755 bin/horizon-prepare /app/bin/horizon-prepare
+      - install -Dm755 bin/horizon-server /app/bin/horizon-server
+      - install -d /app/share/finality
+      - ln -s /app/bin/horizon-client /app/share/finality/horizon-finality-client
+      - install -Dm644 share/README.txt /app/share/finality/README.txt
+      - install -Dm644 io.github.whos_carmen.Finality.desktop /app/share/applications/io.github.whos_carmen.Finality.desktop
+      - install -Dm644 io.github.whos_carmen.Finality.metainfo.xml /app/share/metainfo/io.github.whos_carmen.Finality.metainfo.xml
+      - |
+        for size in 16x16 24x24 32x32 48x48 64x64 128x128 256x256 512x512; do
+          install -Dm644 "icons/hicolor/${size}/apps/horizon.png" "/app/share/icons/hicolor/${size}/apps/io.github.whos_carmen.Finality.png"
+        done
+    sources:
+      - type: dir
+        path: stage

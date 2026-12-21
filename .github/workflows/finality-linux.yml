@@ -1,12 +1,19 @@
 name: finality linux
 run-name: finality linux (${{ inputs.tag || 'build only' }})
 # Finality-owned (not an upstream file). Builds the Finality game and the launcher for Linux x86_64 on GitHub-hosted
-# ubuntu-22.04 (glibc 2.35, so it runs on Debian 13 and newer), unsigned: tar.gz archives and the launcher's AppImage.
-# Not yet run, and no Flatpak yet (packaging/flatpak is still to be written).
+# ubuntu-22.04 (glibc 2.35, so it runs on Debian 13 and inside org.freedesktop.Platform//26.08), unsigned:
+# tar.gz archives, the launcher's AppImage, and a single-file Flatpak bundle (packaging/flatpak).
 #   gh workflow run finality-linux.yml --ref <branch> -f tag=finality-2026-12-21
 # Without `tag` it only builds and uploads workflow artifacts (3 days). With one it adds its files to that release,
 # the same tag finality-windows.yml publishes to.
 on:
+  # GitHub only lists a workflow for dispatch once it is on the default branch: until this file is on main, a push of
+  # the workflow or Flatpak packaging to the development branch runs it and publishes to finality-dev-linux-<run>.
+  push:
+    branches: [feat/flatpak-linux]
+    paths:
+      - '.github/workflows/finality-linux.yml'
+      - 'packaging/flatpak/**'
   workflow_dispatch:
     inputs:
       tag:
@@ -103,7 +110,8 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p out dist
-          ../packaging/linux/appimage.sh target/release/horizon-launcher finality out
+          version=$(target/release/horizon-launcher --version | awk '{print $2}')
+          ../packaging/linux/appimage.sh target/release/horizon-launcher "$version" out
           cp target/release/horizon-launcher dist/
           (cd dist && tar czf ../out/horizon-launcher-linux-x86_64.tar.gz horizon-launcher)
           ls -l out
@@ -111,6 +119,75 @@ jobs:
         with:
           name: finality-launcher-linux-x86_64
           path: launcher/out/*
+          if-no-files-found: error
+          retention-days: 3
+
+  flatpak:
+    name: flatpak (linux x86_64)
+    needs: [game, launcher]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: files
+          merge-multiple: true
+      - name: Install Flatpak tooling and Freedesktop 26.08 runtime/SDK
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder elfutils desktop-file-utils appstream
+          flatpak --version
+          flatpak-builder --version
+          # Ubuntu 24.04 restricts unprivileged user namespaces via AppArmor, which blocks bwrap/flatpak run.
+          if [[ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y --noninteractive flathub \
+            org.freedesktop.Platform//26.08 \
+            org.freedesktop.Sdk//26.08
+      - name: Build Flatpak bundle
+        run: |
+          set -euo pipefail
+          mkdir -p flatpak-out
+          tar xzf files/horizon-launcher-linux-x86_64.tar.gz -C files
+          chmod +x packaging/flatpak/build.sh
+          packaging/flatpak/build.sh \
+            files/horizon-launcher \
+            files/horizon-finality-linux-x86_64.tar.gz \
+            flatpak-out \
+            "$GITHUB_SHA"
+      - name: Verify bundle installs and runs inside Freedesktop 26.08 sandbox
+        run: |
+          set -euo pipefail
+          app_id=io.github.whos_carmen.Finality
+          flatpak install --user -y --noninteractive --reinstall flatpak-out/finality-linux-x86_64.flatpak
+          flatpak run --user --command=sh "$app_id" -c '
+            set -eu
+            for b in horizon-launcher horizon-client horizon-ctl horizon-prepare horizon-server; do
+              echo "=== ldd /app/bin/$b ==="
+              out=$(ldd "/app/bin/$b")
+              echo "$out"
+              if echo "$out" | grep -q "not found"; then
+                echo "error: missing shared library for /app/bin/$b" >&2
+                exit 1
+              fi
+            done
+            test -L /app/share/finality/horizon-finality-client
+            test "$(readlink -f /app/share/finality/horizon-finality-client)" = "/app/bin/horizon-client"
+            /app/bin/horizon-launcher --version
+            /app/bin/horizon-client --help > /tmp/help.txt 2>&1
+            head -3 /tmp/help.txt
+            grep -q -- "--resources" /tmp/help.txt
+          '
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: finality-flatpak-linux-x86_64
+          path: flatpak-out/*.flatpak
           if-no-files-found: error
           retention-days: 3
 
@@ -126,6 +203,8 @@ jobs:
         with:
           path: files
           merge-multiple: true
+      - name: Runtime libraries for launcher and game
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon0 libxkbcommon-x11-0 libxcb1 libasound2 libudev1 libstdc++6
       - name: Install a base, import Finality
         env:
           HORIZON_LAUNCHER_NO_SELF_UPDATE: '1'
@@ -159,8 +238,8 @@ jobs:
 
   publish:
     name: publish to release
-    needs: [game, launcher, smoke]
-    if: inputs.tag != ''
+    needs: [game, launcher, smoke, flatpak]
+    if: inputs.tag != '' || github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -176,7 +255,7 @@ jobs:
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag }}
+          TAG: ${{ inputs.tag || format('finality-dev-linux-{0}', github.run_number) }}
         run: |
           set -euo pipefail
           if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
