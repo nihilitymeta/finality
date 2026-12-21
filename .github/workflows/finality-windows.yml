@@ -7,6 +7,11 @@ run-name: finality windows (${{ inputs.tag || 'build only' }})
 # The launcher still installs upstream's signed Nightly as its base; the Finality game is imported over it
 # (finality/docs/installing.md).
 on:
+  # GitHub only lists a workflow for dispatch once it is on the default branch: until this file is on main, a push of
+  # this file to the development branch runs it and publishes to the release finality-dev-<run number>.
+  push:
+    branches: [claude/eloquent-carson-tqq8mw]
+    paths: ['.github/workflows/finality-windows.yml']
   workflow_dispatch:
     inputs:
       tag:
@@ -173,7 +178,7 @@ jobs:
   publish:
     name: publish to release
     needs: [game, launcher, smoke]
-    if: inputs.tag != ''
+    if: inputs.tag != '' || github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -189,7 +194,7 @@ jobs:
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag }}
+          TAG: ${{ inputs.tag || format('finality-dev-{0}', github.run_number) }}
         run: |
           set -euo pipefail
           if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
