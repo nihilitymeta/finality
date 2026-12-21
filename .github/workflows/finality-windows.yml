@@ -206,13 +206,18 @@ jobs:
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           TAG: ${{ inputs.tag || format('finality-dev-{0}', github.run_number) }}
         run: |
           set -euo pipefail
           if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            notes="Unsigned Finality builds from commit $GITHUB_SHA. Install: finality/docs/installing.md"
+            # GitHub refuses a tag (403, workflows=write) at a commit whose workflow files differ from the default
+            # branch's: then the tag goes on the default branch's head, and the notes name the built commit.
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
-              --title "Finality $TAG" \
-              --notes "Unsigned Finality builds from $GITHUB_SHA. Install: finality/docs/installing.md"
+              --title "Finality $TAG" --notes "$notes" \
+              || gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$DEFAULT_BRANCH" --prerelease \
+                   --title "Finality $TAG" --notes "$notes"
           fi
           gh release upload "$TAG" files/* --repo "$GITHUB_REPOSITORY" --clobber
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url --jq .url
