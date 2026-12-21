@@ -11,6 +11,7 @@ mod perception;
 pub mod runtime;
 pub mod scheduler;
 pub mod scripts;
+mod sight;
 mod social;
 pub mod state;
 pub mod world_api;

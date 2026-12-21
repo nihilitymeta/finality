@@ -154,7 +154,10 @@ Local signals, collective reports included, ignore walls: a member behind a
 cliff hears a call within `radius`. Vanilla game events are handled separately
 by [hearing](perception.md), which does muffle by terrain. If a mod wants a
 report to count only with a clear path, check `mob:has_line_of_sight` or a
-reachable-area query before trusting it; the engine does not.
+reachable-area query before trusting it; the engine does not. Those checks
+share a budget of 32 rays per goal callback (see
+[perception](perception.md#ray-budget)), so check the few reports a decision
+actually uses rather than every neighbour every tick.
 
 ### Contact, departure and rejoin
 

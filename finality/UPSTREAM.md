@@ -42,7 +42,7 @@ Keep this table up to date whenever a Finality change edits a file outside `crat
 | `crates/horizon-client/Cargo.toml` | Adds `finality-ui` dependency and `finality-nav` for bounded cover rays; `finality-lua` is a test dependency |
 | `crates/horizon-client/src/game/modding/native_goal_ticks/finality_navigation_tests.rs` | Integrated server tests of Luau goals selecting native paths and escaping to bounded cover, plus open/wall/gate/glass/unknown raycasts |
 | `crates/horizon-client/src/game/modding/native_goal_ticks/finality_navigation_bench.rs` | Opt-in group navigation and 100/500-mob cover-query benchmarks in the integrated server fixture |
-| `crates/horizon-client/src/game/modding/native_goal_ticks/finality_social_tests.rs` | Integrated server test and timing of 100 Luau goals with populated social snapshots |
+| `crates/horizon-client/src/game/modding/native_goal_ticks/finality_social_tests.rs` | Integrated server tests and timing of 100 Luau goals with populated social snapshots and line-of-sight rays |
 | `crates/horizon-client/assets/horizon/lang/en_us.json` | Adds translation string for `key.finality.ui_focus` |
 | `crates/horizon-client/src/lib.rs` | Exposes `request_inspect_entity`, `push_panel_op_json`, `set_panel_action_handler`, and `emit_panel_action_json` forwarding into `finality-ui` |
 | `crates/horizon-client/src/game.rs` | Adds `finality_ui` field, window-event intercept, and `render_with_overlay` call |

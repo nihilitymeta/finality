@@ -52,7 +52,19 @@ target's body. There is no automatic test for partially exposed bodies.
 Missing level or facing data prevents a sighting. The voxel test treats air,
 water, plain glass and glass panes as transparent; other blocks and missing
 block data obstruct sight. It does not model light or partial block shapes.
-The existing `has_line_of_sight` method is unchanged.
+### Ray budget
+
+`can_see`, `mob:has_line_of_sight` and `mob:raycast_blocks` share one budget of
+**32 rays per goal callback**. A `can_see` call only costs a ray when the point
+passes the range and cone checks. The 33rd ray raises a Luau error (it does not
+return `false`, which would read as "blocked"); the budget resets every
+callback. Reuse results, check only the few neighbours a decision needs, and do
+not re-ask every tick for something that has not moved.
+
+Within one callback the rays also share their reads: each block type is resolved
+to a name once, and cells an earlier ray found clear are not read again. The
+world cannot change inside a callback, so nothing is cached across callbacks.
+`heard` keeps its own muffling rays and is not counted.
 
 ## Hearing
 

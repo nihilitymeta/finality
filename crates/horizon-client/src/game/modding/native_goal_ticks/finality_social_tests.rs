@@ -317,3 +317,107 @@ cow:goals({{1, kit.Goal({
         );
     });
 }
+
+/// Live price of line-of-sight checks a mod makes itself, with the real block
+/// lookup behind every voxel. Each of 100 cows checks up to 24 neighbours per
+/// callback; tick 1 also proves the per-callback ray budget raises an error.
+#[test]
+#[ignore = "requires prepared 26.3 data"]
+fn finality_los_populated_goals() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("scripts")).unwrap();
+    std::fs::write(
+        dir.path().join("scripts/init.luau"),
+        r#"
+local kit = require("@modkit")
+kit.mod("los_probe"):entity("minecraft:cow"):goals({{1, kit.Goal({
+    name="los", flags={"move"},
+    can_use=function(self, mob)
+        if horizon.ticks() == 1 then
+            local eye = mob.eye_position
+            local ok, err = 0, nil
+            for _ = 1, 40 do
+                local good, e = pcall(function()
+                    return mob:has_line_of_sight(eye + vector.create(0, 0, 2))
+                end)
+                if not good then err = e break end
+                ok += 1
+            end
+            assert(ok == 32 and err and string.find(err, "budget", 1, true), tostring(err))
+            return true
+        end
+        local checked = 0
+        for _, peer in ipairs(mob:nearby(12)) do
+            if checked == 24 then break end
+            mob:has_line_of_sight(peer.position)
+            checked += 1
+        end
+        return true
+    end,
+})}})
+"#,
+    )
+    .unwrap();
+    let rt = Arc::new(Mutex::new(
+        LuauRuntime::new(vec![ScriptPackage {
+            mod_id: "los_probe".into(),
+            path: dir.path().to_owned(),
+        }])
+        .unwrap(),
+    ));
+    with_game(|game| {
+        let kind = game.res.mob_types().get("minecraft:cow").unwrap().clone();
+        let mut goals = Vec::new();
+        for i in 0..100 {
+            let p = Vec3::new(2.0 * f64::from(i % 10), 65., 2.0 * f64::from(i / 10));
+            game.mobs.push(Mob::new(9000 + i, kind.clone(), p, 0.0));
+            goals.push(LuauGoal::new(
+                rt.clone(),
+                "los_probe".into(),
+                "minecraft:cow".into(),
+                "los".into(),
+                GoalFlags::MOVE,
+            ));
+        }
+        game.reset_entity_residency();
+        let level = game.level(game.dim.id()).unwrap();
+        let mut timings = Vec::new();
+        for tick in 0..46 {
+            let peers = collect_all_entities(game, level);
+            {
+                let runtime = rt.lock().unwrap();
+                runtime.publish_population(vec![(level, vec![], peers)]);
+                runtime.tick_scheduler(Some(tick));
+            }
+            let mut mobs = std::mem::take(&mut game.mobs);
+            let mut world = game.mob_world_base(&[]);
+            world.goal_host = Some(game);
+            let start = Instant::now();
+            for (cow, goal) in mobs
+                .iter_mut()
+                .filter(|m| (9000..9100).contains(&m.id))
+                .zip(&mut goals)
+            {
+                let mut backend = GoalCx {
+                    m: cow,
+                    w: &world,
+                    host: game,
+                };
+                assert!(
+                    goal.can_use(&mut GoalContext::new(&mut backend)),
+                    "tick {tick}, cow {}",
+                    cow.id
+                );
+            }
+            if tick >= 5 {
+                timings.push(start.elapsed());
+            }
+            game.mobs = mobs;
+        }
+        timings.sort();
+        println!(
+            "100 Luau goals with 24 line-of-sight rays each, median {:?}, p95 {:?}",
+            timings[20], timings[38]
+        );
+    });
+}

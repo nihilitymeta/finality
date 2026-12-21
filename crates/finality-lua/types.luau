@@ -50,6 +50,8 @@ export type Mob = {
     surface_height: (self: Mob, x: number, z: number) -> number?,
     nearby: (self: Mob, range: number?) -> { NearbyEntity },
     nearest: (self: Mob, kind: string, range: number?) -> NearbyEntity?,
+    -- raycast_blocks, has_line_of_sight and can_see share one budget of 32 rays per
+    -- goal callback; a 33rd ray raises an error rather than returning false.
     raycast_blocks: (self: Mob, target: vector) -> RaycastHit?,
     has_line_of_sight: (self: Mob, target: vector) -> boolean,
     jump: (self: Mob) -> (),
