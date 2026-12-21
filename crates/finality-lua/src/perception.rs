@@ -1,8 +1,9 @@
 //! Goal-local senses. Game events are evidence of disturbances, not entity lookups.
 use crate::runtime::{value_to_vec3, vec3_to_lua};
+use crate::sight::{BUDGET_MESSAGE, SightScan};
 use crate::world_api::{is_opaque_block_id, raycast_blocks};
 use mlua::{Error, Result, Scope, Table, Value};
-use mod_api::{Host, LevelRef};
+use mod_api::{BlockKey, Host, LevelRef};
 use std::sync::Arc;
 
 type Pos = [f64; 3];
@@ -119,9 +120,28 @@ pub(crate) struct Listener<'a> {
     pub noises: &'a [Arc<Noise>],
     pub level: Option<LevelRef>,
     pub host: &'a dyn Host,
+    /// Ray budget and read caches shared with `mob:has_line_of_sight`.
+    pub sight: &'a SightScan<BlockKey>,
 }
 
 impl Listener<'_> {
+    /// Whether terrain blocks the straight line from the eyes to `target`,
+    /// counted against the callback's ray budget.
+    fn sight_blocked(&self, target: Pos) -> Result<bool> {
+        let Some(level) = self.level else {
+            return Ok(true);
+        };
+        self.sight
+            .cast(
+                self.eyes,
+                target,
+                |pos| level.block(self.host, pos),
+                |block| is_opaque_block_id(&block.id(self.host)),
+            )
+            .map(|hit| hit.is_some())
+            .map_err(|_| Error::runtime(BUDGET_MESSAGE))
+    }
+
     fn blocked(&self, target: Pos, mut sound_cache: Option<&mut SoundCache>) -> bool {
         let Some(level) = self.level else { return true };
         let end = target.map(|v| v.floor() as i32);
@@ -186,10 +206,14 @@ pub(crate) fn install<'s, 'env: 's>(
                         "expected finite point, range 0..64 and field of view 0..360 degrees",
                     ));
                 }
-                Ok(sight
+                // Only a point inside the cone costs a ray.
+                if !sight
                     .facing
                     .is_some_and(|dir| in_cone(sight.eyes, dir, point, range, fov))
-                    && !sight.blocked(point, None))
+                {
+                    return Ok(false);
+                }
+                Ok(!sight.sight_blocked(point)?)
             },
         )?,
     )?;

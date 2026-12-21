@@ -8445,15 +8445,18 @@ impl Game<'_> {
             horizon_client::spans::time("renderer", || {
                 if let (Some(egui_ui), Some(win)) = (ui.as_mut(), window_ref.as_ref()) {
                     if egui_ui.has_any_open() {
-                        let mut cb = |device: &wgpu::Device,
-                                      queue: &wgpu::Queue,
-                                      encoder: &mut wgpu::CommandEncoder,
-                                      view: &wgpu::TextureView,
-                                      width: u32,
-                                      height: u32,
-                                      format: wgpu::TextureFormat| {
-                            egui_ui.render(device, queue, encoder, view, width, height, format, win);
-                        };
+                        let mut cb =
+                            |device: &wgpu::Device,
+                             queue: &wgpu::Queue,
+                             encoder: &mut wgpu::CommandEncoder,
+                             view: &wgpu::TextureView,
+                             width: u32,
+                             height: u32,
+                             format: wgpu::TextureFormat| {
+                                egui_ui.render(
+                                    device, queue, encoder, view, width, height, format, win,
+                                );
+                            };
                         return renderer.render_with_overlay(frame, Some(&mut cb));
                     }
                 }

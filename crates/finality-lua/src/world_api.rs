@@ -1,9 +1,7 @@
 //! World read snapshots, live `LevelRef` / `Host` readers, and native 3D
 //! Amanatides-Woo DDA voxel raycast / LOS helpers.
 
-use mod_api::{
-    EquipmentSlot, GameMode, Heightmap, Host, LevelRef, MobCategory, PlayerRef,
-};
+use mod_api::{EquipmentSlot, GameMode, Heightmap, Host, LevelRef, MobCategory, PlayerRef};
 use std::collections::HashMap;
 
 /// Result of a voxel raycast hitting a solid/opaque block.
@@ -134,10 +132,7 @@ pub fn snapshot_player(host: &dyn Host, player: PlayerRef, dimension: &str) -> P
     let position = entity.position(host).unwrap_or([0.0; 3]);
     let rot = entity.rotation(host).unwrap_or([0.0; 2]);
     let name = player.name(host).unwrap_or_default();
-    let uuid = entity
-        .known_uuid(host)
-        .map(format_uuid)
-        .unwrap_or_default();
+    let uuid = entity.known_uuid(host).map(format_uuid).unwrap_or_default();
     let game_mode = player.game_mode(host).map_or(0, game_mode_to_u8);
     let living = host.living(entity);
     let held_item = living
@@ -214,10 +209,7 @@ pub fn collect_nearby(
         if dist_sq > range_sq {
             continue;
         }
-        let kind = entity
-            .kind(host)
-            .map(|k| k.id(host))
-            .unwrap_or_default();
+        let kind = entity.kind(host).map(|k| k.id(host)).unwrap_or_default();
         let hostile = matches!(entity.classification(host), Some(MobCategory::Monster));
         out.push(NearbyEntitySnapshot {
             id,
