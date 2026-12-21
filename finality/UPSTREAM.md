@@ -26,8 +26,8 @@ Keep this table up to date whenever a Finality change edits a file outside `crat
 | `crates/horizon-client-lib/Cargo.toml` | Adds `finality-nav` for bounded reachability |
 | `crates/horizon-client/src/mobs/path.rs` | Shares native neighbor evaluation between A* and reachability; includes 26.3 terrain test |
 | `crates/horizon-client/src/mobs/nav.rs` | Constructs a read-only finder using the current mob's movement profile |
-| `crates/horizon-client/src/game/modding/native_goal_ticks/mod.rs` | Forwards area reads and bounded cover-visibility probes to the ticking mob |
-| `crates/horizon-mod-vocab/src/entity/goals.rs` | Optional read-only goal backend methods for visiting reachable nodes and bounded cover probes |
+| `crates/horizon-client/src/game/modding/native_goal_ticks/mod.rs` | Forwards area reads, bounded cover probes and authoritative rotation pose to goals |
+| `crates/horizon-mod-vocab/src/entity/goals.rs` | Adds Finality goal-backend reads for reachability, cover and authoritative rotation pose |
 | `crates/horizon-mod-host/Cargo.toml` | Adds `finality-lua` dependency |
 | `crates/horizon-mod-host/src/lib.rs` | Re-exports `set_inspect_entity_handler`, `set_panel_op_handler`, and `dispatch_panel_action_json` to bridge scripts to the UI without coupling the crates |
 | `crates/horizon-mod-host/src/loading.rs` | Registers `finality_lua` as a built-in mod and calls `finality_lua::register_packages(...)` |

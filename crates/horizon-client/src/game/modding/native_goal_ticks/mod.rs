@@ -381,6 +381,9 @@ impl GoalCx<'_, '_> {
 }
 
 impl GoalCxBackend for GoalCx<'_, '_> {
+    fn rotation_pose(&self) -> Option<[f32; 3]> {
+        Some([self.m.head_yaw, self.m.head_pitch, self.m.body_yaw])
+    }
     fn reachable_area(&self, cost: f32, visit: &mut dyn FnMut([i32; 3], f32)) -> Option<bool> {
         self.m.reachable_area(self.w, cost, visit)
     }

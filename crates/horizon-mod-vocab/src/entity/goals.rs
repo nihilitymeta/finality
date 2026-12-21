@@ -287,6 +287,13 @@ impl<'a> GoalContext<'a> {
     pub fn look_at(&mut self, at: [f64; 3]) {
         self.inner.look_at(at)
     }
+    /// Finality: current authoritative head yaw, head pitch, and body yaw in
+    /// degrees, when the goal backend can supply them. These are snapshots,
+    /// not the rendered client's interpolated pose.
+    #[doc(hidden)]
+    pub fn rotation_pose(&self) -> Option<[f32; 3]> {
+        self.inner.rotation_pose()
+    }
     /// `setTarget`; `None` clears it. The target resolves through the tick's
     /// view: a mob, or the player the tick sees. False when the target cannot
     /// be stored — the mob's brain owns its target, as the write handle's own
@@ -322,6 +329,10 @@ impl<'a> GoalContext<'a> {
 // hidden: a game-side helper, not part of the mod surface
 #[doc(hidden)]
 pub trait GoalCxBackend {
+    /// Finality: authoritative head yaw, head pitch and body yaw, in degrees.
+    fn rotation_pose(&self) -> Option<[f32; 3]> {
+        None
+    }
     fn reachable_area(&self, _cost: f32, _visit: &mut dyn FnMut([i32; 3], f32)) -> Option<bool> {
         None
     }

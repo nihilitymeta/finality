@@ -119,6 +119,7 @@ impl LuauGoal {
         let host = cx.host();
         let pos = entity.position(host).unwrap_or([0.0; 3]);
         let rot = entity.rotation(host).unwrap_or([0.0; 2]);
+        let rotation_pose = cx.rotation_pose();
         let in_water = entity.is_in_water(host).unwrap_or(false);
         let baby = mob_ref.living().baby(host).unwrap_or(false);
         let nav_done = mob_ref.is_done(host).unwrap_or(false);
@@ -170,6 +171,11 @@ impl LuauGoal {
                 mob_table.set("position", vec3_to_lua(pos))?;
                 mob_table.set("yaw", rot[0])?;
                 mob_table.set("pitch", rot[1])?;
+                if let Some([head_yaw, head_pitch, body_yaw]) = rotation_pose {
+                    mob_table.set("head_yaw", head_yaw)?;
+                    mob_table.set("head_pitch", head_pitch)?;
+                    mob_table.set("body_yaw", body_yaw)?;
+                }
                 mob_table.set("baby", baby)?;
                 mob_table.set("in_water", in_water)?;
                 mob_table.set("navigation_done", nav_done)?;

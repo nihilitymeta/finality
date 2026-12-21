@@ -156,6 +156,11 @@ export type HeardEvent = {
 }
 
 export type GoalMob = Mob & {
+    -- Authoritative server pose at callback entry, not interpolated client
+    -- rendering. Nil if the goal backend does not provide a pose.
+    head_yaw: number?,
+    head_pitch: number?,
+    body_yaw: number?,
     eye_position: vector,
     can_see: (self: GoalMob, point: vector, range: number?, fov: number?) -> boolean,
     heard: (self: GoalMob, kind: string?, sensitivity: number?) -> { HeardEvent },

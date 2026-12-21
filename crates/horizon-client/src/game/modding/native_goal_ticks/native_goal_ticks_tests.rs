@@ -828,6 +828,53 @@ fn set_target_refuses_what_the_write_handle_refuses() {
 
 #[test]
 #[ignore = "daily"]
+fn finality_rotation_pose_is_the_ticking_mobs_authoritative_pose() {
+    static POSE: Mutex<Option<[f32; 3]>> = Mutex::new(None);
+    struct Observe;
+    impl Goal for Observe {
+        fn flags(&self) -> GoalFlags {
+            GoalFlags::LOOK
+        }
+        fn name(&self) -> &'static str {
+            "ObservePose"
+        }
+        fn can_use(&mut self, cx: &mut GoalContext<'_>) -> bool {
+            *POSE.lock().unwrap() = cx.rotation_pose();
+            false
+        }
+    }
+    struct Observers;
+    #[mod_api::horizon_part]
+    impl EntityPart for Observers {
+        fn register_goals(&self, goals: &mut GoalRegistrar<'_>) {
+            goals.add_goal(1, Observe);
+        }
+    }
+    struct ObserveMod;
+    #[mod_api::__subscriptions]
+    impl Hooks for ObserveMod {
+        fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
+            r.entity_part("minecraft:zombie", Observers);
+        }
+    }
+    *POSE.lock().unwrap() = None;
+    mod_platform::__private::install(vec![ModEntry::new("observe", Box::new(ObserveMod))].into());
+    crate::game::api_values::install_parts(&[ModEntry::new("observe", Box::new(ObserveMod))])
+        .unwrap();
+    with_game(|game| {
+        zombie(game, 84, [3.5, 65.0, 3.5]);
+        game.mobs[0].head_yaw = 170.0;
+        game.mobs[0].head_pitch = -20.0;
+        game.mobs[0].body_yaw = -175.0;
+        game.mobs[0].ai.goals.clear();
+        mobs::part_goals::attach(&mut game.mobs[0]);
+        tick_goals(game, 0);
+        assert_eq!(*POSE.lock().unwrap(), Some([170.0, -20.0, -175.0]));
+    });
+}
+
+#[test]
+#[ignore = "daily"]
 fn move_and_look_inputs_pass_the_navigation_boundary() {
     /// The `move_to` answers, and what the look control ended up wanting.
     static RESULTS: Mutex<Vec<(bool, bool, Option<[f64; 3]>)>> = Mutex::new(Vec::new());

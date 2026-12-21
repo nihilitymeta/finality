@@ -7,6 +7,55 @@ use std::time::Instant;
 
 #[test]
 #[ignore = "requires prepared 26.3 data"]
+fn finality_rotation_pose_reaches_luau_goal() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("scripts")).unwrap();
+    std::fs::write(
+        dir.path().join("scripts/init.luau"),
+        r#"
+local kit = require("@modkit")
+kit.mod("pose_probe"):entity("minecraft:cow"):goals({{1, kit.Goal({
+    name = "pose", flags = {"look"},
+    can_use = function(self, mob)
+        return mob.head_yaw == 170 and mob.head_pitch == -20 and mob.body_yaw == -175
+    end,
+})}})
+"#,
+    )
+    .unwrap();
+    with_game(|game| {
+        let kind = game.res.mob_types().get("minecraft:cow").unwrap().clone();
+        let mut cow = Mob::new(9876, kind, Vec3::new(0.5, 65.0, 0.5), 0.0);
+        cow.head_yaw = 170.0;
+        cow.head_pitch = -20.0;
+        cow.body_yaw = -175.0;
+        let rt = Arc::new(Mutex::new(
+            LuauRuntime::new(vec![ScriptPackage {
+                mod_id: "pose_probe".into(),
+                path: dir.path().to_owned(),
+            }])
+            .unwrap(),
+        ));
+        let mut goal = LuauGoal::new(
+            rt,
+            "pose_probe".into(),
+            "minecraft:cow".into(),
+            "pose".into(),
+            GoalFlags::LOOK,
+        );
+        let mut world = game.mob_world_base(&[]);
+        world.goal_host = Some(game);
+        let mut backend = GoalCx {
+            m: &mut cow,
+            w: &world,
+            host: game,
+        };
+        assert!(goal.can_use(&mut GoalContext::new(&mut backend)));
+    });
+}
+
+#[test]
+#[ignore = "requires prepared 26.3 data"]
 fn finality_perception_load() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("scripts")).unwrap();

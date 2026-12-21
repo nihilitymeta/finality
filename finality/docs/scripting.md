@@ -34,6 +34,13 @@ It stays **headless** (no `egui`, `wgpu`, or `winit` dependency). For the UI/dev
 
 ## Reachable destinations
 
+Goal callbacks expose `mob.head_yaw`, `mob.head_pitch`, and `mob.body_yaw`
+in degrees when the backend supplies them; otherwise they are `nil`. They
+are authoritative server snapshots taken at callback entry, not the
+interpolated pose rendered by a client. `mob.yaw` remains entity rotation.
+`mob:look_at` requests a look-control target; it does not instantly set these
+angles or provide a separate body-turn command.
+
 See [Sight and hearing](perception.md) for directional vision, recent server events and a short-term memory example.
 
 See [Social perception](social.md) for goal methods that expose group membership, local movement and calls, including bounded collective reports that carry a remembered subject position.
