@@ -71,4 +71,4 @@ Any Rust subsystem or headless scripting runtime (`finality-lua` via JSON callba
 `{ panel_id, widget_id, kind, value?, command? }`. When `command` is present, `horizon-client` runs it through `handle_chat_input` and also forwards the JSON action to `finality-lua`.
 
 ### Example consumer
-`nihilitymeta/horizon-parasite-mod` (`scripts/finality/ui.lua`) defines 4 panels via `/finality ui [list|hud|tune|spawner|all]`: **Tracked Mobs** (with per-row **Locate** button), **Live Watch HUD** (with **Locate** button), **Mob Tuning**, and **Test Spawner**.
+`nihilitymeta/horizon-parasite-mod` ([`scripts/finality/ui.lua`](https://github.com/nihilitymeta/horizon-parasite-mod/blob/luau-port/scripts/finality/ui.lua), on the `luau-port` branch) defines 4 panels via `/finality ui [list|hud|tune|spawner|all]`: **Tracked Mobs** (with per-row **Locate** button), **Live Watch HUD** (with **Locate** button), **Mob Tuning**, and **Test Spawner**.
