@@ -139,7 +139,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder desktop-file-utils appstream
+          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder elfutils desktop-file-utils appstream
           flatpak --version
           flatpak-builder --version
           # Ubuntu 24.04 restricts unprivileged user namespaces via AppArmor, which blocks bwrap/flatpak run.
@@ -203,6 +203,8 @@ jobs:
         with:
           path: files
           merge-multiple: true
+      - name: Runtime libraries for launcher and game
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon0 libxkbcommon-x11-0 libxcb1 libasound2 libudev1 libstdc++6
       - name: Install a base, import Finality
         env:
           HORIZON_LAUNCHER_NO_SELF_UPDATE: '1'
