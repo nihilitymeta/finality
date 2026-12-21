@@ -24,7 +24,15 @@ When you search all of `crates/`, filter by file type:
 - Shaders or config: `-g '*.wgsl'`, `-g '*.toml'`
 - Skip tests when tracing production code: `-g '!**/tests/**' -g '!**/*_tests.rs' -g '!**/*_test.rs'`
 
-There is no `.rgignore`. `rg` skips only what `.gitignore` excludes, so `docs/`, `tools/`, `launcher/`, `third_party/` and `benchmarks/` are searched whenever you run `rg` from the repo root. Pass `crates/` (or another path) explicitly. Use `--no-ignore` only for paths that `.gitignore` excludes (for example `target/`).
+The repo's [`.rgignore`](../../.rgignore) hides these from `rg` when you search from the repo root:
+
+- `third_party/`, `benchmarks/`, `packaging/`, `extras/`, `launcher/`
+- `*.lock` files
+- `tools/**/*.txt` and `tools/**/*.tsv` (data corpora)
+
+`docs/` and the rest of `tools/` (Python scripts) are still searched. To search a hidden path, name it: `rg 'pattern' third_party/`. To search everything, add `--no-ignore`.
+
+Only `rg` reads `.rgignore`. `fd` and `git grep` do not.
 
 ## 3. Paths first, then lines
 

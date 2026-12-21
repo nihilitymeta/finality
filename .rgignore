@@ -1,0 +1,11 @@
+# Read by ripgrep only (not fd, git grep or other tools).
+# Hides vendored and non-engine paths from `rg` run at the repo root.
+# To search one anyway, name it: `rg <pattern> third_party/`.
+third_party/
+benchmarks/
+packaging/
+extras/
+launcher/
+*.lock
+tools/**/*.txt
+tools/**/*.tsv
