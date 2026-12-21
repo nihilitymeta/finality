@@ -1,5 +1,6 @@
 name: finality linux
 run-name: finality linux (${{ inputs.tag || 'build only' }})
+# The launcher takes the most recently published release as the newest, whatever its tag is called.
 # Finality-owned (not an upstream file). Builds the Finality game and the launcher for Linux x86_64 on GitHub-hosted
 # ubuntu-22.04 (glibc 2.35, so it runs on Debian 13 and inside org.freedesktop.Platform//26.08), unsigned:
 # tar.gz archives, the launcher's AppImage, and a single-file Flatpak bundle (packaging/flatpak).

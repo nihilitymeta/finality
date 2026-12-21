@@ -16,8 +16,9 @@ pub const ASSET: &str = "horizon-finality-linux-x86_64.tar.gz";
 pub(crate) const MAX_LIST: u64 = 4 << 20;
 pub(crate) const MAX_BUILD: u64 = 1 << 30;
 
-/// The newest release (tag and https address) that has `asset`, from the releases listing `json`. Drafts are skipped and
-/// the address must be one of this repository's own release downloads.
+/// The most recently published release (tag and https address) that has `asset`, from the releases listing `json`.
+/// GitHub does not list releases by publish time (`finality-dev-4` comes before `finality-dev-10`), so `published_at`
+/// decides. Drafts are skipped and the address must be one of this repository's own release downloads.
 pub(crate) fn newest_release_with(json: &[u8], asset: &str) -> Result<(String, String), String> {
     let releases: serde_json::Value = serde_json::from_slice(json)
         .map_err(|e| format!("GitHub's releases list is unreadable: {e}"))?;
@@ -27,16 +28,21 @@ pub(crate) fn newest_release_with(json: &[u8], asset: &str) -> Result<(String, S
         .into_iter()
         .flatten()
         .filter(|r| r["draft"].as_bool() != Some(true))
-        .find_map(|r| {
+        .filter_map(|r| {
             let url = r["assets"]
                 .as_array()?
                 .iter()
                 .find(|a| a["name"].as_str() == Some(asset))?["browser_download_url"]
-                .as_str()?
-                .to_owned();
-            Some((r["tag_name"].as_str()?.to_owned(), url))
+                .as_str()?;
+            url.starts_with(&prefix).then_some((
+                // RFC 3339 in UTC, so the text orders as the time does.
+                r["published_at"].as_str()?,
+                r["tag_name"].as_str()?,
+                url,
+            ))
         })
-        .filter(|(_, url)| url.starts_with(&prefix))
+        .max_by_key(|(published, _, _)| *published)
+        .map(|(_, tag, url)| (tag.to_owned(), url.to_owned()))
         .ok_or_else(|| format!("No Finality release with {asset} was found in {REPO}."))
 }
 
@@ -93,10 +99,10 @@ mod tests {
     fn the_newest_release_with_this_platforms_file_is_chosen() {
         let url = format!("https://github.com/{REPO}/releases/download/finality-dev-2/{ASSET}");
         let json = serde_json::json!([
-            { "draft": true, "tag_name": "finality-dev-3", "assets": [{ "name": ASSET, "browser_download_url": "https://github.com/x/y/releases/download/t/a" }] },
-            { "draft": false, "tag_name": "finality-dev-2", "assets": [{ "name": "other.zip", "browser_download_url": "https://github.com/x/y/z" }] },
-            { "draft": false, "tag_name": "finality-dev-2", "assets": [{ "name": ASSET, "browser_download_url": url }] },
-            { "draft": false, "tag_name": "finality-dev-1", "assets": [{ "name": ASSET, "browser_download_url": "https://example.com/older" }] },
+            { "draft": true, "tag_name": "finality-dev-3", "published_at": "2026-12-03T00:00:00Z", "assets": [{ "name": ASSET, "browser_download_url": "https://github.com/x/y/releases/download/t/a" }] },
+            { "draft": false, "tag_name": "finality-dev-2", "published_at": "2026-12-02T00:00:00Z", "assets": [{ "name": "other.zip", "browser_download_url": "https://github.com/x/y/z" }] },
+            { "draft": false, "tag_name": "finality-dev-2", "published_at": "2026-12-02T00:00:00Z", "assets": [{ "name": ASSET, "browser_download_url": url }] },
+            { "draft": false, "tag_name": "finality-dev-1", "published_at": "2026-12-01T00:00:00Z", "assets": [{ "name": ASSET, "browser_download_url": "https://example.com/older" }] },
         ]);
         assert_eq!(newest_asset_url(json.to_string().as_bytes()).unwrap(), url);
     }
@@ -105,10 +111,27 @@ mod tests {
     fn the_release_tag_comes_with_the_address() {
         let url = format!("https://github.com/{REPO}/releases/download/finality-dev-9/a.zip");
         let json = serde_json::json!([
-            { "draft": false, "tag_name": "finality-dev-9", "assets": [{ "name": "a.zip", "browser_download_url": url }] },
+            { "draft": false, "tag_name": "finality-dev-9", "published_at": "2026-12-09T00:00:00Z", "assets": [{ "name": "a.zip", "browser_download_url": url }] },
         ]);
         let (tag, found) = newest_release_with(json.to_string().as_bytes(), "a.zip").unwrap();
         assert_eq!((tag.as_str(), found), ("finality-dev-9", url));
+    }
+
+    #[test]
+    fn publish_time_decides_not_the_listing_order() {
+        let release = |tag: &str, published: &str| {
+            let url = format!("https://github.com/{REPO}/releases/download/{tag}/a.zip");
+            serde_json::json!({ "tag_name": tag, "published_at": published,
+                "assets": [{ "name": "a.zip", "browser_download_url": url }] })
+        };
+        // The order GitHub gives: by tag name, backwards.
+        let json = serde_json::json!([
+            release("finality-main-linux-1", "2026-12-21T20:05:24Z"),
+            release("finality-dev-4", "2026-12-21T20:54:10Z"),
+            release("finality-dev-10", "2026-12-23T09:00:00Z"),
+        ]);
+        let (tag, _) = newest_release_with(json.to_string().as_bytes(), "a.zip").unwrap();
+        assert_eq!(tag, "finality-dev-10");
     }
 
     #[test]

@@ -1,5 +1,6 @@
 name: finality windows
 run-name: finality windows (${{ inputs.tag || 'build only' }})
+# The launcher takes the most recently published release as the newest, whatever its tag is called.
 # Finality-owned (not an upstream file). Builds the Finality game and the launcher for Windows x64, unsigned, on
 # GitHub-hosted runners, and optionally publishes them to a GitHub release of this repository.
 #   gh workflow run finality-windows.yml --ref <branch> -f tag=finality-2026-12-21
