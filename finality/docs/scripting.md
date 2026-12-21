@@ -45,6 +45,10 @@ See [Sight and hearing](perception.md) for directional vision, recent server eve
 
 See [Social perception](social.md) for goal methods that expose group membership, local movement and calls, including bounded collective reports that carry a remembered subject position.
 
+See [Rotation control design](rotation-design.md) for proposed mod-facing
+turn controls and their synchronization constraints; those controls are not
+implemented yet.
+
 For a reusable decision helper that combines family bonds, separation, alarms and exploration, see the [herding example](../examples/herding/README.md).
 
 In a `modkit.Goal` callback, call `mob:reachable_area(max_cost)` once when choosing a new destination. This synchronous search uses the mob's native walking, amphibious, swimming or flying neighbors. It does not change the current path or consume the mob's random stream. Event callbacks such as `on_tick` lack a live goal context.
