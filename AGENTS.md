@@ -11,7 +11,7 @@ Finality extends Horizon with:
 
 ## Related mod repository
 
-- Active consumer mod: **`nihilitymeta/horizon-parasite-mod`**, branch **`luau-port`**.
+- Consumer mod: **`nihilitymeta/horizon-parasite-mod`**.
 
 ## Which docs to trust
 
