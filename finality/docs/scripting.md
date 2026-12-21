@@ -16,6 +16,7 @@ It stays **headless** (no `egui`, `wgpu`, or `winit` dependency). For the UI/dev
 - Optional UI bridges (registered once in `crates/horizon-game/src/lib.rs`, keeping `finality-lua` independent of `finality-ui`):
   - `horizon.inspect_entity(id, label?)` forwards to `set_inspect_entity_handler`. When called inside an `entity_interact` handler, `finality-lua` returns `InteractionResult::Success` so vanilla entity menus (e.g. Wandering Trader) do not also open.
   - `horizon.panel.{set, open, close, toggle, remove, on_action}` serializes declarative `PanelOp` JSON messages to `finality-ui` via `set_panel_op_handler` and receives `PanelAction` payloads back via `dispatch_panel_action_json`.
+  - `horizon.ui.window(spec)` declares a window the mod styles and draws itself, over the same bridge (see [Custom windows](#custom-windows-horizonui)).
 
 ## Module layout
 
@@ -23,6 +24,7 @@ It stays **headless** (no `egui`, `wgpu`, or `winit` dependency). For the UI/dev
 | --- | --- |
 | `src/lib.rs` | Built-in manifest (`MANIFEST_TOML`), `FinalityLua` `Hooks`, `LuauEntityPart`, `/ai_reload`, action/dirty-state flushing, optional `inspect_entity` callback |
 | `src/runtime.rs` | `LuauRuntime`, sandboxing, `require` alias resolution (`@modkit`, `@<mod_id>/<path>`), `modkit` & `horizon` globals, `AiRegistry`, `call_isolated`, reload |
+| `src/ui.luau` | `horizon.ui`: window handles, canvas drawing and event callbacks over the panel bridge |
 | `src/goals.rs` | `LuauGoal` implementing `mod_api::Goal`, `mob` proxy (`data`, `jump`, `look_at`, `navigate_to`, `delta_movement`, senses, raycasting) |
 | `src/navigation.rs` | Goal-only reachability snapshots, bounded cover candidate shortlist and destination scoring through `finality-nav` |
 | `src/sight.rs` | Per-callback ray budget (32) and shared read caches behind `mob:has_line_of_sight`, `mob:raycast_blocks` and `mob:can_see` |
@@ -113,6 +115,36 @@ and exactly one of `cover`, `visible` or `unknown`:
 table when the scan found no candidates. The query never reads a live entity
 position; pass a position the animal actually perceived. Unreachable refuges
 are absent because candidates come only from the reachable snapshot.
+
+## Custom windows (`horizon.ui`)
+
+For screens with their own look. `horizon.panel` remains the quick way to put stock widgets in a stock window.
+
+```luau
+local win = horizon.ui.window({
+    id = "my_mod:map",
+    size = { 400, 300 },
+    style = { fill = "#101418", stroke = "#7dcfff", rounding = 12 },
+})
+win:canvas(function(g)
+    g:circle(g.width / 2, g.height / 2, 40, "#7dcfff")
+    g:text(8, 8, "Hello", { font = "my_mod:title", size = 20 })
+end)
+win:on("click", function(e) horizon.log(`{e.x}, {e.y}`) end)
+```
+
+- **Drawing.** The draw function runs when the window is first shown, whenever it is resized, and on `win:redraw()`; not every frame. What it drew stays on screen in between, so change your state and call `redraw()`. An error in it is shown in the window.
+- **Shapes** take a colour or a table: `rect`, `circle` (`fill`, `stroke`, `width`, and `rounding` for `rect`), `line`, `path` (`color`, `width`; `closed = true` with `fill` makes a convex polygon), `text`, `image`, `clip` / `unclip`. Text with `advance = n` puts each character in its own `n`-wide cell, for terminal-like grids.
+- **Fonts and images** are named `"<mod_id>:<path>"` and read from the mod's own package: `assets/<mod_id>/font/<path>.ttf` (or `.otf`) and `assets/<mod_id>/textures/<path>.png`. A missing font falls back to monospace; a missing image draws nothing. Both log a warning.
+- **Mouse** (`x`, `y`, `button`, `shift`, `ctrl`, `alt`): `mouse_down`, `mouse_up`, `click`, `mouse_move` (`dragging`; only while a button is held unless `hover = true`), `scroll` (`dx`, `dy` in lines).
+- **Keyboard**, with `keyboard = true` in the canvas options: `key` (`key`, `pressed`, `repeat`, modifiers; names as in egui: `Enter`, `Backspace`, `Left`, `A`), `text` for typed characters, `paste`. Escape gives the keyboard back to the game unless `capture_escape = true`; the UI focus key (F8) always works.
+- **Window events**: `move` (`x`, `y`), `resize` (`width`, `height` of the whole window; `win.width` and `win.height` are the canvas), `minimize`, `restore`, `close` (by the player), and `action` for widgets in `elements`.
+- **Window methods**: `open`, `close`, `toggle`, `remove`, `set_pos`, `set_size`, `focus`, `minimize`, `restore` (these two need a title bar), and `set` for anything else in the declaration, such as `win:set({ style = ... })`.
+- **Your own title bar**: `titlebar = false`, draw it, and list it in `drag_zones`.
+- **Reload**: windows are declared again by the reloaded script and keep their place and open state. One that is no longer declared is removed.
+- Windows show only in the game process that runs the script (single-player or the host), like `horizon.panel`. Commands a UI callback queues run on the next server tick, so they wait while the game is paused.
+
+Example: [`finality/examples/custom_ui/`](../examples/custom_ui/README.md).
 
 ## Persistence & runtime quirks
 

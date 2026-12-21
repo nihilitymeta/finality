@@ -30,6 +30,7 @@ use mod_api::{
     LivingIncomingDamageEvent, PlayerTickPostEvent, RegisterCommandsEvent, Registrar,
     RegistrationContext, RunModCommandEvent, ServerHost, ServerTickEvent, ServerTickPhase, Text,
 };
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Manifest for registering `finality_lua` as a built-in mod in `horizon-mod-host`.
@@ -61,21 +62,50 @@ pub fn emit_panel_op_json(json: String) {
     }
 }
 
+/// UI events waiting for the Luau runtime, oldest first.
+static PANEL_ACTIONS: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+const MAX_PANEL_ACTIONS: usize = 4096;
+
 /// Dispatches a JSON-serialized `PanelAction` from the host UI into registered Luau listeners.
+///
+/// Runs right away when the runtime is free. While the server thread holds it, the event waits
+/// in order for the next event or server tick, so no click or key press is lost.
 pub fn dispatch_panel_action_json(json: &str) {
+    {
+        let mut queue = PANEL_ACTIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.len() >= MAX_PANEL_ACTIONS {
+            log::warn!("[finality_lua] too many UI events waiting; dropping the oldest");
+            queue.pop_front();
+        }
+        queue.push_back(json.to_owned());
+    }
     let Ok(rt) = runtime() else {
         return;
     };
-    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(json) else {
-        return;
-    };
-    let panel_id = parsed.get("panel_id").and_then(|v| v.as_str()).unwrap_or("").to_owned();
-    let Ok(rt) = rt.try_lock() else {
-        return;
-    };
-    let actions = rt.dispatch_panel_action(&panel_id, &parsed);
-    drop(rt);
-    let _ = actions;
+    if let Ok(rt) = rt.try_lock() {
+        run_panel_actions(&rt);
+    }
+}
+
+fn run_panel_actions(rt: &LuauRuntime) {
+    loop {
+        let next = PANEL_ACTIONS.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+        let Some(json) = next else { return };
+        let Ok(action) = serde_json::from_str::<serde_json::Value>(&json) else {
+            continue;
+        };
+        let panel_id = action.get("panel_id").and_then(|v| v.as_str()).unwrap_or_default();
+        rt.dispatch_panel_action(panel_id, &action);
+    }
+}
+
+/// Reads a font or image that a script named, such as `assets/my_mod/font/terminal.ttf`,
+/// from that mod's own package.
+pub fn read_package_asset(path: &str) -> Option<Vec<u8>> {
+    let mod_id = path.strip_prefix("assets/")?.split('/').next()?;
+    let packages = package_store().lock().unwrap_or_else(|e| e.into_inner());
+    let package = packages.iter().find(|p| p.mod_id == mod_id)?;
+    scripts::read_package_file(&package.path, path)
 }
 
 /// Registers a host-provided callback allowing scripts (e.g. dev sticks) to open an entity inspector.
@@ -333,6 +363,7 @@ impl Hooks for FinalityLua {
                     log::warn!("[finality_lua] hot-reload skipped: {err}");
                 }
             }
+            run_panel_actions(&rt);
             rt.tick_scheduler(Some(tick))
         };
         flush_actions(host, actions);

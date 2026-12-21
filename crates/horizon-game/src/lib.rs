@@ -60,6 +60,7 @@ pub fn main() {
     horizon_mod_host::set_inspect_entity_handler(horizon_client::request_inspect_entity);
     horizon_mod_host::set_panel_op_handler(|json| horizon_client::push_panel_op_json(&json));
     horizon_client::set_panel_action_handler(horizon_mod_host::dispatch_panel_action_json);
+    horizon_client::set_ui_asset_loader(horizon_mod_host::read_package_asset);
     let startup = horizon_client::entry::prepare();
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     std::hint::black_box(&horizon_mod_package::holder::CAPABILITY);

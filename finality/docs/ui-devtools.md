@@ -55,17 +55,30 @@ See [`finality/examples/inspector_stick/`](../examples/inspector_stick/README.md
 Any Rust subsystem or headless scripting runtime (`finality-lua` via JSON callbacks wired once in `crates/horizon-game/src/lib.rs`) can declare floating windows or docked corner overlays without hardcoding mod concepts in `finality-ui`:
 
 ### `PanelSpec` fields
-`id`, `title`, `open` (default `true`), `docked` (`"top_left" | "top_right" | "bottom_left" | "bottom_right"` or omitted for floating), `closable` (default `true`), `default_pos` (`[x, y]`), `default_size` (`[w, h]`), `min_size` (`[w, h]`), `elements` (`PanelElement[]`).
+`id`, `title`, `open` (default `true`), `docked` (`"top_left" | "top_right" | "bottom_left" | "bottom_right"` or omitted for floating), `closable` (default `true`), `default_pos` (`[x, y]`), `default_size` (`[w, h]`), `min_size` (`[w, h]`), `elements` (`PanelElement[]`), `max_size`, `resizable`, `movable`, `titlebar` (all default `true` but `max_size`), `scroll` (default on, except with a canvas that fills the window), `style` (`PanelStyle`, `src/style.rs`: `fill`, `stroke`, `stroke_width`, `rounding`, `padding`, `spacing`, `shadow`, `text`, `accent`, `widget_fill`, `input_fill`, `font`, `font_size`), `window_events` (default `false`: also report `window_move`, `window_resize`, `window_minimize`, `window_restore`).
+
+Colours are `"#rgb"`, `"#rrggbb"`, `"#rrggbbaa"` or `[r, g, b]` / `[r, g, b, a]`.
 
 ### `PanelOp` (`op` tag)
 - `upsert` — create or update a `PanelSpec` (sent by `horizon.panel.set(spec)`)
 - `set_open` — `{ id, open }` (sent by `horizon.panel.open` / `close`)
 - `toggle` — `{ id }` (sent by `horizon.panel.toggle`)
 - `remove` — `{ id }` (sent by `horizon.panel.remove`)
+- `set_rect` — `{ id, pos?, size? }`; `focus` — `{ id }`; `set_minimized` — `{ id, minimized }`
+- `set_canvas` — `{ id, canvas, draw }`: replaces what a canvas shows
+- `sync` — `{ id }`: reports canvas sizes and the window rectangle again
+- `reload_assets` — reads mod fonts and images again on next use
 
 ### `PanelElement` (`type` tag)
 - **Layouts:** `heading`, `text`, `separator`, `row` (`children`), `section` (`title`, `default_open`, `children`), `stat_grid` (`items`, `columns`), `button_grid` (`columns`, `buttons`)
 - **Widgets:** `button`, `checkbox` (`command_on` / `command_off`), `slider` (`min`, `max`, `step`, `command_template` with `{value}`), `number_input` (`step`, `min`, `max`), `text_input` (`hint`, `submit_label`, `command_template` with `{value}`), `progress_bar` (`label`, `value`, `text`, `color`), `table` (`id`, `columns`, `rows`, `filterable`, `empty_text`)
+
+- **`image`** (`image`, `width`, `height`, `tint`)
+- **`canvas`** (`src/canvas.rs`; `id`, `width?`, `height?`, `keyboard`, `capture_escape`, `hover`, `drag_zones`, `draw`): a free-draw surface that fills the rest of its window unless given a size. It keeps its draw list between frames and emits `canvas_resize`, `canvas_mouse_down` / `_up` / `_move`, `canvas_click`, `canvas_scroll`, `canvas_key`, `canvas_text` and `canvas_paste`. `horizon.ui` in [`scripting.md`](scripting.md#custom-windows-horizonui) is the Luau API over it.
+
+### Mod fonts and images
+
+`src/assets.rs` resolves `"<mod_id>:<path>"` through a byte loader the host installs (`set_asset_loader`, wired in `crates/horizon-game/src/lib.rs` to `finality_lua::read_package_asset`), so this crate knows nothing about mod packages.
 
 ### `PanelAction` payload (emitted to `horizon.panel.on_action`)
 `{ panel_id, widget_id, kind, value?, command? }`. When `command` is present, `horizon-client` runs it through `handle_chat_input` and also forwards the JSON action to `finality-lua`.

@@ -1,0 +1,7 @@
+id = "finality_custom_ui"
+name = "Finality Custom UI Example"
+version = "0.1.0"
+description = "Test mod: two windows drawn and styled entirely from Luau, a resizable terminal and a clock face."
+api = "0.2"
+side = "both"
+capabilities = ["registries"]

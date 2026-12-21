@@ -1955,6 +1955,7 @@ dependencies = [
  "egui",
  "egui-winit",
  "horizon-core",
+ "image",
  "log",
  "serde",
  "serde_json",

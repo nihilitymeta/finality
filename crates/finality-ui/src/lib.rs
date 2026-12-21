@@ -3,9 +3,12 @@
 //! Independent of `finality-lua`: hosts the `/data` NBT inspector and provides
 //! the foundation for future custom in-game and multiplayer UIs.
 
+pub mod assets;
+pub mod canvas;
 pub mod nbt_tree;
 pub mod painter;
 pub mod panels;
+pub mod style;
 
 use std::sync::{Mutex, OnceLock};
 
@@ -15,8 +18,11 @@ use horizon_core::nbt::Tag;
 use winit::event::WindowEvent;
 use winit::window::Window;
 
+pub use assets::set_asset_loader;
+pub use canvas::{CanvasSpec, DrawOp};
 pub use nbt_tree::{NbtEdit, NbtTreeState};
 pub use panels::{DockCorner, PanelAction, PanelButton, PanelElement, PanelManager, PanelOp, PanelSpec, StatItem, TableRow, push_panel_op, take_panel_ops};
+pub use style::{PanelStyle, UiColor};
 use painter::EguiPainter;
 
 /// What the NBT inspector is currently viewing.
@@ -100,6 +106,8 @@ pub struct FinalityUi {
     frame_count: u64,
     manual_target_input: String,
     pub panels: PanelManager,
+    /// Panel actions of the pass being built; egui may run a frame's pass twice.
+    pass_actions: Vec<PanelAction>,
 }
 
 impl FinalityUi {
@@ -133,6 +141,7 @@ impl FinalityUi {
             frame_count: 0,
             manual_target_input: String::new(),
             panels: PanelManager::default(),
+            pass_actions: Vec::new(),
         }
     }
 
@@ -244,9 +253,10 @@ impl FinalityUi {
         let pixels_per_point = raw_input.viewport().native_pixels_per_point.unwrap_or_else(|| window.scale_factor() as f32);
 
         let ctx = self.ctx.clone();
-        let full_output = ctx.run_ui(raw_input, |ui| {
+        let mut full_output = ctx.run_ui(raw_input, |ui| {
             self.build_ui(ui);
         });
+        self.pending_actions.panel_actions.append(&mut self.pass_actions);
 
         self.winit_state
             .handle_platform_output(window, full_output.platform_output);
@@ -257,6 +267,8 @@ impl FinalityUi {
 
         if let Some(painter) = &mut self.painter {
             painter.apply_textures(device, queue, &full_output.textures_delta);
+            // egui asserts in debug builds that a delta was dealt with before it is dropped.
+            full_output.textures_delta.clear();
             painter.render(
                 device,
                 queue,
@@ -387,8 +399,6 @@ impl FinalityUi {
 
         let mut actions = Vec::new();
         self.panels.render_all(ui.ctx(), &mut actions);
-        if !actions.is_empty() {
-            self.pending_actions.panel_actions.extend(actions);
-        }
+        self.pass_actions = actions;
     }
 }

@@ -200,6 +200,29 @@ fn read_zip_scripts(path: &Path) -> Result<Vec<(String, String)>, String> {
     Ok(out)
 }
 
+/// Largest font or image read from a package.
+const MAX_ASSET_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Reads one file by its package-relative path from an unpacked mod folder or a `.hmod`.
+pub fn read_package_file(package: &Path, rel_path: &str) -> Option<Vec<u8>> {
+    let plain = Path::new(rel_path)
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)));
+    if !plain {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    if package.is_dir() {
+        let file = fs::File::open(package.join(rel_path)).ok()?;
+        file.take(MAX_ASSET_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    } else {
+        let mut zip = zip::ZipArchive::new(fs::File::open(package).ok()?).ok()?;
+        let entry = zip.by_name(rel_path).ok()?;
+        entry.take(MAX_ASSET_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    }
+    (bytes.len() as u64 <= MAX_ASSET_BYTES).then_some(bytes)
+}
+
 /// Small deterministic 64-bit FNV-1a hash for script-bundle change detection.
 struct Fnv1a(u64);
 

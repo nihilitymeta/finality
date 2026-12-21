@@ -71,6 +71,11 @@ pub fn set_panel_action_handler(cb: fn(&str)) {
     let _ = PANEL_ACTION_CB.set(cb);
 }
 
+/// Finality: registers where the UI reads mod fonts and images from.
+pub fn set_ui_asset_loader(loader: fn(&str) -> Option<Vec<u8>>) {
+    finality_ui::set_asset_loader(loader);
+}
+
 /// Finality: forwards a `PanelAction` to the registered host callback (if any).
 pub fn emit_panel_action_json(json: &str) {
     if let Some(cb) = PANEL_ACTION_CB.get() {

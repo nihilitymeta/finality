@@ -53,6 +53,9 @@ pub struct AiRegistry {
     pub commands: Vec<RegisteredCommand>,
     pub events: HashMap<String, Vec<EventListener>>,
     pub panel_listeners: HashMap<String, Vec<(String, RegistryKey)>>,
+    /// Ids of windows declared through `horizon.ui`, whose handles live only as long as this
+    /// generation of scripts.
+    pub ui_windows: HashSet<String>,
 }
 
 impl AiRegistry {
@@ -180,22 +183,31 @@ impl LuauRuntime {
 
     fn reload_with_bundle(&mut self, next: ScriptBundle) -> Result<u64, String> {
         // Clear pending timers and old registry keys so stale closures cannot linger.
-        {
+        let old_windows = {
             let mut bridge = self.bridge.lock().unwrap();
             bridge.scheduler.clear_tasks(&self.lua);
-            let old = std::mem::take(&mut bridge.registry);
+            let mut old = std::mem::take(&mut bridge.registry);
+            let old_windows = std::mem::take(&mut old.ui_windows);
             let next_gen = old.generation + 1;
             self.release_registry_keys(old);
             bridge.registry.generation = next_gen;
             bridge.last_fingerprint = next.fingerprint;
             bridge.last_error = None;
-        }
+            old_windows
+        };
+        crate::emit_panel_op_json(r#"{"op":"reload_assets"}"#.to_owned());
         self.bundle = next;
         // Briefly unlock globals to reinstall fresh package.loaded/API tables, then re-sandbox.
         self.lua.sandbox(false).map_err(|e| format!("luau unsandbox: {e}"))?;
         self.install_globals()?;
         self.lua.sandbox(true).map_err(|e| format!("luau sandbox: {e}"))?;
-        self.run_entries()?;
+        let ran = self.run_entries();
+        // A window the new scripts did not declare again has nobody left to draw it.
+        let kept = self.bridge.lock().unwrap().registry.ui_windows.clone();
+        for id in old_windows.difference(&kept) {
+            crate::emit_panel_op_json(serde_json::json!({ "op": "remove", "id": id }).to_string());
+        }
+        ran?;
         Ok(self.generation())
     }
 
@@ -224,6 +236,9 @@ impl LuauRuntime {
             for listener in listeners {
                 let _ = self.lua.remove_registry_value(listener.callback);
             }
+        }
+        for (_, callback) in old.panel_listeners.into_values().flatten() {
+            let _ = self.lua.remove_registry_value(callback);
         }
     }
 
@@ -793,6 +808,7 @@ impl LuauRuntime {
                 Ok(())
             })?,
         )?;
+        h.set("ui", self.build_ui_table()?)?;
         h.set("panel", panel_tbl)?;
         h.set(
             "inspect_entity",
@@ -924,8 +940,53 @@ impl LuauRuntime {
         (true, feedback, actions)
     }
 
-    /// Dispatches `horizon.on(event_name, ...)` listeners matching `filter`.
-    pub fn dispatch_panel_action(&self, panel_id: &str, payload: &serde_json::Value) -> Vec<PendingAction> {
+    /// Builds `horizon.ui` from `ui.luau`.
+    fn build_ui_table(&self) -> mlua::Result<Table> {
+        let bridge = self.bridge.clone();
+        let emit = self.lua.create_function(move |_, op: Value| {
+            let json = crate::state::lua_value_to_json(&op)
+                .ok_or_else(|| mlua::Error::runtime("horizon.ui expects serializable values"))?;
+            if let Some(id) = json.get("id").and_then(|id| id.as_str()) {
+                let windows = &mut bridge.lock().unwrap().registry.ui_windows;
+                match json.get("op").and_then(|op| op.as_str()) {
+                    Some("upsert") => _ = windows.insert(id.to_owned()),
+                    Some("remove") => _ = windows.remove(id),
+                    _ => {}
+                }
+            }
+            crate::emit_panel_op_json(json.to_string());
+            Ok(())
+        })?;
+        // One window per id: declaring it again replaces its listener too.
+        let bridge = self.bridge.clone();
+        let on_action = self.lua.create_function(move |lua, (id, cb): (String, Function)| {
+            let key = lua.create_registry_value(cb)?;
+            let mut b = bridge.lock().unwrap();
+            let mod_id = b.call_context.mod_id.clone();
+            let old = b.registry.panel_listeners.insert(id, vec![(mod_id, key)]);
+            drop(b);
+            for (_, key) in old.into_iter().flatten() {
+                lua.remove_registry_value(key)?;
+            }
+            Ok(())
+        })?;
+        let log = self.lua.create_function({
+            let bridge = self.bridge.clone();
+            move |_, text: String| {
+                log::warn!("[finality_lua] {text}");
+                bridge.lock().unwrap().last_error = Some(text);
+                Ok(())
+            }
+        })?;
+        self.lua
+            .load(include_str!("ui.luau"))
+            .set_name("=horizon.ui")
+            .call((emit, on_action, log))
+    }
+
+    /// Runs the `horizon.panel.on_action` listeners of a panel. Game actions they queue
+    /// (`run_command`, `summon`, ...) stay queued for the next server tick.
+    pub fn dispatch_panel_action(&self, panel_id: &str, payload: &serde_json::Value) {
         let listeners = {
             let b = self.bridge.lock().unwrap();
             b.registry
@@ -942,10 +1003,10 @@ impl LuauRuntime {
                 .collect::<Vec<_>>()
         };
         if listeners.is_empty() {
-            return Vec::new();
+            return;
         }
         let Ok(arg) = crate::state::json_to_lua_value(&self.lua, payload) else {
-            return Vec::new();
+            return;
         };
         for (mod_id, func) in listeners {
             let _ = self.call_isolated(
@@ -955,10 +1016,9 @@ impl LuauRuntime {
                 arg.clone(),
             );
         }
-        let mut b = self.bridge.lock().unwrap();
-        b.scheduler.take_actions()
     }
 
+    /// Dispatches `horizon.on(event_name, ...)` listeners matching `filter`.
     pub fn dispatch_event<A: mlua::IntoLuaMulti + Clone>(
         &self,
         event_name: &str,

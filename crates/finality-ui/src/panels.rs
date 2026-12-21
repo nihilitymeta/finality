@@ -8,8 +8,25 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, OnceLock};
 
-use egui::{Color32, RichText, Ui};
-use serde::{Deserialize, Serialize};
+use egui::{Color32, RichText, Ui, Vec2};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
+
+use crate::assets::UiAssets;
+use crate::canvas::{self, CanvasSpec, CanvasState, DrawOp};
+use crate::style::{PanelStyle, UiColor};
+
+/// Accepts `{}` for an empty list: an empty Luau table looks the same either way.
+pub(crate) fn lua_list<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    use serde::de::Error as _;
+    match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Object(map) if map.is_empty() => Ok(Vec::new()),
+        value => serde_json::from_value(value).map_err(D::Error::custom),
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -27,7 +44,7 @@ pub struct PanelButton {
     #[serde(default)]
     pub command: Option<String>,
     #[serde(default)]
-    pub color: Option<[u8; 3]>,
+    pub color: Option<UiColor>,
     #[serde(default)]
     pub tooltip: Option<String>,
 }
@@ -37,7 +54,7 @@ pub struct StatItem {
     pub label: String,
     pub value: String,
     #[serde(default)]
-    pub color: Option<[u8; 3]>,
+    pub color: Option<UiColor>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -59,7 +76,7 @@ pub enum PanelElement {
     Text {
         text: String,
         #[serde(default)]
-        color: Option<[u8; 3]>,
+        color: Option<UiColor>,
         #[serde(default)]
         monospace: bool,
         #[serde(default)]
@@ -72,7 +89,7 @@ pub enum PanelElement {
         #[serde(default)]
         text: Option<String>,
         #[serde(default)]
-        color: Option<[u8; 3]>,
+        color: Option<UiColor>,
     },
     StatGrid {
         items: Vec<StatItem>,
@@ -85,7 +102,7 @@ pub enum PanelElement {
         #[serde(default)]
         command: Option<String>,
         #[serde(default)]
-        color: Option<[u8; 3]>,
+        color: Option<UiColor>,
         #[serde(default)]
         tooltip: Option<String>,
     },
@@ -136,6 +153,15 @@ pub enum PanelElement {
         #[serde(default)]
         command_template: Option<String>,
     },
+    /// A free-draw surface; see [`crate::canvas`].
+    Canvas(CanvasSpec),
+    Image {
+        image: String,
+        width: f32,
+        height: f32,
+        #[serde(default)]
+        tint: Option<UiColor>,
+    },
     Row {
         children: Vec<PanelElement>,
     },
@@ -184,7 +210,35 @@ pub struct PanelSpec {
     #[serde(default)]
     pub min_size: Option<[f32; 2]>,
     #[serde(default)]
+    pub max_size: Option<[f32; 2]>,
+    #[serde(default = "default_true")]
+    pub resizable: bool,
+    #[serde(default = "default_true")]
+    pub movable: bool,
+    /// `false` removes the title bar with its close and collapse buttons.
+    #[serde(default = "default_true")]
+    pub titlebar: bool,
+    /// Scroll contents that don't fit. Defaults to on, except with a canvas that fills the window.
+    #[serde(default)]
+    pub scroll: Option<bool>,
+    #[serde(default)]
+    pub style: Option<PanelStyle>,
+    /// Also report moves, resizes and minimising as `window_*` actions.
+    #[serde(default)]
+    pub window_events: bool,
+    #[serde(default, deserialize_with = "lua_list")]
     pub elements: Vec<PanelElement>,
+}
+
+impl PanelSpec {
+    fn scrolls(&self) -> bool {
+        self.scroll.unwrap_or_else(|| {
+            !self
+                .elements
+                .iter()
+                .any(|el| matches!(el, PanelElement::Canvas(c) if c.fills()))
+        })
+    }
 }
 
 /// Operations queued from mods/commands to manage declared panels.
@@ -195,6 +249,29 @@ pub enum PanelOp {
     SetOpen { id: String, open: bool },
     Toggle { id: String },
     Remove { id: String },
+    /// Moves and/or resizes a floating window.
+    SetRect {
+        id: String,
+        #[serde(default)]
+        pos: Option<[f32; 2]>,
+        #[serde(default)]
+        size: Option<[f32; 2]>,
+    },
+    /// Brings a floating window to the front.
+    Focus { id: String },
+    /// Collapses a window to its title bar, or restores it.
+    SetMinimized { id: String, minimized: bool },
+    /// Replaces what a canvas shows.
+    SetCanvas {
+        id: String,
+        canvas: String,
+        #[serde(deserialize_with = "lua_list")]
+        draw: Vec<DrawOp>,
+    },
+    /// Asks for every canvas size and window position in a panel to be reported again.
+    Sync { id: String },
+    /// Reads mod fonts and images again on next use.
+    ReloadAssets,
 }
 
 /// User interaction emitted when a widget inside a declared panel is used.
@@ -234,12 +311,33 @@ struct PanelLocalState {
     number_values: HashMap<String, f64>,
     text_values: HashMap<String, String>,
     checkbox_values: HashMap<String, bool>,
+    canvases: HashMap<String, CanvasState>,
+    window: WindowState,
+}
+
+/// Requested changes to a floating window, and what was last reported about it.
+#[derive(Default)]
+struct WindowState {
+    set_pos: Option<[f32; 2]>,
+    set_size: Option<[f32; 2]>,
+    raise: bool,
+    set_minimized: Option<bool>,
+    reported: Option<egui::Rect>,
+    reported_minimized: bool,
+}
+
+/// What rendering elements needs besides the panel's own widget state.
+struct RenderEnv<'a> {
+    assets: &'a mut UiAssets,
+    /// How far canvas drag zones moved the window this pass.
+    moved: Vec2,
 }
 
 #[derive(Default)]
 pub struct PanelManager {
     pub panels: BTreeMap<String, PanelSpec>,
     state: HashMap<String, PanelLocalState>,
+    assets: UiAssets,
 }
 
 impl PanelManager {
@@ -270,7 +368,42 @@ impl PanelManager {
                 self.panels.remove(&id);
                 self.state.remove(&id);
             }
+            PanelOp::SetRect { id, pos, size } => {
+                if let Some(window) = self.window_mut(&id) {
+                    window.set_pos = pos.or(window.set_pos);
+                    window.set_size = size.or(window.set_size);
+                }
+            }
+            PanelOp::Focus { id } => {
+                if let Some(window) = self.window_mut(&id) {
+                    window.raise = true;
+                }
+            }
+            PanelOp::SetMinimized { id, minimized } => {
+                if let Some(window) = self.window_mut(&id) {
+                    window.set_minimized = Some(minimized);
+                }
+            }
+            PanelOp::SetCanvas { id, canvas, draw } => {
+                if self.panels.contains_key(&id) {
+                    let state = self.state.entry(id.clone()).or_default();
+                    state.canvases.entry(canvas).or_default().set_draw(&id, draw);
+                }
+            }
+            PanelOp::Sync { id } => {
+                if let Some(state) = self.state.get_mut(&id) {
+                    state.window.reported = None;
+                    state.canvases.values_mut().for_each(CanvasState::resync);
+                }
+            }
+            PanelOp::ReloadAssets => self.assets.clear(),
         }
+    }
+
+    fn window_mut(&mut self, id: &str) -> Option<&mut WindowState> {
+        self.panels
+            .contains_key(id)
+            .then(|| &mut self.state.entry(id.to_owned()).or_default().window)
     }
 
     pub fn any_open(&self) -> bool {
@@ -299,11 +432,20 @@ impl PanelManager {
             let Some(spec) = self.panels.get(&id).cloned() else {
                 continue;
             };
+            let local = self.state.entry(id.clone()).or_default();
             if !spec.open {
+                local.canvases.values_mut().for_each(CanvasState::window_closed);
                 continue;
             }
-            let local = self.state.entry(id.clone()).or_default();
             let mut open = spec.open;
+            // Windows read the context's style, so a panel's own look is swapped in around it.
+            let base_style = ctx.global_style();
+            if let Some(style) = &spec.style {
+                let mut styled = (*base_style).clone();
+                style.apply(&mut styled, &mut self.assets, ctx);
+                ctx.set_global_style(styled);
+            }
+            let mut env = RenderEnv { assets: &mut self.assets, moved: Vec2::ZERO };
 
             if let Some(corner) = spec.docked {
                 let (align, offset) = match corner {
@@ -315,48 +457,29 @@ impl PanelManager {
                 egui::Area::new(egui::Id::unique(("finality_panel_dock", &spec.id)))
                     .anchor(align, offset)
                     .show(ctx, |ui| {
-                        egui::Frame::window(ui.style())
-                            .fill(Color32::from_rgba_unmultiplied(24, 26, 30, 220))
-                            .show(ui, |ui| {
+                        let mut frame = egui::Frame::window(ui.style());
+                        if spec.style.as_ref().is_none_or(|s| s.fill.is_none()) {
+                            frame = frame.fill(Color32::from_rgba_unmultiplied(24, 26, 30, 220));
+                        }
+                        frame.show(ui, |ui| {
                                 ui.set_max_width(spec.default_size.map_or(280.0, |s| s[0]));
-                                ui.horizontal(|ui| {
-                                    ui.strong(&spec.title);
-                                    if spec.closable && ui.small_button("×").clicked() {
-                                        open = false;
-                                    }
-                                });
-                                ui.separator();
-                                render_elements(ui, &spec.id, &spec.elements, local, out_actions);
+                                if spec.titlebar {
+                                    ui.horizontal(|ui| {
+                                        ui.strong(&spec.title);
+                                        if spec.closable && ui.small_button("×").clicked() {
+                                            open = false;
+                                        }
+                                    });
+                                    ui.separator();
+                                }
+                                render_elements(ui, &spec.id, &spec.elements, local, &mut env, out_actions);
                             });
                     });
             } else {
-                let mut win = egui::Window::new(&spec.title)
-                    .id(egui::Id::unique(("finality_panel_win", &spec.id)))
-                    .resizable([true, true])
-                    .constrain(true);
-                if spec.closable {
-                    win = win.open(&mut open);
-                }
-                if let Some([x, y]) = spec.default_pos {
-                    win = win.default_pos(egui::pos2(x, y));
-                }
-                if let Some([w, h]) = spec.default_size {
-                    win = win.default_size(egui::vec2(w, h));
-                }
-                if let Some([mw, mh]) = spec.min_size {
-                    win = win.min_size(egui::vec2(mw, mh));
-                } else {
-                    win = win.min_size(egui::vec2(220.0, 120.0));
-                }
-                win.show(ctx, |ui| {
-                    let max_h = ui.available_height().max(80.0);
-                    egui::ScrollArea::both()
-                        .max_height(max_h)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            render_elements(ui, &spec.id, &spec.elements, local, out_actions);
-                        });
-                });
+                show_window(ctx, &spec, local, &mut env, &mut open, out_actions);
+            }
+            if spec.style.is_some() {
+                ctx.set_global_style(base_style);
             }
 
             if !open
@@ -375,8 +498,106 @@ impl PanelManager {
     }
 }
 
-fn opt_color(c: Option<[u8; 3]>, default: Color32) -> Color32 {
-    c.map_or(default, |[r, g, b]| Color32::from_rgb(r, g, b))
+/// Shows a floating window, applying requested changes and reporting the player's.
+fn show_window(
+    ctx: &egui::Context,
+    spec: &PanelSpec,
+    local: &mut PanelLocalState,
+    env: &mut RenderEnv<'_>,
+    open: &mut bool,
+    out: &mut Vec<PanelAction>,
+) {
+    let id = egui::Id::unique(("finality_panel_win", &spec.id));
+    let collapse_id = id.with("collapsing");
+    let mut win = egui::Window::new(&spec.title)
+        .id(id)
+        .title_bar(spec.titlebar)
+        .resizable([spec.resizable; 2])
+        .movable(spec.movable)
+        .constrain(true)
+        .min_size(spec.min_size.unwrap_or([220.0, 120.0]));
+    if spec.closable {
+        win = win.open(open);
+    }
+    if let Some(pos) = spec.default_pos {
+        win = win.default_pos(pos);
+    }
+    if let Some(size) = spec.default_size {
+        win = win.default_size(size);
+    }
+    if let Some(size) = spec.max_size {
+        win = win.max_size(size);
+    }
+    if let Some(pos) = local.window.set_pos.take() {
+        win = win.current_pos(pos);
+    }
+    if let Some(size) = local.window.set_size.take() {
+        // One frame at a fixed size; egui remembers it from there.
+        let min = spec.min_size.unwrap_or([220.0, 120.0]);
+        let max = spec.max_size.unwrap_or([f32::INFINITY; 2]);
+        win = win.fixed_size([0, 1].map(|i| size[i].min(max[i]).max(min[i])));
+    }
+    if let Some(minimized) = local.window.set_minimized.take() {
+        let mut collapse =
+            egui::collapsing_header::CollapsingState::load_with_default_open(ctx, collapse_id, true);
+        collapse.set_open(!minimized);
+        collapse.store(ctx);
+    }
+    if std::mem::take(&mut local.window.raise) {
+        ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, id));
+    }
+
+    let shown = win.show(ctx, |ui| {
+        if spec.scrolls() {
+            let max_h = ui.available_height().max(80.0);
+            egui::ScrollArea::both()
+                .max_height(max_h)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    render_elements(ui, &spec.id, &spec.elements, local, env, out);
+                });
+        } else {
+            render_elements(ui, &spec.id, &spec.elements, local, env, out);
+        }
+    });
+    let Some(shown) = shown else { return };
+    let rect = shown.response.rect;
+    if spec.movable && env.moved != Vec2::ZERO {
+        let pos = rect.min + env.moved;
+        local.window.set_pos = Some([pos.x, pos.y]);
+    }
+    if !spec.window_events {
+        return;
+    }
+
+    let mut report = |kind: &str, value: serde_json::Value| {
+        out.push(PanelAction {
+            panel_id: spec.id.clone(),
+            widget_id: "__window__".to_owned(),
+            kind: format!("window_{kind}"),
+            value: Some(value),
+            command: None,
+        });
+    };
+    let minimized = spec.titlebar
+        && !egui::collapsing_header::CollapsingState::load_with_default_open(ctx, collapse_id, true)
+            .is_open();
+    if minimized != local.window.reported_minimized {
+        local.window.reported_minimized = minimized;
+        report(if minimized { "minimize" } else { "restore" }, serde_json::json!({}));
+    }
+    let before = local.window.reported.replace(rect);
+    if before.map(|r| r.min) != Some(rect.min) {
+        report("move", serde_json::json!({ "x": rect.min.x, "y": rect.min.y }));
+    }
+    // Collapsing isn't a resize: the window comes back at the size it had.
+    if !minimized && before.map(|r| r.size()) != Some(rect.size()) {
+        report("resize", serde_json::json!({ "width": rect.width(), "height": rect.height() }));
+    }
+}
+
+fn opt_color(c: Option<UiColor>, default: Color32) -> Color32 {
+    c.map_or(default, |c| c.0)
 }
 
 fn format_template(tpl: Option<&str>, val: &str) -> Option<String> {
@@ -389,8 +610,8 @@ fn render_button(
     btn: &PanelButton,
     out: &mut Vec<PanelAction>,
 ) {
-    let text = if let Some([r, g, b]) = btn.color {
-        RichText::new(&btn.label).color(Color32::from_rgb(r, g, b))
+    let text = if let Some(c) = btn.color {
+        RichText::new(&btn.label).color(c.0)
     } else {
         RichText::new(&btn.label)
     };
@@ -414,6 +635,7 @@ fn render_elements(
     panel_id: &str,
     elements: &[PanelElement],
     local: &mut PanelLocalState,
+    env: &mut RenderEnv<'_>,
     out: &mut Vec<PanelAction>,
 ) {
     for el in elements {
@@ -428,8 +650,8 @@ fn render_elements(
                 small,
             } => {
                 let mut rt = RichText::new(text);
-                if let Some([r, g, b]) = color {
-                    rt = rt.color(Color32::from_rgb(*r, *g, *b));
+                if let Some(c) = color {
+                    rt = rt.color(c.0);
                 }
                 if *monospace {
                     rt = rt.monospace();
@@ -454,8 +676,8 @@ fn render_elements(
                     if let Some(t) = text {
                         bar = bar.text(t);
                     }
-                    if let Some([r, g, b]) = color {
-                        bar = bar.fill(Color32::from_rgb(*r, *g, *b));
+                    if let Some(c) = color {
+                        bar = bar.fill(c.0);
                     }
                     ui.add(bar);
                 });
@@ -628,9 +850,21 @@ fn render_elements(
                     }
                 });
             }
+            PanelElement::Canvas(canvas) => {
+                let state = local.canvases.entry(canvas.id.clone()).or_default();
+                env.moved += canvas::show(ui, panel_id, canvas, state, env.assets, out);
+            }
+            PanelElement::Image { image, width, height, tint } => {
+                let size = egui::vec2(width.clamp(1.0, 8192.0), height.clamp(1.0, 8192.0));
+                let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                if let Some(texture) = env.assets.image(ui.ctx(), image) {
+                    let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+                    ui.painter().image(texture.id(), rect, uv, tint.map_or(Color32::WHITE, |c| c.0));
+                }
+            }
             PanelElement::Row { children } => {
                 ui.horizontal_wrapped(|ui| {
-                    render_elements(ui, panel_id, children, local, out);
+                    render_elements(ui, panel_id, children, local, env, out);
                 });
             }
             PanelElement::Section {
@@ -641,7 +875,7 @@ fn render_elements(
                 egui::CollapsingHeader::new(title)
                     .default_open(*default_open)
                     .show(ui, |ui| {
-                        render_elements(ui, panel_id, children, local, out);
+                        render_elements(ui, panel_id, children, local, env, out);
                     });
             }
             PanelElement::Table {

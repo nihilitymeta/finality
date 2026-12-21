@@ -209,6 +209,125 @@ export type Modkit = {
     tell: (who: string, text: string) -> (),
 }
 
+-- "#rgb", "#rrggbb", "#rrggbbaa", or { r, g, b [, a] } from 0 to 255
+export type UiColor = string | { number }
+
+-- Everything left out keeps Finality's dark theme.
+export type UiStyle = {
+    fill: UiColor?,
+    stroke: UiColor?,
+    stroke_width: number?,
+    rounding: number?,
+    padding: number?,
+    spacing: number?,
+    shadow: boolean?,
+    text: UiColor?,
+    accent: UiColor?,
+    widget_fill: UiColor?,
+    input_fill: UiColor?,
+    font: string?, -- "monospace", "proportional" or "<mod_id>:<path>" (assets/<mod_id>/font/<path>.ttf or .otf)
+    font_size: number?,
+}
+
+export type UiShape = UiColor | { fill: UiColor?, stroke: UiColor?, width: number?, rounding: number? }
+export type UiLine = UiColor | { color: UiColor?, width: number?, closed: boolean?, fill: UiColor? }
+export type UiText = UiColor | {
+    color: UiColor?,
+    size: number?,
+    font: string?,
+    align: ("left" | "center" | "right")?,
+    advance: number?, -- puts each character in its own cell this wide
+    wrap: number?, -- wraps lines at this width
+}
+
+-- Coordinates are UI points from the canvas's top-left corner.
+export type UiCanvas = {
+    width: number,
+    height: number,
+    rect: (self: UiCanvas, x: number, y: number, w: number, h: number, style: UiShape?) -> (),
+    circle: (self: UiCanvas, x: number, y: number, r: number, style: UiShape?) -> (),
+    line: (self: UiCanvas, x1: number, y1: number, x2: number, y2: number, style: UiLine?) -> (),
+    path: (self: UiCanvas, points: { { number } }, style: UiLine?) -> (),
+    text: (self: UiCanvas, x: number, y: number, text: any, options: UiText?) -> (),
+    -- "<mod_id>:<path>" is assets/<mod_id>/textures/<path>.png
+    image: (self: UiCanvas, x: number, y: number, w: number, h: number, image: string, options: { tint: UiColor?, uv: { number }? }?) -> (),
+    clip: (self: UiCanvas, x: number, y: number, w: number, h: number) -> (),
+    unclip: (self: UiCanvas) -> (),
+}
+
+export type UiCanvasOptions = {
+    keyboard: boolean?, -- take the keyboard when opened or clicked
+    capture_escape: boolean?, -- receive Escape instead of letting it release the keyboard
+    hover: boolean?, -- report mouse_move with no button held
+    drag_zones: { { number } }?, -- { x, y, w, h } areas that move the window; negative w/h count back from the far edge
+}
+
+export type UiWindowSpec = {
+    id: string, -- unique across mods: prefix it with your mod id
+    title: string?,
+    open: boolean?,
+    pos: { number }?,
+    size: { number }?,
+    min_size: { number }?,
+    max_size: { number }?,
+    dock: ("top_left" | "top_right" | "bottom_left" | "bottom_right")?,
+    closable: boolean?,
+    resizable: boolean?,
+    movable: boolean?,
+    titlebar: boolean?,
+    scroll: boolean?,
+    style: UiStyle?,
+    elements: { { [string]: any } }?, -- horizon.panel widgets, shown above the canvas
+}
+
+-- Fields present depend on the event; see finality/docs/scripting.md.
+export type UiEvent = {
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    button: "left" | "right" | "middle",
+    dragging: boolean,
+    dx: number,
+    dy: number,
+    key: string,
+    pressed: boolean,
+    ["repeat"]: boolean,
+    text: string,
+    shift: boolean,
+    ctrl: boolean,
+    alt: boolean,
+}
+
+export type UiEventName =
+    "click" | "mouse_down" | "mouse_up" | "mouse_move" | "scroll" | "key" | "text" | "paste"
+    | "move" | "resize" | "minimize" | "restore" | "close"
+
+export type UiWindow = {
+    id: string,
+    is_open: boolean,
+    width: number?, -- canvas size, once it has been shown
+    height: number?,
+    canvas: (self: UiWindow, draw: (g: UiCanvas) -> (), options: UiCanvasOptions?) -> UiWindow,
+    redraw: (self: UiWindow) -> (),
+    on: ((self: UiWindow, name: UiEventName, cb: (e: UiEvent) -> ()) -> UiWindow)
+        & ((self: UiWindow, name: "action", cb: (action: PanelAction) -> ()) -> UiWindow),
+    set: (self: UiWindow, changes: { [string]: any }) -> (),
+    open: (self: UiWindow) -> (),
+    close: (self: UiWindow) -> (),
+    toggle: (self: UiWindow) -> (),
+    remove: (self: UiWindow) -> (),
+    set_pos: (self: UiWindow, x: number, y: number) -> (),
+    set_size: (self: UiWindow, width: number, height: number) -> (),
+    focus: (self: UiWindow) -> (),
+    minimize: (self: UiWindow) -> (),
+    restore: (self: UiWindow) -> (),
+}
+
+export type UiApi = {
+    window: (spec: UiWindowSpec) -> UiWindow,
+}
+
 export type PanelAction = {
     panel_id: string,
     widget_id: string,
@@ -226,6 +345,12 @@ export type PanelSpec = {
     default_pos: { number }?,
     default_size: { number }?,
     min_size: { number }?,
+    max_size: { number }?,
+    resizable: boolean?,
+    movable: boolean?,
+    titlebar: boolean?,
+    scroll: boolean?,
+    style: UiStyle?,
     elements: { { [string]: any } },
 }
 
@@ -256,6 +381,7 @@ export type HorizonApi = {
     run_command: (cmd: string) -> (),
     feedback: (text: string) -> (),
     panel: PanelApi,
+    ui: UiApi,
     inspect_entity: (id: number, label: string?) -> (),
     log: (text: string) -> (),
 }
