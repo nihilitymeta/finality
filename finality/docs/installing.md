@@ -28,8 +28,8 @@ release tag (`FINALITY_LAUNCHER_TAG`, e.g. `finality-dev-12`) and shows it in th
 Settings → About: `0.2.0 · Finality finality-dev-12`). At every start it looks, in the background, for a newer
 release with the launcher archive; when there is one it downloads it and puts it in place (`finality_update.rs`),
 and the version line then says `… · finality-dev-14 after restart`. Restart the launcher to use it, and the line
-shows the new tag. A failed check shows `update check failed: …` there. Skipped for package-managed or AppImage
-launchers, builds without a tag, and when `HORIZON_LAUNCHER_NO_SELF_UPDATE` is set. The archive is fetched over https
+shows the new tag. A failed check shows `update check failed: …` there. Skipped for package-managed and Flatpak
+launchers (update the bundle by hand), builds without a tag, and when `HORIZON_LAUNCHER_NO_SELF_UPDATE` is set. The archive is fetched over https
 from this repository's release downloads; nothing signs it.
 
 ### Offline single-player (no Microsoft sign-in)

@@ -21,6 +21,20 @@ const ARCHIVE: (&str, &str) = ("horizon-launcher-windows-x64.zip", "horizon-laun
 #[cfg(not(windows))]
 const ARCHIVE: (&str, &str) = ("horizon-launcher-linux-x86_64.tar.gz", "horizon-launcher");
 
+/// The AppImage release file, which an AppImage launcher is replaced by whole.
+#[cfg(not(windows))]
+const APPIMAGE: &str = "horizon-launcher-linux-x86_64.AppImage";
+
+/// The release file this launcher installs from, and the file in it that is the launcher (the file itself for an
+/// AppImage, which is replaced as a whole).
+fn archive() -> (&'static str, &'static str) {
+    #[cfg(not(windows))]
+    if backend::appimage_path().is_some() {
+        return (APPIMAGE, APPIMAGE);
+    }
+    ARCHIVE
+}
+
 /// What the last check found: the tag now in place, once an update was put there.
 static PLACED: Mutex<Option<String>> = Mutex::new(None);
 static NOTE: Mutex<Option<String>> = Mutex::new(None);
@@ -50,16 +64,23 @@ fn allowed() -> bool {
     own_tag().is_some()
         && !cfg!(debug_assertions)
         && std::env::var_os("HORIZON_LAUNCHER_NO_SELF_UPDATE").is_none()
+        && !std::path::Path::new("/.flatpak-info").exists()
         && !backend::package_managed_launcher()
         && !backend::cannot_replace_itself()
         && !cfg!(not(any(windows, all(target_os = "linux", target_arch = "x86_64"))))
 }
 
 /// The launcher binary inside the downloaded archive.
-fn extract(archive: &[u8], to: &std::path::Path) -> Result<(), String> {
-    let (name, binary) = ARCHIVE;
+fn extract(
+    (name, binary): (&str, &str),
+    archive: &[u8],
+    to: &std::path::Path,
+) -> Result<(), String> {
     let mut found = Vec::new();
-    if name.ends_with(".zip") {
+    if name == binary {
+        // An AppImage: the file is the launcher.
+        found.extend_from_slice(archive);
+    } else if name.ends_with(".zip") {
         let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive))
             .map_err(|e| format!("{name}: {e}"))?;
         zip.by_name(binary)
@@ -82,7 +103,8 @@ fn extract(archive: &[u8], to: &std::path::Path) -> Result<(), String> {
             .read_to_end(&mut found)
             .map_err(|e| format!("{name}: {e}"))?;
     }
-    if found.len() as u64 >= backend_limit() || found.len() < 1 << 20 {
+    let elf_or_pe = found.starts_with(b"MZ") || found.starts_with(b"\x7fELF");
+    if found.len() as u64 >= backend_limit() || found.len() < 1 << 20 || !elf_or_pe {
         return Err(format!("{binary} in {name} is not a launcher."));
     }
     std::fs::write(to, found).map_err(|e| format!("{}: {e}", to.display()))
@@ -95,20 +117,21 @@ fn backend_limit() -> u64 {
 /// Checks the releases and, when a newer launcher is out, installs it. `Ok(Some(tag))` when one was put in place.
 pub fn update_now() -> Result<Option<String>, String> {
     let own = own_tag().ok_or("This is not a Finality launcher.")?;
+    let release = archive();
     let (tag, url) =
-        crate::finality_build::newest_release_with(&crate::finality_build::releases_json()?, ARCHIVE.0)?;
+        crate::finality_build::newest_release_with(&crate::finality_build::releases_json()?, release.0)?;
     if tag == own {
         return Ok(None);
     }
     let archive = crate::finality_build::download_bytes(
         &url,
         crate::finality_build::MAX_BUILD,
-        ARCHIVE.0,
+        release.0,
     )?;
     let work = backend::update_work_dir().join(format!("finality-{}", std::process::id()));
     std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
-    let payload = work.join(ARCHIVE.1);
-    let placed = extract(&archive, &payload).and_then(|()| {
+    let payload = work.join(release.1);
+    let placed = extract(release, &archive, &payload).and_then(|()| {
         let target = backend::update_target();
         let _lock = backend::lock_update(&backend::update_lock_file(&target))?;
         backend::place_staged(&Staged {
@@ -160,7 +183,7 @@ mod tests {
             w.finish().unwrap();
         }
         if ARCHIVE.0.ends_with(".zip") {
-            assert!(extract(&zip, &dir.join("x")).is_err());
+            assert!(extract(ARCHIVE, &zip, &dir.join("x")).is_err());
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

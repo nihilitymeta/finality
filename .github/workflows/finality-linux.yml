@@ -10,7 +10,7 @@ on:
   # GitHub only lists a workflow for dispatch once it is on the default branch: until this file is on main, a push of
   # the workflow or Flatpak packaging to the development branch runs it and publishes to finality-dev-linux-<run>.
   push:
-    branches: [feat/flatpak-linux]
+    branches: [feat/flatpak-linux, claude/eloquent-carson-tqq8mw]
     paths:
       - '.github/workflows/finality-linux.yml'
       - 'packaging/flatpak/**'
@@ -85,6 +85,8 @@ jobs:
     env:
       # Compiled in: this launcher never replaces itself with upstream's (launcher/src/backend.rs, self_update_allowed).
       FINALITY_NO_SELF_UPDATE: '1'
+      # Compiled in: the release this launcher is, so it can tell when a newer one is out (launcher/src/finality_update.rs).
+      FINALITY_LAUNCHER_TAG: ${{ inputs.tag || format('finality-dev-linux-{0}', github.run_number) }}
     defaults:
       run:
         working-directory: launcher
@@ -104,8 +106,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libvulkan-dev libasound2-dev libudev-dev patchelf
       - run: cargo build --release --locked
-      - name: The launcher starts
-        run: target/release/horizon-launcher --version
+      - name: The launcher starts and carries its release tag
+        run: |
+          target/release/horizon-launcher --version
+          grep -aq "$FINALITY_LAUNCHER_TAG" target/release/horizon-launcher \
+            || { echo "::error::the release tag $FINALITY_LAUNCHER_TAG is not built into the launcher"; exit 1; }
       - name: Package (tar.gz and AppImage)
         run: |
           set -euo pipefail
@@ -235,6 +240,13 @@ jobs:
           "$dir/horizon-client" --help > help.txt 2>&1
           head -3 help.txt
           grep -q -- '--resources' help.txt
+          # Offline: the game offers single-player-only play, and Play wants no sign-in (it stops at the missing
+          # prepared resources instead, which need a player's own Minecraft).
+          "$dir/horizon-client" --launch-api | grep -q -- '--developer-single-player' \
+            || { echo "::error::the game has no --developer-single-player"; exit 1; }
+          out=$(timeout 90 "$launcher" play 2>&1 || true)
+          echo "$out"
+          if grep -q "Sign in with" <<<"$out"; then echo "::error::Play asked for a sign-in"; exit 1; fi
 
   publish:
     name: publish to release
