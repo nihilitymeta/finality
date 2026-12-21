@@ -184,10 +184,11 @@ fn not_a_game(file: &str) -> String {
 }
 
 /// The program at `path`: the file itself when it is named as the game is (`horizon-client`,
-/// "horizon-client (1).exe" as a browser saves a second copy), or from a zip or a .tar.gz, its
-/// entry named as the game is on this platform (`CLIENT`), in any folder. A GitHub Actions
-/// artifact is a zip around the release's own archive: one archive inside is looked into too.
-/// The name also prevents importing launcher and control-tool downloads.
+/// `horizon-finality-client` as bundled in the Flatpak, or "horizon-client (1).exe" as a browser
+/// saves a second copy), or from a zip or a .tar.gz, its entry named as the game is on this
+/// platform (`CLIENT`), in any folder. A GitHub Actions artifact is a zip around the release's
+/// own archive: one archive inside is looked into too. The name also prevents importing launcher
+/// and control-tool downloads.
 fn read_program(path: &Path, file: &str) -> Result<Vec<u8>, String> {
     let open = || fs::File::open(path).map_err(|e| format!("{file}: {e}"));
     let lower = file.to_ascii_lowercase();
@@ -198,7 +199,12 @@ fn read_program(path: &Path, file: &str) -> Result<Vec<u8>, String> {
         Ok(zip) => zip,
         // A download cut short, say.
         Err(e) if lower.ends_with(".zip") => return Err(format!("{file}: {e}")),
-        Err(_) if !lower.starts_with("horizon-client") => return Err(not_a_game(file)),
+        Err(_)
+            if !lower.starts_with("horizon-client")
+                && !lower.starts_with("horizon-finality-client") =>
+        {
+            return Err(not_a_game(file));
+        }
         Err(_) => return read_at_most(open()?, file),
     };
     from_zip(zip, file, true)
@@ -643,8 +649,22 @@ mod tests {
     fn finality_archives_are_recognised_by_name() {
         assert!(file_is_finality("horizon-finality-windows-x64.zip"));
         assert!(file_is_finality("Horizon-Finality-linux-x86_64.tar.gz"));
+        assert!(file_is_finality("horizon-finality-client"));
         assert!(!file_is_finality("horizon-client.exe"));
         assert!(!is_finality("nightly-2026-12-01-abcdef0"));
+    }
+
+    #[test]
+    fn finality_flatpak_binary_name_is_accepted() {
+        let d = dir("finality-client");
+        let path = d.join("horizon-finality-client");
+        let body = program(b"finality");
+        fs::write(&path, &body).unwrap();
+        assert_eq!(
+            read_program(&path, "horizon-finality-client").unwrap(),
+            body
+        );
+        let _ = fs::remove_dir_all(d);
     }
 
     #[test]

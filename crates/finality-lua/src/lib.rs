@@ -469,8 +469,6 @@ impl Hooks for FinalityLua {
 
     fn register_commands(&self, _host: &mut dyn ServerHost, event: &mut RegisterCommandsEvent<'_>) {
         event.commands.push(Command::op("scripts reload [what:finality_lua:reload_target]", 2));
-        // The command's old name; reloads every mod.
-        event.commands.push(Command::op("ai_reload", 2));
         if let Ok(rt) = runtime() {
             let specs = rt.lock().unwrap_or_else(|e| e.into_inner()).command_specs();
             for spec in specs {
@@ -484,7 +482,7 @@ impl Hooks for FinalityLua {
         host: &mut dyn ServerHost,
         event: &mut RunModCommandEvent<'_>,
     ) -> mod_api::Flow {
-        if event.command.literals == ["scripts", "reload"] || event.command.literals == ["ai_reload"] {
+        if event.command.literals == ["scripts", "reload"] {
             let what = event.command.arguments.iter().find_map(|arg| match &arg.value {
                 mod_api::CommandArgumentValue::Custom { value, .. } => Some(value.as_str()),
                 _ => None,

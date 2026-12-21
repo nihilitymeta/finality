@@ -46,7 +46,7 @@ It stays **headless** (no `egui`, `wgpu`, or `winit` dependency). For the UI/dev
 | `/scripts reload my_mod` | one mod's scripts |
 | `/scripts reload my_mod ai` | one of the mod's script sets |
 
-Tab-complete offers the mods and sets that exist right now. `/ai_reload` still works as the old name of `/scripts reload`.
+Tab-complete offers the mods and sets that exist right now.
 
 A mod names its sets in `scripts/init.luau`:
 
