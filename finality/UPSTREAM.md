@@ -60,7 +60,11 @@ Keep this table up to date whenever a Finality change edits a file outside `crat
 | `crates/horizon-client/src/game/modding/mods/mod.rs` | Passes `t.backing_template().to_owned()` to `tracking::register_templates` |
 | `crates/horizon-game/src/lib.rs` | Registers `request_inspect_entity` and JSON panel bridges between `horizon_client` and `horizon_mod_host` |
 | `launcher/src/backend.rs` | `self_update_allowed()` also honours the compile-time `FINALITY_NO_SELF_UPDATE`, so Finality launchers never replace themselves with upstream's |
-| `launcher/src/build_import.rs` | `label()` shows imported builds whose archive name contains `finality` as `Finality · <date>` |
+| `launcher/src/build_import.rs` | `label()` shows Finality imports as `Finality · <date>`; adds `is_finality()` |
+| `launcher/src/developer_offline.rs` | `enabled()` also treats imported Finality builds as offline single-player (no sign-in); `FINALITY_ONLINE` opts out |
+| `launcher/src/lib.rs` | Registers the Finality-owned `finality_build` module |
+| `launcher/src/launcher_play.rs` | `get_finality()`: downloads the newest Finality release and starts the normal import consent |
+| `launcher/src/glass_versions.rs`, `launcher/src/blocks_versions.rs` | A **Get Finality** button beside **Import a game build…** |
 
 New Finality-only paths (not present upstream):
 - `crates/finality-lua/`

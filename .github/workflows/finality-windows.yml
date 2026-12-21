@@ -174,6 +174,13 @@ jobs:
           "$dir/horizon-client.exe" --help > help.txt 2>&1
           head -3 help.txt
           grep -q -- '--resources' help.txt
+          # Offline: the game offers single-player-only play, and Play wants no sign-in (it stops at the missing
+          # prepared resources instead, which need a player's own Minecraft).
+          "$dir/horizon-client.exe" --launch-api | grep -q -- '--developer-single-player' \
+            || { echo "::error::the game has no --developer-single-player"; exit 1; }
+          out=$(timeout 90 "$launcher" play 2>&1 || true)
+          echo "$out"
+          if grep -q "Sign in with" <<<"$out"; then echo "::error::Play asked for a sign-in"; exit 1; fi
 
   publish:
     name: publish to release

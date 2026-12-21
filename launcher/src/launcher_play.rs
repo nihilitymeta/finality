@@ -206,6 +206,33 @@ impl Launcher {
         })
         .detach();
     }
+    /// Downloads the newest Finality build from this repository's releases (`finality_build`) and asks the player to
+    /// trust it, as a picked file is (`start_build_import`). The import then selects it for the instance.
+    pub(crate) fn get_finality(&mut self, cx: &mut Context<Self>) {
+        if !self.can_import_build() {
+            return;
+        }
+        self.import_error = None;
+        self.importing_build = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let got = cx
+                .background_executor()
+                .spawn(async { horizon_launcher::finality_build::download_latest() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.importing_build = false;
+                match got {
+                    Ok(path) => this.start_build_import(path, false, cx),
+                    Err(error) => {
+                        this.import_error = Some(error);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
     /// Whether a build may be imported now. A removal still running could take
     /// the folder of the same program imported again; a build waiting for the
     /// player's answer is the one import at a time.

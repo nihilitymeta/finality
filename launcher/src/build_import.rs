@@ -32,11 +32,20 @@ pub fn is_imported(version: &str) -> bool {
     version.starts_with(PREFIX)
 }
 
+/// Whether installed imported build `version` is a Finality release: its archive is named `horizon-finality-…`.
+pub fn is_finality(version: &str) -> bool {
+    about(version).is_some_and(|a| file_is_finality(&a.file))
+}
+
+fn file_is_finality(file: &str) -> bool {
+    file.to_ascii_lowercase().contains("finality")
+}
+
 /// An imported build as a player reads it: `Imported · 2026-11-01`, or None for any other version.
 pub fn label(version: &str) -> Option<String> {
     let date = version.strip_prefix(PREFIX)?.get(..10)?;
     // Finality's releases name their archive `horizon-finality-…`: those read as `Finality · <date>`.
-    if about(version).is_some_and(|a| a.file.to_ascii_lowercase().contains("finality")) {
+    if is_finality(version) {
         return Some(format!("Finality · {date}"));
     }
     Some(trf("Imported · {date}", &[("date", date)]))
@@ -628,6 +637,14 @@ mod tests {
         let name = "horizon-linux-x86_64.tar.gz";
         assert_eq!(read_program(&plain_tar, name).unwrap(), game);
         let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn finality_archives_are_recognised_by_name() {
+        assert!(file_is_finality("horizon-finality-windows-x64.zip"));
+        assert!(file_is_finality("Horizon-Finality-linux-x86_64.tar.gz"));
+        assert!(!file_is_finality("horizon-client.exe"));
+        assert!(!is_finality("nightly-2026-12-01-abcdef0"));
     }
 
     #[test]

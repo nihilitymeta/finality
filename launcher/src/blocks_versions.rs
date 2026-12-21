@@ -231,8 +231,18 @@ impl Launcher {
                 )
                 .into_any_element()
         } else {
-            button("import-build", "Import a game build…", Kind::Secondary, &t)
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.import_build(cx)))
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    button("get-finality", "Get Finality", Kind::Secondary, &t)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.get_finality(cx))),
+                )
+                .child(
+                    button("import-build", "Import a game build…", Kind::Secondary, &t)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.import_build(cx))),
+                )
                 .into_any_element()
         };
         let page = div()

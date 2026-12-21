@@ -9,7 +9,22 @@ pub const ENV: &str = "HORIZON_LAUNCHER_DEVELOPER_OFFLINE";
 pub const FLAG: &str = "--developer-single-player";
 pub const NOTICE: &str = "Offline developer session: single-player only; no account features.";
 
+/// Set to anything to play Finality builds through the account path instead of offline.
+pub const FINALITY_ONLINE: &str = "FINALITY_ONLINE";
+
+/// Finality's imported builds play offline, single-player only, with no account: this project has no Microsoft app
+/// ID, so no sign-in is possible. The game enforces it (`--developer-single-player`, checked by
+/// [`require_capability`]). `FINALITY_ONLINE` restores the account path.
+fn finality_offline(tag: &str) -> bool {
+    std::env::var_os(FINALITY_ONLINE).is_none()
+        && crate::build_import::is_finality(tag)
+        && crate::backend::version_dir(tag).join(".installed").is_file()
+}
+
 pub fn enabled(tag: &str) -> bool {
+    if finality_offline(tag) {
+        return true;
+    }
     if std::env::var_os(ENV).as_deref() != Some(std::ffi::OsStr::new("1")) {
         return false;
     }

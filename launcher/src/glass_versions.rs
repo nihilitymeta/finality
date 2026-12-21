@@ -382,8 +382,21 @@ impl Launcher {
                 .child(ui::text(13., FontWeight::NORMAL, ink::QUIET).child(tr("Importing…")))
                 .into_any_element()
         } else {
-            ui::quiet("import-build", tr("Import a game build…"), 36., &t)
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.import_build(cx)))
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    ui::quiet("get-finality", SharedString::from("Get Finality"), 36., &t)
+                        .tooltip(ui::tip(SharedString::from(
+                            "Downloads the newest Finality build from GitHub and imports it. Needs an installed Nightly as its base.",
+                        )))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.get_finality(cx))),
+                )
+                .child(
+                    ui::quiet("import-build", tr("Import a game build…"), 36., &t)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.import_build(cx))),
+                )
                 .into_any_element()
         };
         let mut page = div().flex().flex_col().child(head).child(
