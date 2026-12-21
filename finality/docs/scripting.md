@@ -62,7 +62,7 @@ M:script_set("panels", "ui/panels")
 - A set owns everything its scripts register: goals, events, commands, `horizon.after` timers, panel listeners and `horizon.ui` windows. Reloading it clears and re-runs just that.
 - Scripts in no set belong to the mod as a whole. Editing one reloads the whole mod; reloading a set leaves them, and their local state, alone.
 - Whatever depends on the reloaded scripts reloads too: sets or mods that `require` one of them, and those scripting the same entity type. Keep one entity type's scripts in one set, and put helpers that several sets use outside the sets.
-- A script that doesn't parse leaves the running version in place. One that fails while running stops its own set (or its mod, outside a set) until it is fixed. Both are reported once, in chat for the command and in the log for saved files.
+- A script that doesn't parse leaves the running version in place. One that fails while running stops its own set (or its mod, outside a set) until it is fixed; this also goes for launch, except that entity types a mod could not register then need a restart. Both are reported once, in chat for the command and in the log for saved files.
 - Saved entity state is kept. New goals attach to mobs that spawn or load afterwards. Commands a reload adds or removes reach players right away.
 
 ## Reachable destinations

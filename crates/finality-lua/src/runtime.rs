@@ -158,7 +158,10 @@ impl LuauRuntime {
         runtime.install_globals()?;
         runtime.lua.sandbox(true).map_err(|e| format!("luau sandbox: {e}"))?;
         for mod_id in order {
-            runtime.run_entry(&mod_id)?;
+            // A broken mod stops only itself; a reload picks it up once it is fixed.
+            if let Err(err) = runtime.run_entry(&mod_id) {
+                log::error!("[finality_lua] {err}");
+            }
         }
         Ok(runtime)
     }

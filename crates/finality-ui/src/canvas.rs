@@ -199,6 +199,7 @@ pub fn show(
     spec: &CanvasSpec,
     state: &mut CanvasState,
     assets: &mut UiAssets,
+    grip: Option<Rect>,
     out: &mut Vec<PanelAction>,
 ) -> Vec2 {
     let available = ui.available_size();
@@ -207,7 +208,12 @@ pub fn show(
         size.clamp(1.0, 16_384.0)
     };
     let size = vec2(side(spec.width, available.x), side(spec.height, available.y));
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    // Over the window's resize grip, the window gets the press.
+    let over_grip = !state.moving_window
+        && !state.held.contains(&true)
+        && grip.is_some_and(|grip| ui.input(|i| i.pointer.latest_pos()).is_some_and(|p| grip.contains(p)));
+    let sense = if over_grip { Sense::focusable_noninteractive() } else { Sense::click_and_drag() };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
     if ui.is_sizing_pass() {
         return Vec2::ZERO;
     }

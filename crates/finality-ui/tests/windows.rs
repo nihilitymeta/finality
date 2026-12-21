@@ -89,6 +89,8 @@ fn a_canvas_fills_its_window_and_follows_every_resize() {
     for (from, to, size) in [
         (pos2(400.0, 300.0), pos2(480.0, 360.0), (380.0, 260.0)),
         (pos2(480.0, 360.0), pos2(300.0, 220.0), (200.0, 120.0)),
+        // Inside the window, on the grip egui draws over the canvas.
+        (pos2(292.0, 212.0), pos2(392.0, 312.0), (300.0, 220.0)),
     ] {
         ui.frame(vec![Event::PointerMoved(from)]);
         let mut seen = ui.button(from, true);

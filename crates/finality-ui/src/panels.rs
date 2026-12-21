@@ -333,6 +333,8 @@ struct RenderEnv<'a> {
     assets: &'a mut UiAssets,
     /// How far canvas drag zones moved the window this pass.
     moved: Vec2,
+    /// The window's resize grip, which stays above a canvas.
+    grip: Option<egui::Rect>,
 }
 
 #[derive(Default)]
@@ -451,7 +453,7 @@ impl PanelManager {
                 style.apply(&mut styled, &mut self.assets, ctx);
                 ctx.set_global_style(styled);
             }
-            let mut env = RenderEnv { assets: &mut self.assets, moved: Vec2::ZERO };
+            let mut env = RenderEnv { assets: &mut self.assets, moved: Vec2::ZERO, grip: None };
 
             if let Some(corner) = spec.docked {
                 let (align, offset) = match corner {
@@ -552,6 +554,11 @@ fn show_window(
     if std::mem::take(&mut local.window.raise) {
         ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, id));
     }
+
+    env.grip = ctx.memory(|m| m.area_rect(id)).filter(|_| spec.resizable).map(|rect| {
+        let size = egui::Vec2::splat(ctx.global_style().visuals.resize_corner_size + 2.0);
+        egui::Rect::from_min_max(rect.max - size, rect.max)
+    });
 
     let shown = win.show(ctx, |ui| {
         if spec.scrolls() {
@@ -858,7 +865,7 @@ fn render_elements(
             }
             PanelElement::Canvas(canvas) => {
                 let state = local.canvases.entry(canvas.id.clone()).or_default();
-                env.moved += canvas::show(ui, panel_id, canvas, state, env.assets, out);
+                env.moved += canvas::show(ui, panel_id, canvas, state, env.assets, env.grip, out);
             }
             PanelElement::Image { image, width, height, tint } => {
                 let size = egui::vec2(width.clamp(1.0, 8192.0), height.clamp(1.0, 8192.0));

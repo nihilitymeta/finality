@@ -216,7 +216,23 @@ fn wrong_set_declarations_say_what_is_wrong() {
         let mods = Mods::new(SETS);
         mods.write("m/init", &format!(r#"local M = require("@modkit").mod("m") {declare}"#));
         let package = ScriptPackage { mod_id: "m".into(), path: mods.root("m") };
-        let Err(err) = LuauRuntime::new(vec![package]) else { panic!("{declare} was accepted") };
+        let rt = LuauRuntime::new(vec![package]).unwrap();
+        let err = rt.bridge().lock().unwrap().last_error.clone().unwrap_or_else(|| panic!("{declare} was accepted"));
         assert!(err.contains(expected), "{declare}: {err}");
     }
+}
+
+#[test]
+fn a_mod_broken_at_launch_stops_only_itself() {
+    let command = |id: &str| format!("require('@modkit').mod('{id}'):command('{id}_cmd', 0, function() end)");
+    let mods = Mods::new(&[("a/init", "error('broken')"), ("b/init", &command("b"))]);
+    let mut rt = mods.start(&["a", "b"]);
+    let names = |rt: &LuauRuntime| rt.command_specs().len();
+    assert_eq!(names(&rt), 1);
+
+    mods.write("a/init", &command("a"));
+    let report = rt.reload_if_changed().unwrap();
+    assert!(report.errors.is_empty() && report.commands_changed, "{report:?}");
+    assert_eq!(report.reloaded, ["a"]);
+    assert_eq!(names(&rt), 2);
 }
