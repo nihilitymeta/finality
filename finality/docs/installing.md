@@ -21,6 +21,17 @@ as a *base*; the Finality game is imported over that base. Nothing here changes 
    current instance. Press Play. If the version has no prepared resources yet, the launcher prepares them from your
    own Minecraft: Java Edition install (or `horizon-launcher prepare --download` with an owning account).
 
+### Launcher updates
+
+A Finality launcher updates itself from **this repository's releases**, never from upstream's. It is built with its
+release tag (`FINALITY_LAUNCHER_TAG`, e.g. `finality-dev-12`) and shows it in the version line (sidebar and
+Settings → About: `0.2.0 · Finality finality-dev-12`). At every start it looks, in the background, for a newer
+release with the launcher archive; when there is one it downloads it and puts it in place (`finality_update.rs`),
+and the version line then says `… · finality-dev-14 after restart`. Restart the launcher to use it, and the line
+shows the new tag. A failed check shows `update check failed: …` there. Skipped for package-managed or AppImage
+launchers, builds without a tag, and when `HORIZON_LAUNCHER_NO_SELF_UPDATE` is set. The archive is fetched over https
+from this repository's release downloads; nothing signs it.
+
 ### Offline single-player (no Microsoft sign-in)
 
 This project has no Microsoft app ID, so Finality builds play **offline, single-player only**, with no account: the

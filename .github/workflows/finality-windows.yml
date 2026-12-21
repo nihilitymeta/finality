@@ -87,6 +87,8 @@ jobs:
     env:
       # Compiled in: this launcher never replaces itself with upstream's (launcher/src/backend.rs, self_update_allowed).
       FINALITY_NO_SELF_UPDATE: '1'
+      # Compiled in: the release this launcher is, so it can tell when a newer one is out (launcher/src/finality_update.rs).
+      FINALITY_LAUNCHER_TAG: ${{ inputs.tag || format('finality-dev-{0}', github.run_number) }}
     defaults:
       run:
         working-directory: launcher
@@ -108,8 +110,11 @@ jobs:
           python ../tools/check_pe_arch.py x64 target/release/horizon-launcher.exe
           python ../tools/check_imports.py target/release/horizon-launcher.exe
           python ../tools/test_launcher_dll_search.py target/release/horizon-launcher.exe
-      - name: The launcher starts
-        run: target/release/horizon-launcher.exe --version
+      - name: The launcher starts and carries its release tag
+        run: |
+          target/release/horizon-launcher.exe --version
+          grep -aq "$FINALITY_LAUNCHER_TAG" target/release/horizon-launcher.exe \
+            || { echo "::error::the release tag $FINALITY_LAUNCHER_TAG is not built into the launcher"; exit 1; }
       - name: Package
         run: |
           set -euo pipefail

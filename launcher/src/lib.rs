@@ -17,6 +17,7 @@ pub mod downloads;
 pub mod effects;
 pub mod export;
 pub mod finality_build;
+pub mod finality_update;
 #[cfg(unix)]
 pub mod game_app;
 pub mod game_log;

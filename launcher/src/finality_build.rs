@@ -13,25 +13,51 @@ pub const ASSET: &str = "horizon-finality-windows-x64.zip";
 pub const ASSET: &str = "horizon-finality-linux-x86_64.tar.gz";
 
 /// The most a release listing or a build may be.
-const MAX_LIST: u64 = 4 << 20;
-const MAX_BUILD: u64 = 1 << 30;
+pub(crate) const MAX_LIST: u64 = 4 << 20;
+pub(crate) const MAX_BUILD: u64 = 1 << 30;
 
-/// The https address of this platform's file in the newest release that has one, from the releases listing `json`.
-fn newest_asset_url(json: &[u8]) -> Result<String, String> {
-    let releases: serde_json::Value =
-        serde_json::from_slice(json).map_err(|e| format!("GitHub's releases list is unreadable: {e}"))?;
+/// The newest release (tag and https address) that has `asset`, from the releases listing `json`. Drafts are skipped and
+/// the address must be one of this repository's own release downloads.
+pub(crate) fn newest_release_with(json: &[u8], asset: &str) -> Result<(String, String), String> {
+    let releases: serde_json::Value = serde_json::from_slice(json)
+        .map_err(|e| format!("GitHub's releases list is unreadable: {e}"))?;
     let prefix = format!("https://github.com/{REPO}/releases/download/");
     releases
         .as_array()
         .into_iter()
         .flatten()
         .filter(|r| r["draft"].as_bool() != Some(true))
-        .flat_map(|r| r["assets"].as_array().into_iter().flatten())
-        .find(|a| a["name"].as_str() == Some(ASSET))
-        .and_then(|a| a["browser_download_url"].as_str())
-        .filter(|url| url.starts_with(&prefix))
-        .map(str::to_owned)
-        .ok_or_else(|| format!("No Finality release with {ASSET} was found in {REPO}."))
+        .find_map(|r| {
+            let url = r["assets"]
+                .as_array()?
+                .iter()
+                .find(|a| a["name"].as_str() == Some(asset))?["browser_download_url"]
+                .as_str()?
+                .to_owned();
+            Some((r["tag_name"].as_str()?.to_owned(), url))
+        })
+        .filter(|(_, url)| url.starts_with(&prefix))
+        .ok_or_else(|| format!("No Finality release with {asset} was found in {REPO}."))
+}
+
+/// The https address of this platform's game build in the newest release that has one.
+fn newest_asset_url(json: &[u8]) -> Result<String, String> {
+    newest_release_with(json, ASSET).map(|(_, url)| url)
+}
+
+/// The releases listing of [`REPO`], as GitHub's API gives it.
+pub(crate) fn releases_json() -> Result<Vec<u8>, String> {
+    let list_url = format!("https://api.github.com/repos/{REPO}/releases?per_page=20");
+    let listing = crate::dist::open(&list_url)?.ok_or_else(|| {
+        format!("{REPO} has no releases that can be read (is the repository public?).")
+    })?;
+    read_limited(listing, MAX_LIST, "The releases list")
+}
+
+/// A file of at most `limit` bytes from `url` (https, through the player's proxy).
+pub(crate) fn download_bytes(url: &str, limit: u64, what: &str) -> Result<Vec<u8>, String> {
+    let response = crate::dist::open(url)?.ok_or_else(|| format!("{url} was not found."))?;
+    read_limited(response, limit, what)
 }
 
 fn read_limited(response: ureq::Response, limit: u64, what: &str) -> Result<Vec<u8>, String> {
@@ -50,12 +76,8 @@ fn read_limited(response: ureq::Response, limit: u64, what: &str) -> Result<Vec<
 /// Downloads the newest Finality build for this platform into a scratch folder and returns its path, named as
 /// released (`horizon-finality-…`) so the import shows it as Finality.
 pub fn download_latest() -> Result<PathBuf, String> {
-    let list_url = format!("https://api.github.com/repos/{REPO}/releases?per_page=20");
-    let listing = crate::dist::open(&list_url)?
-        .ok_or_else(|| format!("{REPO} has no releases that can be read (is the repository public?)."))?;
-    let url = newest_asset_url(&read_limited(listing, MAX_LIST, "The releases list")?)?;
-    let build = crate::dist::open(&url)?.ok_or_else(|| format!("{url} was not found."))?;
-    let bytes = read_limited(build, MAX_BUILD, ASSET)?;
+    let url = newest_asset_url(&releases_json()?)?;
+    let bytes = download_bytes(&url, MAX_BUILD, ASSET)?;
     let dir = std::env::temp_dir().join(format!("finality-download-{}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let path = dir.join(ASSET);
@@ -71,12 +93,22 @@ mod tests {
     fn the_newest_release_with_this_platforms_file_is_chosen() {
         let url = format!("https://github.com/{REPO}/releases/download/finality-dev-2/{ASSET}");
         let json = serde_json::json!([
-            { "draft": true, "assets": [{ "name": ASSET, "browser_download_url": "https://github.com/x/y/releases/download/t/a" }] },
-            { "draft": false, "assets": [{ "name": "other.zip", "browser_download_url": "https://github.com/x/y/z" }] },
-            { "draft": false, "assets": [{ "name": ASSET, "browser_download_url": url }] },
-            { "draft": false, "assets": [{ "name": ASSET, "browser_download_url": "https://example.com/older" }] },
+            { "draft": true, "tag_name": "finality-dev-3", "assets": [{ "name": ASSET, "browser_download_url": "https://github.com/x/y/releases/download/t/a" }] },
+            { "draft": false, "tag_name": "finality-dev-2", "assets": [{ "name": "other.zip", "browser_download_url": "https://github.com/x/y/z" }] },
+            { "draft": false, "tag_name": "finality-dev-2", "assets": [{ "name": ASSET, "browser_download_url": url }] },
+            { "draft": false, "tag_name": "finality-dev-1", "assets": [{ "name": ASSET, "browser_download_url": "https://example.com/older" }] },
         ]);
         assert_eq!(newest_asset_url(json.to_string().as_bytes()).unwrap(), url);
+    }
+
+    #[test]
+    fn the_release_tag_comes_with_the_address() {
+        let url = format!("https://github.com/{REPO}/releases/download/finality-dev-9/a.zip");
+        let json = serde_json::json!([
+            { "draft": false, "tag_name": "finality-dev-9", "assets": [{ "name": "a.zip", "browser_download_url": url }] },
+        ]);
+        let (tag, found) = newest_release_with(json.to_string().as_bytes(), "a.zip").unwrap();
+        assert_eq!((tag.as_str(), found), ("finality-dev-9", url));
     }
 
     #[test]

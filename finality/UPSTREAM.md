@@ -62,8 +62,10 @@ Keep this table up to date whenever a Finality change edits a file outside `crat
 | `launcher/src/backend.rs` | `self_update_allowed()` also honours the compile-time `FINALITY_NO_SELF_UPDATE`, so Finality launchers never replace themselves with upstream's |
 | `launcher/src/build_import.rs` | `label()` shows Finality imports as `Finality · <date>`; adds `is_finality()` |
 | `launcher/src/developer_offline.rs` | `enabled()` also treats imported Finality builds as offline single-player (no sign-in); `FINALITY_ONLINE` opts out |
-| `launcher/src/lib.rs` | Registers the Finality-owned `finality_build` module |
+| `launcher/src/lib.rs` | Registers the Finality-owned `finality_build` and `finality_update` modules |
 | `launcher/src/launcher_play.rs` | `get_finality()`: downloads the newest Finality release and starts the normal import consent |
+| `launcher/src/launcher_setup.rs` | Starts the Finality launcher update check (`finality_update::start_background_update`) beside the startup cleanup |
+| `launcher/src/frame.rs`, `launcher/src/glass_settings.rs`, `launcher/src/blocks_chrome.rs` | The launcher version line shows `finality_update::version_label()` (the Finality release tag) |
 | `launcher/src/glass_versions.rs`, `launcher/src/blocks_versions.rs` | A **Get Finality** button beside **Import a game build…** |
 
 New Finality-only paths (not present upstream):

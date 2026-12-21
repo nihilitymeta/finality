@@ -824,7 +824,7 @@ impl Launcher {
         );
         // The launcher's version under it: "Launcher 0.2.0" open, the number alone while narrow.
         let version: SharedString = if open {
-            trf("Launcher {version}", &[("version", backend::VERSION)]).into()
+            trf("Launcher {version}", &[("version", horizon_launcher::finality_update::version_label().as_str())]).into()
         } else {
             backend::VERSION.into()
         };
@@ -844,7 +844,7 @@ impl Launcher {
                         .when(!open, |d| {
                             d.tooltip(ui::tip(trf(
                                 "Launcher {version}",
-                                &[("version", backend::VERSION)],
+                                &[("version", horizon_launcher::finality_update::version_label().as_str())],
                             )))
                         }),
                 ),

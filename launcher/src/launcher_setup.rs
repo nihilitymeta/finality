@@ -60,6 +60,8 @@ impl Launcher {
         .detach();
         let mut settings = Settings::load();
         startup::after_first_frame(window, startup::cleanup_updates);
+        // Finality builds only: looks for a newer Finality launcher in this repository's releases (finality_update).
+        horizon_launcher::finality_update::start_background_update();
         if migration_error.is_some() {
             settings.instance_versions_migrated = false;
         }
