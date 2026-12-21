@@ -12,7 +12,6 @@ Finality extends Horizon with:
 ## Related mod repository
 
 - Active consumer mod: **`nihilitymeta/horizon-parasite-mod`**, branch **`luau-port`**.
-- **Never push to `main`** on `nihilitymeta/horizon-parasite-mod` — keep all Finality port work on `luau-port`.
 
 ## Which docs to trust
 
