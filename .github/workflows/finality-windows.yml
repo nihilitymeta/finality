@@ -182,7 +182,10 @@ jobs:
           grep -q -- '--resources' help.txt
           # Offline: the game offers single-player-only play, and Play wants no sign-in (it stops at the missing
           # prepared resources instead, which need a player's own Minecraft).
-          "$dir/horizon-client.exe" --launch-api | grep -q -- '--developer-single-player' \
+          # Captured first: grep -q quits at the match, the game then panics on the closed pipe, and pipefail
+          # reports that as a missing flag.
+          api=$("$dir/horizon-client.exe" --launch-api)
+          grep -q -- '--developer-single-player' <<<"$api" \
             || { echo "::error::the game has no --developer-single-player"; exit 1; }
           out=$(timeout 90 "$launcher" play 2>&1 || true)
           echo "$out"
