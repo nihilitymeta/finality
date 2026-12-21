@@ -40,7 +40,6 @@ modules:
         for size in 16x16 24x24 32x32 48x48 64x64 128x128 256x256 512x512; do
           install -Dm644 "icons/hicolor/${size}/apps/horizon.png" "/app/share/icons/hicolor/${size}/apps/io.github.whos_carmen.Finality.png"
         done
-      - install -Dm644 icons/hicolor/scalable/apps/horizon.svg /app/share/icons/hicolor/scalable/apps/io.github.whos_carmen.Finality.svg
     sources:
       - type: dir
         path: stage
