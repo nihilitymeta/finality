@@ -142,7 +142,7 @@ impl LuauGoal {
         let population = rt.bridge().lock().unwrap().social.population(level_opt);
         let dimension = level_opt.and_then(|lvl| lvl.dimension().id(host));
         let live_players = level_opt
-            .map(|lvl| collect_players(host, lvl, dimension.as_deref().unwrap_or_default()))
+            .map(|lvl| collect_players(host, lvl))
             .unwrap_or_default();
         let nearest_player = {
             let players = if live_players.is_empty() { &population.players } else { &live_players };

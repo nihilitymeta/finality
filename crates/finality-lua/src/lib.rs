@@ -345,8 +345,7 @@ impl Hooks for FinalityLua {
         let mut players = Vec::new();
         let mut populations = Vec::new();
         for level in &levels {
-            let dim = level.dimension().id(host).unwrap_or_default();
-            let local = world_api::collect_players(host, *level, &dim);
+            let local = world_api::collect_players(host, *level);
             players.extend(local.iter().cloned());
             populations.push((*level, local, world_api::collect_all_entities(host, *level)));
         }
@@ -393,7 +392,7 @@ impl Hooks for FinalityLua {
         let (Some(player), Ok(rt)) = (host.player(event.player), runtime()) else {
             return;
         };
-        let snap = world_api::snapshot_player(host, player, "");
+        let snap = world_api::snapshot_player(host, player);
         let actions = {
             let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
             rt.bridge().lock().unwrap_or_else(|e| e.into_inner()).ui.join(&snap.uuid, &snap.name);
@@ -410,7 +409,7 @@ impl Hooks for FinalityLua {
         let (Some(player), Ok(rt)) = (host.player(event.player), runtime()) else {
             return;
         };
-        let snap = world_api::snapshot_player(host, player, "");
+        let snap = world_api::snapshot_player(host, player);
         let actions = {
             let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
             rt.bridge().lock().unwrap_or_else(|e| e.into_inner()).ui.leave(&snap.uuid);
@@ -511,7 +510,7 @@ impl Hooks for FinalityLua {
         let (matched, feedback, actions) = {
             let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
             let player_tbl = host.players().acting_player().and_then(|p| {
-                let snap = world_api::snapshot_player(host, p, "");
+                let snap = world_api::snapshot_player(host, p);
                 runtime::player_to_lua(rt.lua(), &snap).ok()
             });
             rt.dispatch_command(event.command, player_tbl)
@@ -703,7 +702,7 @@ impl Hooks for FinalityLua {
                         .players()
                         .acting_player()
                         .and_then(|p| {
-                            let snap = world_api::snapshot_player(server, p, event.dimension);
+                            let snap = world_api::snapshot_player(server, p);
                             runtime::player_to_lua(lua, &snap).ok()
                         })
                         .map(mlua::Value::Table)
@@ -727,7 +726,7 @@ impl Hooks for FinalityLua {
                         .players()
                         .acting_player()
                         .and_then(|p| {
-                            let snap = world_api::snapshot_player(server, p, event.dimension);
+                            let snap = world_api::snapshot_player(server, p);
                             runtime::player_to_lua(lua, &snap).ok()
                         })
                         .map(mlua::Value::Table)
@@ -759,7 +758,7 @@ impl Hooks for FinalityLua {
         let actions = {
             let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
             let lua = rt.lua();
-            let snap = world_api::snapshot_player(server, event.player, "");
+            let snap = world_api::snapshot_player(server, event.player);
             if let Ok(p_tbl) = runtime::player_to_lua(lua, &snap) {
                 rt.dispatch_event("player_tick", None, p_tbl)
             } else {
@@ -794,7 +793,7 @@ impl Hooks for FinalityLua {
                     .players()
                     .acting_player()
                     .and_then(|p| {
-                        let snap = world_api::snapshot_player(server, p, "");
+                        let snap = world_api::snapshot_player(server, p);
                         runtime::player_to_lua(lua, &snap).ok()
                     })
                     .map(mlua::Value::Table)
@@ -842,7 +841,10 @@ fn flush_actions(host: &mut dyn ServerHost, actions: Vec<PendingAction>) {
                 kind,
                 pos,
             } => {
-                let _ = host.summon(&dimension, &kind, pos, Default::default());
+                // `ServerHost::summon` only reaches the level being ticked. The `{}` keeps the
+                // mob as given, without random equipment or age.
+                let [x, y, z] = pos;
+                let _ = host.commands().run_command(&format!("execute in {dimension} run summon {kind} {x} {y} {z} {{}}"));
             }
             PendingAction::GiveItems {
                 player,

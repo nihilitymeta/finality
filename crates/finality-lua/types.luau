@@ -385,7 +385,8 @@ export type HorizonApi = {
     has_line_of_sight: (from: vector, to: vector) -> boolean,
     action_bar: (who: string, text: string) -> (),
     title: (who: string, slot: string, text: string) -> (),
-    summon: (dimension: string, kind: string, pos: vector) -> (),
+    summon: ((dimension: string, kind: string, pos: vector) -> ())
+        & ((dimension: string, kind: string, x: number, y: number, z: number) -> ()),
     give_items: (player: string, item_id: string, count: number) -> (),
     run_command: (cmd: string) -> (),
     feedback: (text: string) -> (),

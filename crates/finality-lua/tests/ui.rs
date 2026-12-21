@@ -192,3 +192,23 @@ fn each_player_has_their_own_view() {
     assert_eq!(b.logs, ["ann canvas"]);
     assert_eq!(b.last_error, None);
 }
+
+#[test]
+fn an_empty_table_in_a_panel_is_an_empty_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("demo");
+    let script = r#"
+        horizon.panel.set({ id = "p", title = "P", style = {}, elements = {
+            { type = "table", id = "t", columns = { "A" }, rows = {} },
+            { type = "row", children = {} },
+        } })
+    "#;
+    write(&root, "scripts/init.luau", script);
+    let rt = LuauRuntime::new(vec![ScriptPackage { mod_id: "demo".into(), path: root }]).unwrap();
+    join(&rt, "ann");
+    let ops = sent(&rt, "ann");
+    let panel = of(&ops, "upsert")[0];
+    assert_eq!(panel["elements"][0]["rows"], json!([]));
+    assert_eq!(panel["elements"][1]["children"], json!([]));
+    assert_eq!(panel["style"], json!({}));
+}

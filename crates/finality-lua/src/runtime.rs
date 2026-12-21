@@ -635,8 +635,10 @@ impl LuauRuntime {
             lua.create_function(
                 move |_, (dim, kind, a, b, c): (String, String, Value, Option<f64>, Option<f64>)| {
                     let pos = if let (Some(y), Some(z)) = (b, c) {
+                        // `as_f64` alone refuses whole numbers.
                         let x = a
                             .as_f64()
+                            .or_else(|| a.as_i64().map(|x| x as f64))
                             .ok_or_else(|| mlua::Error::runtime("expected number for x coordinate"))?;
                         [x, y, z]
                     } else {
@@ -706,6 +708,7 @@ impl LuauRuntime {
                 let serde_json::Value::Object(mut op) = json else {
                     return Err(mlua::Error::runtime("horizon.panel.set expects a table"));
                 };
+                op.iter_mut().for_each(|(key, value)| empty_tables_are_lists(key, value));
                 op.insert("op".to_owned(), "upsert".into());
                 emit_ui(&bridge, op.into(), &player)
             })?,
@@ -1019,6 +1022,17 @@ impl LuauRuntime {
 }
 
 /// Queues a UI operation for `player` (a player table, name or UUID), or for everyone if nil.
+/// An empty Lua table says nothing about being a list or a map. In a panel everything but its
+/// `style` is a list.
+fn empty_tables_are_lists(key: &str, value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) if map.is_empty() && key != "style" => *value = Vec::<()>::new().into(),
+        serde_json::Value::Object(map) => map.iter_mut().for_each(|(key, value)| empty_tables_are_lists(key, value)),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(|item| empty_tables_are_lists("", item)),
+        _ => {}
+    }
+}
+
 fn emit_ui(bridge: &Mutex<SharedBridge>, op: serde_json::Value, player: &Value) -> mlua::Result<()> {
     let who = match player {
         Value::Nil => {

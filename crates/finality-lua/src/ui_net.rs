@@ -126,7 +126,7 @@ impl IPayloadHandler for FromClient {
         let Ok(host) = cx.server_host() else {
             return Ok(());
         };
-        let player = crate::world_api::snapshot_player(host, player, "");
+        let player = crate::world_api::snapshot_player(host, player);
         let game_actions = {
             let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
             for action in actions {
