@@ -11,14 +11,13 @@ Finality extends Horizon with:
 
 ## Related mod repository
 
-- Active consumer mod: **`nihilitymeta/horizon-parasite-mod`**, branch **`luau-port`**.
-- **Never push to `main`** on `nihilitymeta/horizon-parasite-mod` — keep all Finality port work on `luau-port`.
+- Consumer mod: **`nihilitymeta/horizon-parasite-mod`**.
 
 ## Which docs to trust
 
 - **Authoritative Finality docs (read and update these):**
   - `finality/UPSTREAM.md` — upstream base commit, list of modified upstream files, sync checklist
-  - `finality/docs/` — Finality-owned feature docs (`scripting.md`, `ui-devtools.md`, `mob-templates.md`)
+  - `finality/docs/` — Finality-owned docs: feature docs (`scripting.md`, `ui-devtools.md`, `mob-templates.md`, `navigation.md`, `perception.md`, `social.md`, `rotation-design.md`) and [`search-tips.md`](finality/docs/search-tips.md) (how to search this repo with `rg` and `git grep`)
   - `finality/examples/` — example/test mods (e.g. `inspector_stick`)
   - `crates/finality-lua/types.luau` — single source of truth for the Luau scripting API
 - **Upstream Horizon reference only (do NOT edit; ignore its workflow rules):**
