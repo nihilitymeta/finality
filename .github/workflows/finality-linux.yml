@@ -7,6 +7,8 @@ run-name: finality linux (${{ inputs.tag || 'build only' }})
 #   gh workflow run finality-linux.yml --ref <branch> -f tag=finality-2026-12-21
 # Without `tag` it only builds and uploads workflow artifacts (3 days). With one it adds its files to that release,
 # the same tag finality-windows.yml publishes to.
+# The launcher is only built with `-f launcher=true`. Otherwise the checks and the Flatpak use the newest released one, and the
+# release holds no launcher files: launchers update to the newest release that has them, so they stay as they are.
 on:
   # GitHub only lists a workflow for dispatch once it is on the default branch: until this file is on main, a push of
   # the workflow or Flatpak packaging to the development branch runs it and publishes to finality-dev-linux-<run>.
@@ -21,6 +23,10 @@ on:
         description: Release tag to publish to (created if missing, files replaced); empty builds artifacts only
         type: string
         default: ''
+      launcher:
+        description: Also build and publish the launcher (only needed when launcher/ or a crate it uses changed)
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -81,6 +87,7 @@ jobs:
 
   launcher:
     name: launcher (linux x86_64)
+    if: inputs.launcher || github.event_name == 'push'
     runs-on: ubuntu-22.04
     timeout-minutes: 60
     env:
@@ -131,6 +138,8 @@ jobs:
   flatpak:
     name: flatpak (linux x86_64)
     needs: [game, launcher]
+    # Runs when the launcher job was skipped, not when one failed.
+    if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -141,6 +150,17 @@ jobs:
         with:
           path: files
           merge-multiple: true
+      - name: The newest released launcher (this run built none)
+        if: needs.launcher.result == 'skipped'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq \
+            '[.[] | select(.draft | not) | select(any(.assets[]; .name == "horizon-launcher-linux-x86_64.tar.gz"))] | max_by(.published_at).tag_name // ""')
+          [[ -n "$tag" ]] || { echo "::error::no release has horizon-launcher-linux-x86_64.tar.gz: run this workflow with launcher=true"; exit 1; }
+          echo "launcher from $tag"
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern horizon-launcher-linux-x86_64.tar.gz --dir files
       - name: Install Flatpak tooling and Freedesktop 26.08 runtime/SDK
         run: |
           set -euo pipefail
@@ -202,6 +222,8 @@ jobs:
     # Install the launcher, let it install upstream's signed base, import the Finality game over it: it must be listed,
     # selected and start. Play itself needs a player's own Minecraft for the resources, so it is not run.
     needs: [game, launcher]
+    # Runs when the launcher job was skipped, not when one failed.
+    if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
@@ -209,6 +231,17 @@ jobs:
         with:
           path: files
           merge-multiple: true
+      - name: The newest released launcher (this run built none)
+        if: needs.launcher.result == 'skipped'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq \
+            '[.[] | select(.draft | not) | select(any(.assets[]; .name == "horizon-launcher-linux-x86_64.tar.gz"))] | max_by(.published_at).tag_name // ""')
+          [[ -n "$tag" ]] || { echo "::error::no release has horizon-launcher-linux-x86_64.tar.gz: run this workflow with launcher=true"; exit 1; }
+          echo "launcher from $tag"
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern horizon-launcher-linux-x86_64.tar.gz --dir files
       - name: Runtime libraries for launcher and game
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon0 libxkbcommon-x11-0 libxcb1 libasound2 libudev1 libstdc++6
       - name: Install a base, import Finality
@@ -255,7 +288,7 @@ jobs:
   publish:
     name: publish to release
     needs: [game, launcher, smoke, flatpak]
-    if: inputs.tag != '' || github.event_name == 'push'
+    if: ${{ !failure() && !cancelled() && (inputs.tag != '' || github.event_name == 'push') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

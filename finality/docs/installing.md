@@ -7,7 +7,8 @@ as a *base*; the Finality game is imported over that base. Nothing here changes 
 ## Windows 11 x64
 
 1. Download `horizon-launcher-setup.exe` (or `horizon-launcher-windows-x64.zip`) and `horizon-finality-windows-x64.zip`
-   from the release. The launcher is unsigned: SmartScreen shows a warning, choose *More info → Run anyway*.
+   from the [releases](https://github.com/whos-carmen/finality/releases). Take the newest of each: most releases only
+   hold the game, since the launcher is published only when it changed. The launcher is unsigned: SmartScreen shows a warning, choose *More info → Run anyway*.
 2. Open the launcher. On first start it installs upstream's latest Nightly (Versions page). Wait for it to finish.
 3. Import the game: on the **Versions** page press **Get Finality** (downloads the newest release from GitHub and asks
    you to trust it), or press **Import a game build…** / drop `horizon-finality-windows-x64.zip` on the launcher window and accepting the
@@ -76,9 +77,22 @@ replaced, pruned or deselected by launcher updates, and this launcher never repl
 Use `horizon-launcher-linux-x86_64.tar.gz`, the AppImage, and `horizon-finality-linux-x86_64.tar.gz` as in
 the Windows steps above.
 
+## Publishing a release
+
+Run both workflows with the same tag. They build only the game unless `launcher=true` is given, which is needed when
+`launcher/` or a crate it uses changed:
+
+```sh
+gh workflow run finality-linux.yml --ref main -f tag=finality-2026-12-22
+gh workflow run finality-windows.yml --ref main -f tag=finality-2026-12-22
+```
+
+Without a new launcher the release has no launcher files, and installed launchers stay on the version they have. The
+Flatpak bundle holds both, so it is rebuilt around the newest released launcher.
+
 ## What CI checks
 
-Each workflow's `smoke` job installs the freshly built launcher in a scratch home, lets it install upstream's latest
+Each workflow's `smoke` job installs the launcher (the one just built, or else the newest released one) in a scratch home, lets it install upstream's latest
 base, imports the Finality game, and fails unless the imported version is installed, selected, byte-identical to the
 built game and answers `--help`. CI has no Minecraft install, so resource preparation and Play are not run there.
 

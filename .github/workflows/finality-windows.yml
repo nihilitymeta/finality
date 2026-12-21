@@ -7,6 +7,8 @@ run-name: finality windows (${{ inputs.tag || 'build only' }})
 # Without `tag` it only builds and uploads workflow artifacts (3 days).
 # The launcher still installs upstream's signed Nightly as its base; the Finality game is imported over it
 # (finality/docs/installing.md).
+# The launcher is only built with `-f launcher=true`. Otherwise the checks use the newest released one, and the
+# release holds no launcher files: launchers update to the newest release that has them, so they stay as they are.
 on:
   # GitHub only lists a workflow for dispatch once it is on the default branch: until this file is on main, a push of
   # this file to the development branch runs it and publishes to the release finality-dev-<run number>.
@@ -19,6 +21,10 @@ on:
         description: Release tag to publish to (created if missing, files replaced); empty builds artifacts only
         type: string
         default: ''
+      launcher:
+        description: Also build and publish the launcher (only needed when launcher/ or a crate it uses changed)
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -83,6 +89,7 @@ jobs:
 
   launcher:
     name: launcher (windows x64)
+    if: inputs.launcher || github.event_name == 'push'
     runs-on: windows-latest
     timeout-minutes: 60
     env:
@@ -138,6 +145,8 @@ jobs:
     # it. Checks the build is listed, selected and starts. The game's resources are prepared from a player's own
     # Minecraft, which CI has none of, so Play itself is not run here.
     needs: [game, launcher]
+    # Runs when the launcher job was skipped, not when one failed.
+    if: ${{ !failure() && !cancelled() }}
     runs-on: windows-latest
     timeout-minutes: 30
     defaults:
@@ -148,6 +157,17 @@ jobs:
         with:
           path: files
           merge-multiple: true
+      - name: The newest released launcher (this run built none)
+        if: needs.launcher.result == 'skipped'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq \
+            '[.[] | select(.draft | not) | select(any(.assets[]; .name == "horizon-launcher-windows-x64.zip"))] | max_by(.published_at).tag_name // ""')
+          [[ -n "$tag" ]] || { echo "::error::no release has horizon-launcher-windows-x64.zip: run this workflow with launcher=true"; exit 1; }
+          echo "launcher from $tag"
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern horizon-launcher-windows-x64.zip --dir files
       - name: Install a base, import Finality
         env:
           HORIZON_LAUNCHER_NO_SELF_UPDATE: '1'
@@ -194,7 +214,7 @@ jobs:
   publish:
     name: publish to release
     needs: [game, launcher, smoke]
-    if: inputs.tag != '' || github.event_name == 'push'
+    if: ${{ !failure() && !cancelled() && (inputs.tag != '' || github.event_name == 'push') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
