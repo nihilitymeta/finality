@@ -594,7 +594,7 @@ fn loads_scripts_from_hmod_zip_archive() {
         path: zip_path.clone(),
     }])
     .unwrap();
-    assert_eq!(bundle.entries.len(), 1);
+    assert!(bundle.modules.values().any(|s| s.module_name == "init"));
 
     let rt = LuauRuntime::new(vec![ScriptPackage {
         mod_id: "packed_mod".to_owned(),
@@ -629,10 +629,10 @@ fn hot_reload_updates_script_and_preserves_entity_state() {
         .entity_states
         .insert(7, EntityAiState::from_map(map));
 
-    assert!(!rt.reload_if_changed().unwrap());
+    assert!(rt.reload_if_changed().unwrap().reloaded.is_empty());
 
     write_script(&mod_dir, "scripts/init.luau", r#"horizon.log("v2")"#);
-    assert!(rt.reload_if_changed().unwrap());
+    assert_eq!(rt.reload_if_changed().unwrap().reloaded, ["hot_mod"]);
     assert_eq!(rt.generation(), 1);
     assert_eq!(
         rt.bridge().lock().unwrap().logs,
@@ -795,6 +795,7 @@ M:command("sense check", 0, function(_player, _args)
     local p = players[1]
     assert(p.name == "Alex", "player name mismatch")
     assert(p.position.x == 1 and p.position.y == 64 and p.position.z == 1, "expected Luau vector pos")
+    assert(p.x == 1 and p.y == 64 and p.z == 1, "expected x, y and z on the player")
     local blocked = not horizon.has_line_of_sight(p.position, vector.create(10, 64, 1))
     local clear = horizon.has_line_of_sight(p.position, vector.create(1, 64, 10))
     horizon.feedback(tostring(blocked) .. ":" .. tostring(clear) .. ":" .. tostring(horizon.surface_height(5, 1)))

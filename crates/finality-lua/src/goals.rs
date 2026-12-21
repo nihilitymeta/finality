@@ -74,6 +74,9 @@ impl LuauGoal {
         let def_table: Table = {
             let b = rt.bridge().lock().unwrap();
             let ent = b.registry.entities.get(&self.entity_kind)?;
+            if self.mod_id != ent.mod_id {
+                self.mod_id.clone_from(&ent.mod_id);
+            }
             let goal = ent.goals.iter().find(|g| g.name == self.goal_name)?;
             lua.registry_value::<Table>(&goal.definition).ok()?
         };
@@ -124,22 +127,15 @@ impl LuauGoal {
         let level_opt = entity.level(host);
         // Goals run inside the tick, before `server_tick` syncs the scheduler. On
         // the first tick after a world load that left `horizon.ticks()` at 0 (and
-        // made reports about the past look like they were from the future). Only
-        // ever move the clock forward: a host whose own clock lags the scheduler
-        // (a test fixture driving `tick_scheduler`) must not rewind it.
-        if let Some(now) = level_opt.and_then(|lvl| lvl.game_time(host)) {
-            let now = now.max(0) as u64;
-            let mut b = rt.bridge().lock().unwrap();
-            if now > b.scheduler.game_time() {
-                b.scheduler.set_game_time(now);
-            }
-        }
+        // made reports about the past look like they were from the future).
+        let now = level_opt.and_then(|lvl| lvl.game_time(host));
+        rt.bridge().lock().unwrap().scheduler.catch_up(now);
 
         // Snapshot fallback lists refreshed each `server_tick`.
         let population = rt.bridge().lock().unwrap().social.population(level_opt);
         let dimension = level_opt.and_then(|lvl| lvl.dimension().id(host));
         let live_players = level_opt
-            .map(|lvl| collect_players(host, lvl, dimension.as_deref().unwrap_or_default()))
+            .map(|lvl| collect_players(host, lvl))
             .unwrap_or_default();
         let nearest_player = {
             let players = if live_players.is_empty() { &population.players } else { &live_players };
@@ -196,7 +192,7 @@ impl LuauGoal {
                     id: entity_id, eyes, facing, noises: &pop.noises, level: level_opt, host, sight,
                 })?;
                 crate::social::install(scope, &mob_table, crate::social::Observer {
-                    id: entity_id, pos, level: level_opt, owner: &self.mod_id,
+                    id: entity_id, pos, level: level_opt, owner: crate::reload::mod_of(&self.mod_id),
                     data: &data_table, bridge: rt.bridge(), population: pop,
                 })?;
                 if let Some(np) = nearest_player {

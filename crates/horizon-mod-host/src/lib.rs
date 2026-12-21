@@ -47,3 +47,8 @@ pub fn set_panel_op_handler(cb: fn(String)) {
 pub fn dispatch_panel_action_json(json: &str) {
     finality_lua::dispatch_panel_action_json(json);
 }
+
+/// Finality: reads a font or image from an installed mod package for the host UI.
+pub fn read_package_asset(path: &str) -> Option<Vec<u8>> {
+    finality_lua::read_package_asset(path)
+}

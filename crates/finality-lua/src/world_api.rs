@@ -129,7 +129,7 @@ pub fn format_uuid(uuid: u128) -> String {
 }
 
 /// Builds a rich `PlayerSnapshot` from a live `PlayerRef` and `&dyn Host`.
-pub fn snapshot_player(host: &dyn Host, player: PlayerRef, dimension: &str) -> PlayerSnapshot {
+pub fn snapshot_player(host: &dyn Host, player: PlayerRef) -> PlayerSnapshot {
     let entity = player.entity();
     let position = entity.position(host).unwrap_or([0.0; 3]);
     let rot = entity.rotation(host).unwrap_or([0.0; 2]);
@@ -168,7 +168,7 @@ pub fn snapshot_player(host: &dyn Host, player: PlayerRef, dimension: &str) -> P
         position,
         yaw: rot[0],
         pitch: rot[1],
-        dimension: dimension.to_owned(),
+        dimension: player.level(host).and_then(|level| level.dimension().id(host)).unwrap_or_default(),
         game_mode,
         held_item,
         effects,
@@ -177,12 +177,12 @@ pub fn snapshot_player(host: &dyn Host, player: PlayerRef, dimension: &str) -> P
 }
 
 /// Collects snapshots for all online players in `level`.
-pub fn collect_players(host: &dyn Host, level: LevelRef, dimension: &str) -> Vec<PlayerSnapshot> {
+pub fn collect_players(host: &dyn Host, level: LevelRef) -> Vec<PlayerSnapshot> {
     level
         .online_players(host)
         .unwrap_or_default()
         .into_iter()
-        .map(|p| snapshot_player(host, p, dimension))
+        .map(|p| snapshot_player(host, p))
         .collect()
 }
 

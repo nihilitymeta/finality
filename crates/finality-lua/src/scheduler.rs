@@ -2,6 +2,7 @@
 //! end-of-tick action queue for authoritative writes triggered from read-only goal ticks.
 
 use mlua::RegistryKey;
+use std::collections::BTreeSet;
 
 /// One deferred Luau callback scheduled via `horizon.after(ticks, fn)`.
 pub struct ScheduledTask {
@@ -63,6 +64,14 @@ impl Scheduler {
         self.game_time = tick;
     }
 
+    /// Moves the clock to the world's time in the middle of a server tick, so that
+    /// callbacks never see it a tick late. `take_due` still runs once a tick, at its
+    /// end. Only ever moves forward: a host whose own clock lags the scheduler (a test
+    /// fixture driving `tick_scheduler`) must not rewind it.
+    pub fn catch_up(&mut self, world_time: Option<i64>) {
+        self.game_time = self.game_time.max(world_time.unwrap_or(0).max(0) as u64);
+    }
+
     pub fn advance_one_tick(&mut self) -> u64 {
         self.game_time = self.game_time.saturating_add(1);
         self.game_time
@@ -101,10 +110,23 @@ impl Scheduler {
         std::mem::take(&mut self.actions)
     }
 
-    /// Clears all pending timers (used on hot-reload so stale closures don't fire).
-    pub fn clear_tasks(&mut self, lua: &mlua::Lua) {
-        for task in self.tasks.drain(..) {
-            let _ = lua.remove_registry_value(task.callback);
+    /// Removes the pending timers of `units` and returns their callbacks.
+    pub fn take_tasks_of(&mut self, units: &BTreeSet<String>) -> Vec<RegistryKey> {
+        self.tasks.extract_if(.., |t| units.contains(&t.mod_id)).map(|t| t.callback).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Scheduler;
+
+    #[test]
+    fn catching_up_never_rewinds_the_clock() {
+        let mut clock = Scheduler::default();
+        clock.set_game_time(10);
+        for (world, expected) in [(Some(11), 11), (Some(11), 11), (Some(4), 11), (Some(-1), 11), (None, 11)] {
+            clock.catch_up(world);
+            assert_eq!(clock.game_time(), expected);
         }
     }
 }

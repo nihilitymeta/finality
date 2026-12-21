@@ -26,6 +26,9 @@ export type PlayerInfo = {
     name: string,
     uuid: string,
     position: vector,
+    x: number, -- the same position, in full precision
+    y: number,
+    z: number,
     yaw: number,
     pitch: number,
     dimension: string,
@@ -201,6 +204,9 @@ export type ModHandle = {
     id: string,
     entity: (self: ModHandle, kind: string) -> EntityBuilder,
     command: (self: ModHandle, spec: string, perm_level: number, handler: (player: PlayerInfo?, args: { [string]: any }) -> ()) -> (),
+    -- Names scripts that `/scripts reload <mod> <name>` reloads on their own, and runs them now.
+    -- Each module also covers the folder of that name. Call it from init, before requiring them.
+    script_set: (self: ModHandle, name: string, modules: string | { string }) -> (),
 }
 
 export type Modkit = {
@@ -209,7 +215,131 @@ export type Modkit = {
     tell: (who: string, text: string) -> (),
 }
 
+-- A player table, or a player's name or UUID
+export type PlayerRef = PlayerInfo | string
+
+-- "#rgb", "#rrggbb", "#rrggbbaa", or { r, g, b [, a] } from 0 to 255
+export type UiColor = string | { number }
+
+-- Everything left out keeps Finality's dark theme.
+export type UiStyle = {
+    fill: UiColor?,
+    stroke: UiColor?,
+    stroke_width: number?,
+    rounding: number?,
+    padding: number?,
+    spacing: number?,
+    shadow: boolean?,
+    text: UiColor?,
+    accent: UiColor?,
+    widget_fill: UiColor?,
+    input_fill: UiColor?,
+    font: string?, -- "monospace", "proportional" or "<mod_id>:<path>" (assets/<mod_id>/font/<path>.ttf or .otf)
+    font_size: number?,
+}
+
+export type UiShape = UiColor | { fill: UiColor?, stroke: UiColor?, width: number?, rounding: number? }
+export type UiLine = UiColor | { color: UiColor?, width: number?, closed: boolean?, fill: UiColor? }
+export type UiText = UiColor | {
+    color: UiColor?,
+    size: number?,
+    font: string?,
+    align: ("left" | "center" | "right")?,
+    advance: number?, -- puts each character in its own cell this wide
+    wrap: number?, -- wraps lines at this width
+}
+
+-- Coordinates are UI points from the canvas's top-left corner.
+export type UiCanvas = {
+    player: PlayerInfo, -- who this is drawn for
+    width: number,
+    height: number,
+    rect: (self: UiCanvas, x: number, y: number, w: number, h: number, style: UiShape?) -> (),
+    circle: (self: UiCanvas, x: number, y: number, r: number, style: UiShape?) -> (),
+    line: (self: UiCanvas, x1: number, y1: number, x2: number, y2: number, style: UiLine?) -> (),
+    path: (self: UiCanvas, points: { { number } }, style: UiLine?) -> (),
+    text: (self: UiCanvas, x: number, y: number, text: any, options: UiText?) -> (),
+    -- "<mod_id>:<path>" is assets/<mod_id>/textures/<path>.png
+    image: (self: UiCanvas, x: number, y: number, w: number, h: number, image: string, options: { tint: UiColor?, uv: { number }? }?) -> (),
+    clip: (self: UiCanvas, x: number, y: number, w: number, h: number) -> (),
+    unclip: (self: UiCanvas) -> (),
+}
+
+export type UiCanvasOptions = {
+    keyboard: boolean?, -- take the keyboard when opened or clicked
+    capture_escape: boolean?, -- receive Escape instead of letting it release the keyboard
+    hover: boolean?, -- report mouse_move with no button held
+    drag_zones: { { number } }?, -- { x, y, w, h } areas that move the window; negative w/h count back from the far edge
+}
+
+export type UiWindowSpec = {
+    id: string, -- unique across mods: prefix it with your mod id
+    title: string?,
+    open: boolean?,
+    pos: { number }?,
+    size: { number }?,
+    min_size: { number }?,
+    max_size: { number }?,
+    dock: ("top_left" | "top_right" | "bottom_left" | "bottom_right")?,
+    closable: boolean?,
+    resizable: boolean?,
+    movable: boolean?,
+    titlebar: boolean?,
+    scroll: boolean?,
+    style: UiStyle?,
+    elements: { { [string]: any } }?, -- horizon.panel widgets, shown above the canvas
+}
+
+-- Fields present depend on the event; see finality/docs/scripting.md.
+export type UiEvent = {
+    player: PlayerInfo, -- whose window it happened in
+    x: number,
+    y: number,
+    width: number, -- canvas size; in `resize`, the window's
+    height: number,
+    button: "left" | "right" | "middle",
+    dragging: boolean,
+    dx: number,
+    dy: number,
+    key: string,
+    pressed: boolean,
+    ["repeat"]: boolean,
+    text: string,
+    shift: boolean,
+    ctrl: boolean,
+    alt: boolean,
+}
+
+export type UiEventName =
+    "click" | "mouse_down" | "mouse_up" | "mouse_move" | "scroll" | "key" | "text" | "paste"
+    | "move" | "resize" | "minimize" | "restore" | "close"
+
+export type UiWindow = {
+    id: string,
+    canvas: (self: UiWindow, draw: (g: UiCanvas) -> (), options: UiCanvasOptions?) -> UiWindow,
+    -- `player` in these: only for that player; everyone without it.
+    redraw: (self: UiWindow, player: PlayerRef?) -> (),
+    on: ((self: UiWindow, name: UiEventName, cb: (e: UiEvent) -> ()) -> UiWindow)
+        & ((self: UiWindow, name: "action", cb: (action: PanelAction) -> ()) -> UiWindow),
+    set: (self: UiWindow, changes: { [string]: any }) -> (),
+    viewers: (self: UiWindow) -> { PlayerInfo }, -- who has it open
+    open: (self: UiWindow, player: PlayerRef?) -> (),
+    close: (self: UiWindow, player: PlayerRef?) -> (),
+    toggle: (self: UiWindow, player: PlayerRef?) -> (),
+    remove: (self: UiWindow) -> (),
+    set_pos: (self: UiWindow, x: number, y: number, player: PlayerRef?) -> (),
+    set_size: (self: UiWindow, width: number, height: number, player: PlayerRef?) -> (),
+    focus: (self: UiWindow, player: PlayerRef?) -> (),
+    minimize: (self: UiWindow, player: PlayerRef?) -> (),
+    restore: (self: UiWindow, player: PlayerRef?) -> (),
+}
+
+export type UiApi = {
+    window: (spec: UiWindowSpec) -> UiWindow,
+}
+
 export type PanelAction = {
+    player: PlayerInfo,
     panel_id: string,
     widget_id: string,
     kind: string,
@@ -226,15 +356,22 @@ export type PanelSpec = {
     default_pos: { number }?,
     default_size: { number }?,
     min_size: { number }?,
+    max_size: { number }?,
+    resizable: boolean?,
+    movable: boolean?,
+    titlebar: boolean?,
+    scroll: boolean?,
+    style: UiStyle?,
     elements: { { [string]: any } },
 }
 
 export type PanelApi = {
-    set: (spec: PanelSpec) -> (),
-    open: (id: string) -> (),
-    close: (id: string) -> (),
-    toggle: (id: string) -> (),
-    remove: (id: string) -> (),
+    -- With `player`, only that player gets, sees or loses the panel; everyone without it.
+    set: (spec: PanelSpec, player: PlayerRef?) -> (),
+    open: (id: string, player: PlayerRef?) -> (),
+    close: (id: string, player: PlayerRef?) -> (),
+    toggle: (id: string, player: PlayerRef?) -> (),
+    remove: (id: string, player: PlayerRef?) -> (),
     on_action: (panel_id: string, cb: (action: PanelAction) -> ()) -> (),
 }
 
@@ -251,12 +388,14 @@ export type HorizonApi = {
     has_line_of_sight: (from: vector, to: vector) -> boolean,
     action_bar: (who: string, text: string) -> (),
     title: (who: string, slot: string, text: string) -> (),
-    summon: (dimension: string, kind: string, pos: vector) -> (),
+    summon: ((dimension: string, kind: string, pos: vector) -> ())
+        & ((dimension: string, kind: string, x: number, y: number, z: number) -> ()),
     give_items: (player: string, item_id: string, count: number) -> (),
     run_command: (cmd: string) -> (),
     feedback: (text: string) -> (),
     panel: PanelApi,
-    inspect_entity: (id: number, label: string?) -> (),
+    ui: UiApi,
+    inspect_entity: (id: number, label: string?, player: PlayerRef?) -> (),
     log: (text: string) -> (),
 }
 

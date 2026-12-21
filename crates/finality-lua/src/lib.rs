@@ -1,23 +1,27 @@
-//! Sandboxed Luau AI scripting runtime for Horizon.
+//! Sandboxed Luau scripting runtime for Horizon.
 //!
 //! Ships as an isolated built-in crate wired into `horizon-mod-host`. Each enabled mod
 //! bundles its own Luau scripts under `scripts/*.luau` (or `.lua`), either inside an
-//! unpacked mod folder (hot-reloadable) or a `.hmod` zip archive (reloaded on `/ai_reload`).
+//! unpacked mod folder (hot-reloadable) or a `.hmod` zip archive (reloaded on `/scripts reload`).
 
 pub mod commands;
 pub mod goals;
 mod navigation;
 mod perception;
+pub mod reload;
 pub mod runtime;
 pub mod scheduler;
 pub mod scripts;
 mod sight;
 mod social;
 pub mod state;
+mod ui_net;
+pub mod ui_players;
 pub mod world_api;
 
 pub use commands::CommandSpec;
 pub use goals::LuauGoal;
+pub use reload::{ReloadReport, ScriptSet};
 pub use runtime::LuauRuntime;
 pub use scheduler::{PendingAction, Scheduler};
 pub use scripts::{ScriptBundle, ScriptPackage, load_bundle};
@@ -25,7 +29,8 @@ pub use state::{AI_STATE_ATTACHMENT, EntityAiState};
 pub use world_api::{NearbyEntitySnapshot, PlayerSnapshot, RaycastHit, SnapshotWorldView, WorldView, has_line_of_sight, raycast_blocks};
 
 use mod_api::{
-    self, AttachmentType, Command, EntityJoinLevelEvent, EntityPart, EntityPartState,
+    self, AttachmentType, Command, CommandArgumentError, CommandArgumentKind, CommandArgumentType,
+    CommandSender, CommandSuggestion, EntityJoinLevelEvent, EntityPart, EntityPartState,
     GeneralEntityTickEvent, GoalRegistrar, Hooks, HostSide, LivingDeathEvent,
     LivingIncomingDamageEvent, PlayerTickPostEvent, RegisterCommandsEvent, Registrar,
     RegistrationContext, RunModCommandEvent, ServerHost, ServerTickEvent, ServerTickPhase, Text,
@@ -49,33 +54,24 @@ static RUNTIME: OnceLock<Arc<Mutex<LuauRuntime>>> = OnceLock::new();
 static INSPECT_ENTITY_CB: OnceLock<fn(u32, String)> = OnceLock::new();
 static PANEL_OP_CB: OnceLock<fn(String)> = OnceLock::new();
 
-/// Registers a host-provided callback receiving JSON-serialized `PanelOp` payloads.
+/// Registers the client's callback receiving the JSON-serialized `PanelOp`s the server sends.
 pub fn set_panel_op_handler(cb: fn(String)) {
     let _ = PANEL_OP_CB.set(cb);
 }
 
-/// Forwards a JSON-serialized `PanelOp` to the registered host UI handler, if any.
-pub fn emit_panel_op_json(json: String) {
-    if let Some(cb) = PANEL_OP_CB.get() {
-        cb(json);
-    }
+/// Takes a JSON-serialized `PanelAction` from this client's UI, to be sent to the scripts on
+/// the server with the next client tick.
+pub fn dispatch_panel_action_json(json: &str) {
+    ui_net::queue_action(json);
 }
 
-/// Dispatches a JSON-serialized `PanelAction` from the host UI into registered Luau listeners.
-pub fn dispatch_panel_action_json(json: &str) {
-    let Ok(rt) = runtime() else {
-        return;
-    };
-    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(json) else {
-        return;
-    };
-    let panel_id = parsed.get("panel_id").and_then(|v| v.as_str()).unwrap_or("").to_owned();
-    let Ok(rt) = rt.try_lock() else {
-        return;
-    };
-    let actions = rt.dispatch_panel_action(&panel_id, &parsed);
-    drop(rt);
-    let _ = actions;
+/// Reads a font or image that a script named, such as `assets/my_mod/font/terminal.ttf`,
+/// from that mod's own package.
+pub fn read_package_asset(path: &str) -> Option<Vec<u8>> {
+    let mod_id = path.strip_prefix("assets/")?.split('/').next()?;
+    let packages = package_store().lock().unwrap_or_else(|e| e.into_inner());
+    let package = packages.iter().find(|p| p.mod_id == mod_id)?;
+    scripts::read_package_file(&package.path, path)
 }
 
 /// Registers a host-provided callback allowing scripts (e.g. dev sticks) to open an entity inspector.
@@ -87,12 +83,9 @@ std::thread_local! {
     static INSPECT_FIRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Forwards an entity inspection request to the registered host callback, if any.
-pub fn request_inspect_entity(id: u32, label: String) {
-    if let Some(cb) = INSPECT_ENTITY_CB.get() {
-        INSPECT_FIRED.with(|f| f.set(true));
-        cb(id, label);
-    }
+/// Notes that the running callback opened an inspector, so an interaction counts as handled.
+pub(crate) fn note_inspect() {
+    INSPECT_FIRED.with(|f| f.set(true));
 }
 
 fn package_store() -> &'static Mutex<Vec<ScriptPackage>> {
@@ -119,11 +112,12 @@ pub fn runtime() -> Result<Arc<Mutex<LuauRuntime>>, String> {
     Ok(RUNTIME.get().cloned().unwrap_or(rt))
 }
 
-/// Triggers a hot-reload of bundled mod scripts while preserving entity NBT state.
-pub fn reload() -> Result<u64, String> {
+/// Reloads every mod's scripts, one mod's, or one of its script sets, while preserving entity
+/// NBT state.
+pub fn reload(mod_id: Option<&str>, set: Option<&str>) -> Result<ReloadReport, String> {
     let rt = runtime()?;
     let mut guard = rt.lock().unwrap_or_else(|e| e.into_inner());
-    guard.reload()
+    guard.reload(mod_id, set)
 }
 
 /// Returns the `ModEntry` installed by `horizon-mod-host`.
@@ -179,6 +173,8 @@ impl EntityPart for LuauEntityPart {
         };
         let (mod_id, func_opt, updated) = {
             let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            let now = event.entity.level(host).and_then(|level| level.game_time(host));
+            rt.bridge().lock().unwrap_or_else(|e| e.into_inner()).scheduler.catch_up(now);
             if let Some(init) = initial {
                 let mut bridge = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
                 bridge.social.restore(entity_id, &init);
@@ -259,6 +255,46 @@ impl EntityPartState for LuauEntityPart {
     const DATA: &'static AttachmentType<EntityAiState> = &AI_STATE_ATTACHMENT;
 }
 
+/// The `<mod> [set]` argument of `/scripts reload`. Completions come from the scripts as they
+/// are now, so mods and sets added by a reload are offered right away.
+struct ReloadTarget;
+
+impl CommandArgumentType for ReloadTarget {
+    fn kind(&self) -> CommandArgumentKind {
+        CommandArgumentKind::Greedy
+    }
+
+    fn parse(&self, input: &str) -> Result<String, CommandArgumentError> {
+        if input.split_whitespace().count() > 2 {
+            return Err(CommandArgumentError::new(Text::literal("Expected a mod and one of its script sets")));
+        }
+        Ok(input.trim().to_owned())
+    }
+
+    fn suggest(&self, _: Option<&CommandSender>, prefix: &str) -> Vec<CommandSuggestion> {
+        let Ok(rt) = runtime() else {
+            return Vec::new();
+        };
+        let targets = rt.lock().unwrap_or_else(|e| e.into_inner()).reload_targets();
+        complete_target(&targets, prefix)
+            .into_iter()
+            .map(|(start, word)| CommandSuggestion::new(word).replacing_from(start))
+            .collect()
+    }
+}
+
+/// The words that fit where `prefix` ends, and the byte each replaces from.
+fn complete_target(targets: &[(String, Vec<String>)], prefix: &str) -> Vec<(usize, String)> {
+    let (start, words) = match prefix.split_once(' ') {
+        None => (0, targets.iter().map(|(id, _)| id).collect::<Vec<_>>()),
+        Some((mod_id, _)) => {
+            let sets = targets.iter().filter(|(id, _)| id == mod_id).flat_map(|(_, sets)| sets);
+            (mod_id.len() + 1, sets.collect())
+        }
+    };
+    words.into_iter().filter(|w| w.starts_with(&prefix[start..])).map(|w| (start, w.clone())).collect()
+}
+
 /// Top-level `Hooks` implementation installed by `horizon-mod-host`.
 #[derive(Default)]
 pub struct FinalityLua;
@@ -266,6 +302,8 @@ pub struct FinalityLua;
 #[mod_api::horizon_mod]
 impl Hooks for FinalityLua {
     fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
+        r.register_command_argument("reload_target", ReloadTarget);
+        ui_net::register(r);
         let rt = match runtime() {
             Ok(rt) => rt,
             Err(err) => {
@@ -309,12 +347,12 @@ impl Hooks for FinalityLua {
         let mut players = Vec::new();
         let mut populations = Vec::new();
         for level in &levels {
-            let dim = level.dimension().id(host).unwrap_or_default();
-            let local = world_api::collect_players(host, *level, &dim);
+            let local = world_api::collect_players(host, *level);
             players.extend(local.iter().cloned());
             populations.push((*level, local, world_api::collect_all_entities(host, *level)));
         }
 
+        let mut commands_changed = false;
         let actions = {
             let mut rt = rt.lock().unwrap_or_else(|e| e.into_inner());
             {
@@ -329,14 +367,68 @@ impl Hooks for FinalityLua {
                 .unwrap_or_else(|| rt.bridge().lock().unwrap().scheduler.game_time().saturating_add(1));
             // Check unpacked dev mod folders for edits once per second (every 20 ticks).
             if tick % 20 == 0 {
-                if let Err(err) = rt.reload_if_changed() {
-                    log::warn!("[finality_lua] hot-reload skipped: {err}");
+                match rt.reload_if_changed() {
+                    Ok(report) => {
+                        if !report.reloaded.is_empty() {
+                            log::info!("[finality_lua] scripts changed; reloaded {}", report.reloaded.join(", "));
+                        }
+                        for err in report.errors {
+                            log::warn!("[finality_lua] hot-reload: {err}");
+                        }
+                        commands_changed = report.commands_changed;
+                    }
+                    Err(err) => log::warn!("[finality_lua] hot-reload skipped: {err}"),
                 }
             }
             rt.tick_scheduler(Some(tick))
         };
+        if commands_changed {
+            host.commands().refresh_commands();
+        }
         flush_actions(host, actions);
         flush_dirty_states(host, &rt);
+        ui_net::flush(host, &rt);
+    }
+
+    fn player_logged_in(&self, host: &mut dyn ServerHost, event: &mut mod_api::PlayerLoggedInEvent<'_>) {
+        let (Some(player), Ok(rt)) = (host.player(event.player), runtime()) else {
+            return;
+        };
+        let snap = world_api::snapshot_player(host, player);
+        let actions = {
+            let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+            rt.bridge().lock().unwrap_or_else(|e| e.into_inner()).ui.join(&snap.uuid, &snap.name);
+            match runtime::player_to_lua(rt.lua(), &snap) {
+                Ok(player) => rt.dispatch_event("player_join", None, player),
+                Err(_) => Vec::new(),
+            }
+        };
+        flush_actions(host, actions);
+        ui_net::flush(host, &rt);
+    }
+
+    fn player_leaving(&self, host: &mut dyn ServerHost, event: &mut mod_api::PlayerLeavingEvent<'_>) {
+        let (Some(player), Ok(rt)) = (host.player(event.player), runtime()) else {
+            return;
+        };
+        let snap = world_api::snapshot_player(host, player);
+        let actions = {
+            let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+            rt.bridge().lock().unwrap_or_else(|e| e.into_inner()).ui.leave(&snap.uuid);
+            match runtime::player_to_lua(rt.lua(), &snap) {
+                Ok(player) => rt.dispatch_event("player_leave", None, player),
+                Err(_) => Vec::new(),
+            }
+        };
+        flush_actions(host, actions);
+    }
+
+    fn client_tick_post(&self, host: &mut dyn mod_api::ClientHost, _: &mut mod_api::ClientTickPostEvent) {
+        ui_net::send_actions(host);
+    }
+
+    fn client_disconnecting(&self, _: &dyn mod_api::ClientHost, _: &mut mod_api::ClientDisconnectingEvent) {
+        ui_net::disconnected();
     }
 
     fn vanilla_game_event(
@@ -358,6 +450,7 @@ impl Hooks for FinalityLua {
             let rt = rt.lock().unwrap();
             let mut b = rt.bridge().lock().unwrap();
             b.social = Default::default();
+            b.ui.clear_players();
             b.entity_states.clear();
             b.dirty_states.clear();
             b.call_context = Default::default();
@@ -375,6 +468,8 @@ impl Hooks for FinalityLua {
     }
 
     fn register_commands(&self, _host: &mut dyn ServerHost, event: &mut RegisterCommandsEvent<'_>) {
+        event.commands.push(Command::op("scripts reload [what:finality_lua:reload_target]", 2));
+        // The command's old name; reloads every mod.
         event.commands.push(Command::op("ai_reload", 2));
         if let Ok(rt) = runtime() {
             let specs = rt.lock().unwrap_or_else(|e| e.into_inner()).command_specs();
@@ -389,18 +484,25 @@ impl Hooks for FinalityLua {
         host: &mut dyn ServerHost,
         event: &mut RunModCommandEvent<'_>,
     ) -> mod_api::Flow {
-        if event.command.literals == ["ai_reload"] {
-            match reload() {
-                Ok(generation) => {
-                    let _ = host
-                        .commands()
-                        .feedback(Text::literal(format!("Reloaded Luau AI scripts (gen {generation})")));
-                }
-                Err(err) => {
-                    let _ = host
-                        .commands()
-                        .failure(Text::literal(format!("Luau reload failed: {err}")));
-                }
+        if event.command.literals == ["scripts", "reload"] || event.command.literals == ["ai_reload"] {
+            let what = event.command.arguments.iter().find_map(|arg| match &arg.value {
+                mod_api::CommandArgumentValue::Custom { value, .. } => Some(value.as_str()),
+                _ => None,
+            });
+            let mut words = what.unwrap_or_default().split_whitespace();
+            let report = reload(words.next(), words.next()).unwrap_or_else(|err| ReloadReport {
+                errors: vec![err],
+                ..Default::default()
+            });
+            if !report.reloaded.is_empty() {
+                let text = format!("Reloaded scripts: {}", report.reloaded.join(", "));
+                let _ = host.commands().feedback(Text::literal(text));
+            }
+            for err in report.errors {
+                let _ = host.commands().failure(Text::literal(format!("Script reload: {err}")));
+            }
+            if report.commands_changed {
+                host.commands().refresh_commands();
             }
             return mod_api::Flow::Cancel;
         }
@@ -410,7 +512,7 @@ impl Hooks for FinalityLua {
         let (matched, feedback, actions) = {
             let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
             let player_tbl = host.players().acting_player().and_then(|p| {
-                let snap = world_api::snapshot_player(host, p, "");
+                let snap = world_api::snapshot_player(host, p);
                 runtime::player_to_lua(rt.lua(), &snap).ok()
             });
             rt.dispatch_command(event.command, player_tbl)
@@ -419,6 +521,7 @@ impl Hooks for FinalityLua {
             let _ = host.commands().feedback(Text::literal(line));
         }
         flush_actions(host, actions);
+        ui_net::flush(host, &rt);
         if matched {
             mod_api::Flow::Cancel
         } else {
@@ -601,7 +704,7 @@ impl Hooks for FinalityLua {
                         .players()
                         .acting_player()
                         .and_then(|p| {
-                            let snap = world_api::snapshot_player(server, p, event.dimension);
+                            let snap = world_api::snapshot_player(server, p);
                             runtime::player_to_lua(lua, &snap).ok()
                         })
                         .map(mlua::Value::Table)
@@ -625,7 +728,7 @@ impl Hooks for FinalityLua {
                         .players()
                         .acting_player()
                         .and_then(|p| {
-                            let snap = world_api::snapshot_player(server, p, event.dimension);
+                            let snap = world_api::snapshot_player(server, p);
                             runtime::player_to_lua(lua, &snap).ok()
                         })
                         .map(mlua::Value::Table)
@@ -657,7 +760,10 @@ impl Hooks for FinalityLua {
         let actions = {
             let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
             let lua = rt.lua();
-            let snap = world_api::snapshot_player(server, event.player, "");
+            // Goals only run every other tick, so they may not have moved the clock on yet.
+            let now = event.player.level(server).and_then(|level| level.game_time(server));
+            rt.bridge().lock().unwrap_or_else(|e| e.into_inner()).scheduler.catch_up(now);
+            let snap = world_api::snapshot_player(server, event.player);
             if let Ok(p_tbl) = runtime::player_to_lua(lua, &snap) {
                 rt.dispatch_event("player_tick", None, p_tbl)
             } else {
@@ -692,7 +798,7 @@ impl Hooks for FinalityLua {
                     .players()
                     .acting_player()
                     .and_then(|p| {
-                        let snap = world_api::snapshot_player(server, p, "");
+                        let snap = world_api::snapshot_player(server, p);
                         runtime::player_to_lua(lua, &snap).ok()
                     })
                     .map(mlua::Value::Table)
@@ -740,7 +846,10 @@ fn flush_actions(host: &mut dyn ServerHost, actions: Vec<PendingAction>) {
                 kind,
                 pos,
             } => {
-                let _ = host.summon(&dimension, &kind, pos, Default::default());
+                // `ServerHost::summon` only reaches the level being ticked. The `{}` keeps the
+                // mob as given, without random equipment or age.
+                let [x, y, z] = pos;
+                let _ = host.commands().run_command(&format!("execute in {dimension} run summon {kind} {x} {y} {z} {{}}"));
             }
             PendingAction::GiveItems {
                 player,
@@ -785,5 +894,19 @@ fn flush_dirty_states(host: &mut dyn ServerHost, rt: &Arc<Mutex<LuauRuntime>>) {
         let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
         let mut b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
         b.dirty_states.extend(retry);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reload_completes_mods_then_their_sets() {
+        let targets = [("alpha".to_owned(), vec!["ai".to_owned(), "panels".to_owned()]), ("beta".to_owned(), vec![])];
+        assert_eq!(complete_target(&targets, "a"), [(0, "alpha".to_owned())]);
+        assert_eq!(complete_target(&targets, "alpha "), [(6, "ai".to_owned()), (6, "panels".to_owned())]);
+        assert_eq!(complete_target(&targets, "alpha p"), [(6, "panels".to_owned())]);
+        assert!(complete_target(&targets, "beta ").is_empty());
     }
 }

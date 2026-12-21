@@ -23,14 +23,14 @@ Keep this table up to date whenever a Finality change edits a file outside `crat
 | File | Why it is modified |
 | --- | --- |
 | `Cargo.toml` | Adds `finality-lua`, `finality-ui`, and `finality-nav` as workspace members |
-| `Cargo.lock` | Lockfile entries for `finality-nav`, `finality-lua` (`mlua`, `luau0-src`, `zip`) and `finality-ui` (`egui`, `egui-winit`, etc.) |
+| `Cargo.lock` | Lockfile entries for `finality-nav`, `finality-lua` (`mlua`, `luau0-src`, `zip`, `flate2`) and `finality-ui` (`egui`, `egui-winit`, etc.) |
 | `crates/horizon-client-lib/Cargo.toml` | Adds `finality-nav` for bounded reachability |
 | `crates/horizon-client/src/mobs/path.rs` | Shares native neighbor evaluation between A* and reachability; includes 26.3 terrain test |
 | `crates/horizon-client/src/mobs/nav.rs` | Constructs a read-only finder using the current mob's movement profile |
 | `crates/horizon-client/src/game/modding/native_goal_ticks/mod.rs` | Forwards area reads, bounded cover probes and authoritative rotation pose to goals |
 | `crates/horizon-mod-vocab/src/entity/goals.rs` | Adds Finality goal-backend reads for reachability, cover and authoritative rotation pose |
 | `crates/horizon-mod-host/Cargo.toml` | Adds `finality-lua` dependency |
-| `crates/horizon-mod-host/src/lib.rs` | Re-exports `set_inspect_entity_handler`, `set_panel_op_handler`, and `dispatch_panel_action_json` to bridge scripts to the UI without coupling the crates |
+| `crates/horizon-mod-host/src/lib.rs` | Re-exports `set_inspect_entity_handler`, `set_panel_op_handler`, `dispatch_panel_action_json`, and `read_package_asset` to bridge scripts to the UI without coupling the crates |
 | `crates/horizon-mod-host/src/loading.rs` | Registers `finality_lua` as a built-in mod and calls `finality_lua::register_packages(...)` |
 | `crates/horizon-mod-package/src/content.rs` | Adds `horizon:mob`, `horizon:flying_mob`, `horizon:swimming_mob`, and `minecraft:dolphin` to `ENTITY_TEMPLATES` / `LIVING_TEMPLATES` |
 | `crates/horizon-mod-package/src/content/entity_type.rs` | Adds `blank_ai: bool`, `backing_template()`, and `is_blank_ai()` |
@@ -44,7 +44,7 @@ Keep this table up to date whenever a Finality change edits a file outside `crat
 | `crates/horizon-client/src/game/modding/native_goal_ticks/finality_navigation_bench.rs` | Opt-in group navigation and 100/500-mob cover-query benchmarks in the integrated server fixture |
 | `crates/horizon-client/src/game/modding/native_goal_ticks/finality_social_tests.rs` | Integrated server tests and timing of 100 Luau goals with populated social snapshots and line-of-sight rays |
 | `crates/horizon-client/assets/horizon/lang/en_us.json` | Adds translation string for `key.finality.ui_focus` |
-| `crates/horizon-client/src/lib.rs` | Exposes `request_inspect_entity`, `push_panel_op_json`, `set_panel_action_handler`, and `emit_panel_action_json` forwarding into `finality-ui` |
+| `crates/horizon-client/src/lib.rs` | Exposes `request_inspect_entity`, `push_panel_op_json`, `set_panel_action_handler`, `set_ui_asset_loader`, and `emit_panel_action_json` forwarding into `finality-ui` |
 | `crates/horizon-client/src/game.rs` | Adds `finality_ui` field, window-event intercept, and `render_with_overlay` call |
 | `crates/horizon-client/src/game/interface/chat.rs` | Dispatches client-side `/inspect` command |
 | `crates/horizon-client/src/game/interface/player_hooks.rs` | Registers `key.finality.ui_focus` (default `F8`, category `misc`) via `horizon_hooks::actions::register` |
@@ -58,7 +58,7 @@ Keep this table up to date whenever a Finality change edits a file outside `crat
 | `crates/horizon-client/src/mod_content/entity_sounds_tests.rs` | Adds `blank_ai: false` to two existing struct literals |
 | `crates/horizon-client/src/mobs.rs` | Tracks `BLANK_AI_TYPES` side table and clears `mob.ai.goals` / `mob.ai.targets` before `part_goals::attach` |
 | `crates/horizon-client/src/game/modding/mods/mod.rs` | Passes `t.backing_template().to_owned()` to `tracking::register_templates` |
-| `crates/horizon-game/src/lib.rs` | Registers `request_inspect_entity` and JSON panel bridges between `horizon_client` and `horizon_mod_host` |
+| `crates/horizon-game/src/lib.rs` | Registers `request_inspect_entity`, the JSON panel bridges and the UI asset loader between `horizon_client` and `horizon_mod_host` |
 | `launcher/src/backend.rs` | `self_update_allowed()` also honours the compile-time `FINALITY_NO_SELF_UPDATE`, so Finality launchers never replace themselves with upstream's |
 | `launcher/src/build_import.rs` | `label()` shows Finality imports as `Finality · <date>`; adds `is_finality()` |
 | `launcher/src/developer_offline.rs` | `enabled()` also treats imported Finality builds as offline single-player (no sign-in); `FINALITY_ONLINE` opts out |

@@ -4,8 +4,9 @@
 use mod_api::{Command, CommandArgumentValue, CommandInvocation};
 
 /// One parsed `M:command(spec, perm_level, handler)` registration.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommandSpec {
+    /// The unit (see `reload.rs`) that registered it.
     pub mod_id: String,
     pub usage: String,
     pub literals: Vec<String>,

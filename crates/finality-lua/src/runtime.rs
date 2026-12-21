@@ -1,14 +1,17 @@
 //! Sandboxed Luau VM (`mlua` with `luau` + `vendored` + `serialize`), shared `package.loaded`
-//! caching, `@alias` module resolution, native Luau `vector` helpers, and hot-reload.
+//! caching, `@alias` module resolution and native Luau `vector` helpers. See `reload.rs` for
+//! reloading.
 
 use crate::commands::CommandSpec;
 use crate::scheduler::{PendingAction, Scheduler};
-use crate::scripts::{ScriptBundle, ScriptPackage, load_bundle};
+use crate::reload::{ScriptSet, mod_of, unit_of, validate_set};
+use crate::scripts::{LoadedScript, ScriptBundle, ScriptPackage, load_bundle};
 use crate::state::EntityAiState;
+use crate::ui_players::UiPlayers;
 use crate::world_api::{EmptyWorldView, NearbyEntitySnapshot, PlayerSnapshot, WorldView};
-use mlua::{Function, Lua, RegistryKey, Table, Value, Vector};
+use mlua::{FromLua, Function, Lua, RegistryKey, Table, Value, Vector};
 use mod_api::GoalFlags;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 /// One goal registered by `E:goals({ { priority, goal_def }, ... })`.
@@ -23,6 +26,8 @@ pub struct RegisteredGoal {
 #[derive(Default)]
 pub struct EntityScriptDef {
     pub mod_id: String,
+    /// Every unit (see `reload.rs`) that registered something for this type.
+    pub scripted_by: BTreeSet<String>,
     pub kind: String,
     pub goals: Vec<RegisteredGoal>,
     pub on_spawned: Option<RegistryKey>,
@@ -53,6 +58,8 @@ pub struct AiRegistry {
     pub commands: Vec<RegisteredCommand>,
     pub events: HashMap<String, Vec<EventListener>>,
     pub panel_listeners: HashMap<String, Vec<(String, RegistryKey)>>,
+    /// Windows declared through `horizon.ui` and the unit whose scripts hold their handle.
+    pub ui_windows: HashMap<String, String>,
 }
 
 impl AiRegistry {
@@ -64,6 +71,7 @@ impl AiRegistry {
 /// Active per-call world snapshot installed temporarily while invoking Luau callbacks.
 pub struct CallContext {
     pub world: Box<dyn WorldView + Send>,
+    /// The unit (see `reload.rs`) whose code is running; it owns whatever that code registers.
     pub mod_id: String,
     pub feedback: Vec<String>,
 }
@@ -84,7 +92,13 @@ pub struct SharedBridge {
     pub scheduler: Scheduler,
     pub registry: AiRegistry,
     pub call_context: CallContext,
-    pub last_fingerprint: u64,
+    pub bundle: ScriptBundle,
+    /// Script sets mods declared, in order.
+    pub sets: Vec<ScriptSet>,
+    /// For each unit, the other units that `require`d one of its modules.
+    pub required_by: BTreeMap<String, BTreeSet<String>>,
+    /// Units whose scripts raised an error while loading, and the error.
+    pub failed: BTreeMap<String, String>,
     pub last_error: Option<String>,
     /// Per-entity live cache (UUID or entity id -> `EntityAiState`) for headless tests
     /// and fallback lookups outside `EntityPartState` edit scopes.
@@ -92,6 +106,8 @@ pub struct SharedBridge {
     /// Latest log lines emitted via `horizon.log(...)` (useful for tests & diagnostics).
     pub logs: Vec<String>,
     pub(crate) social: crate::social::SocialWorld,
+    /// Panels and windows of the players on this server.
+    pub ui: UiPlayers,
     /// Entity IDs whose `EntityAiState` changed in memory and need committing to NBT.
     pub dirty_states: HashSet<u32>,
 }
@@ -100,8 +116,21 @@ pub struct SharedBridge {
 pub struct LuauRuntime {
     lua: Lua,
     bridge: Arc<Mutex<SharedBridge>>,
-    packages: Vec<ScriptPackage>,
-    bundle: ScriptBundle,
+    pub(crate) packages: Vec<ScriptPackage>,
+    pub(crate) modules: ModuleCache,
+    /// The scripts on disk when they were last tried.
+    pub(crate) seen: ScriptBundle,
+}
+
+/// The modules scripts have loaded, and what they run in.
+#[derive(Clone)]
+pub(crate) struct ModuleCache {
+    /// `package.loaded`: module values by `<mod_id>:<module>`.
+    pub loaded: Table,
+    /// Global variables of each mod, by mod id.
+    pub envs: Table,
+    /// The API every mod sees; read-only once the sandbox is on.
+    globals: Table,
 }
 
 // `mlua::Lua` is `Send` (without `send` feature it is !Send, so wrap carefully).
@@ -115,19 +144,25 @@ impl LuauRuntime {
     pub fn new(packages: Vec<ScriptPackage>) -> Result<Self, String> {
         let lua = Lua::new();
 
-        let bridge = Arc::new(Mutex::new(SharedBridge::default()));
         let bundle = load_bundle(&packages)?;
-        bridge.lock().unwrap().last_fingerprint = bundle.fingerprint;
-
-        let runtime = Self {
-            lua,
-            bridge,
-            packages,
-            bundle,
+        let order = bundle.package_order.clone();
+        let seen = bundle.clone();
+        let bridge = Arc::new(Mutex::new(SharedBridge { bundle, ..Default::default() }));
+        let modules = ModuleCache {
+            loaded: lua.create_table().map_err(|e| e.to_string())?,
+            envs: lua.create_table().map_err(|e| e.to_string())?,
+            globals: lua.globals(),
         };
+
+        let runtime = Self { lua, bridge, packages, modules, seen };
         runtime.install_globals()?;
         runtime.lua.sandbox(true).map_err(|e| format!("luau sandbox: {e}"))?;
-        runtime.run_entries()?;
+        for mod_id in order {
+            // A broken mod stops only itself; a reload picks it up once it is fixed.
+            if let Err(err) = runtime.run_entry(&mod_id) {
+                log::error!("[finality_lua] {err}");
+            }
+        }
         Ok(runtime)
     }
 
@@ -158,85 +193,16 @@ impl LuauRuntime {
             .collect()
     }
 
-    pub fn bundle_fingerprint(&self) -> u64 {
-        self.bundle.fingerprint
-    }
-
-    /// Re-reads bundled scripts from disk; returns `Ok(true)` if scripts changed and reloaded.
-    pub fn reload_if_changed(&mut self) -> Result<bool, String> {
-        let next = load_bundle(&self.packages)?;
-        if next.fingerprint == self.bundle.fingerprint {
-            return Ok(false);
-        }
-        self.reload_with_bundle(next)?;
-        Ok(true)
-    }
-
-    /// Force-reloads all bundled scripts from disk while preserving every entity's saved state.
-    pub fn reload(&mut self) -> Result<u64, String> {
-        let next = load_bundle(&self.packages)?;
-        self.reload_with_bundle(next)
-    }
-
-    fn reload_with_bundle(&mut self, next: ScriptBundle) -> Result<u64, String> {
-        // Clear pending timers and old registry keys so stale closures cannot linger.
-        {
-            let mut bridge = self.bridge.lock().unwrap();
-            bridge.scheduler.clear_tasks(&self.lua);
-            let old = std::mem::take(&mut bridge.registry);
-            let next_gen = old.generation + 1;
-            self.release_registry_keys(old);
-            bridge.registry.generation = next_gen;
-            bridge.last_fingerprint = next.fingerprint;
-            bridge.last_error = None;
-        }
-        self.bundle = next;
-        // Briefly unlock globals to reinstall fresh package.loaded/API tables, then re-sandbox.
-        self.lua.sandbox(false).map_err(|e| format!("luau unsandbox: {e}"))?;
-        self.install_globals()?;
-        self.lua.sandbox(true).map_err(|e| format!("luau sandbox: {e}"))?;
-        self.run_entries()?;
-        Ok(self.generation())
-    }
-
-    fn release_registry_keys(&self, old: AiRegistry) {
-        for (_, def) in old.entities {
-            for g in def.goals {
-                let _ = self.lua.remove_registry_value(g.definition);
-            }
-            for k in [
-                def.on_spawned,
-                def.on_tick,
-                def.on_hurt,
-                def.on_interact,
-                def.on_death,
-            ]
-            .into_iter()
-            .flatten()
-            {
-                let _ = self.lua.remove_registry_value(k);
-            }
-        }
-        for cmd in old.commands {
-            let _ = self.lua.remove_registry_value(cmd.handler);
-        }
-        for (_, listeners) in old.events {
-            for listener in listeners {
-                let _ = self.lua.remove_registry_value(listener.callback);
-            }
-        }
-    }
-
     fn install_globals(&self) -> Result<(), String> {
         let lua = &self.lua;
-        let globals = lua.globals();
+        let globals = &self.modules.globals;
 
         // Remove `loadstring` (and `dofile`/`loadfile` if present) before locking the sandbox.
         globals.raw_set("loadstring", Value::Nil).map_err(|e| e.to_string())?;
         globals.raw_set("dofile", Value::Nil).map_err(|e| e.to_string())?;
         globals.raw_set("loadfile", Value::Nil).map_err(|e| e.to_string())?;
 
-        let package_loaded = lua.create_table().map_err(|e| e.to_string())?;
+        let package_loaded = self.modules.loaded.clone();
         let modkit_table = self.build_modkit_table().map_err(|e| e.to_string())?;
         package_loaded
             .raw_set("@modkit", modkit_table.clone())
@@ -246,45 +212,27 @@ impl LuauRuntime {
             .map_err(|e| e.to_string())?;
 
         // Build custom `require` with single shared `package.loaded` cache + `@alias` lookup.
-        let bundle_arc = Arc::new(self.bundle.clone());
-        let loaded_for_req = package_loaded.clone();
+        let modules = self.modules.clone();
         let bridge_for_req = self.bridge.clone();
         let require_fn = lua
             .create_function(move |lua, raw_name: String| {
-                let current_mod = Some(bridge_for_req.lock().unwrap().call_context.mod_id.clone());
                 if raw_name == "@modkit" || raw_name == "modkit" {
-                    return loaded_for_req.get::<Value>("@modkit");
+                    return modules.loaded.get::<Value>("@modkit");
                 }
-                let script = bundle_arc
-                    .resolve(current_mod.as_deref(), &raw_name)
-                    .ok_or_else(|| {
-                        mlua::Error::runtime(format!("module {raw_name:?} not found in scripts/"))
-                    })?
-                    .clone();
-                let cache_key = format!("{}:{}", script.mod_id, script.module_name);
-                if let Ok(cached) = loaded_for_req.get::<Value>(cache_key.as_str()) {
-                    if !matches!(cached, Value::Nil) {
-                        return Ok(cached);
-                    }
-                }
-                // Cycle guard before execution.
-                let prev_mod = {
+                let script = {
                     let mut b = bridge_for_req.lock().unwrap();
-                    std::mem::replace(&mut b.call_context.mod_id, script.mod_id.clone())
+                    let current = b.call_context.mod_id.clone();
+                    let script = b.bundle.resolve(Some(mod_of(&current)), &raw_name).cloned();
+                    let script = script.ok_or_else(|| {
+                        mlua::Error::runtime(format!("module {raw_name:?} not found in scripts/"))
+                    })?;
+                    let unit = unit_of(&b.sets, &script);
+                    if unit != current {
+                        b.required_by.entry(unit).or_default().insert(current);
+                    }
+                    script
                 };
-                let chunk = lua
-                    .load(&script.source)
-                    .set_name(format!("@{}/{}", script.mod_id, script.archive_path));
-                let result = chunk.eval::<Value>();
-                bridge_for_req.lock().unwrap().call_context.mod_id = prev_mod;
-                let value = result?;
-                let stored = if matches!(value, Value::Nil) {
-                    Value::Boolean(true)
-                } else {
-                    value
-                };
-                loaded_for_req.raw_set(cache_key.as_str(), stored.clone())?;
-                Ok(stored)
+                modules.require(lua, &bridge_for_req, &script)
             })
             .map_err(|e| e.to_string())?;
 
@@ -317,28 +265,20 @@ impl LuauRuntime {
 
         // modkit.mod(mod_id) -> mod handle
         let bridge_for_mod = self.bridge.clone();
+        let modules_for_mod = self.modules.clone();
         modkit.set(
             "mod",
             lua.create_function(move |lua, mod_id: String| {
                 let handle = lua.create_table()?;
-                handle.set("id", mod_id.clone())?;
+                handle.set("id", mod_id)?;
 
                 // M:entity(kind) -> entity builder
                 let b_ent = bridge_for_mod.clone();
-                let m_id_ent = mod_id.clone();
                 handle.set(
                     "entity",
                     lua.create_function(move |lua, (_self, kind): (Table, String)| {
                         {
-                            let mut b = b_ent.lock().unwrap();
-                            b.registry
-                                .entities
-                                .entry(kind.clone())
-                                .or_insert_with(|| EntityScriptDef {
-                                    mod_id: m_id_ent.clone(),
-                                    kind: kind.clone(),
-                                    ..Default::default()
-                                });
+                            b_ent.lock().unwrap().entity_def(&kind);
                         }
                         let e_tbl = lua.create_table()?;
                         e_tbl.set("kind", kind.clone())?;
@@ -368,7 +308,7 @@ impl LuauRuntime {
                                     });
                                 }
                                 let mut b = b_g.lock().unwrap();
-                                let ent = b.registry.entities.entry(k_g.clone()).or_default();
+                                let ent = b.entity_def(&k_g);
                                 for old in ent.goals.drain(..) {
                                     let _ = lua.remove_registry_value(old.definition);
                                 }
@@ -388,8 +328,7 @@ impl LuauRuntime {
                                         move |lua, (_self, cb): (Table, Function)| {
                                             let key = lua.create_registry_value(cb)?;
                                             let mut b = b_cb.lock().unwrap();
-                                            let ent =
-                                                b.registry.entities.entry(k_cb.clone()).or_default();
+                                            let ent = b.entity_def(&k_cb);
                                             if let Some(old) = ent.$field.replace(key) {
                                                 let _ = lua.remove_registry_value(old);
                                             }
@@ -411,7 +350,6 @@ impl LuauRuntime {
 
                 // M:command(spec, perm_level, handler)
                 let b_cmd = bridge_for_mod.clone();
-                let m_id_cmd = mod_id.clone();
                 handle.set(
                     "command",
                     lua.create_function(
@@ -422,7 +360,8 @@ impl LuauRuntime {
                             u8,
                             Function,
                         )| {
-                            let spec = CommandSpec::parse(&m_id_cmd, &spec_str, perm_level)
+                            let unit = b_cmd.lock().unwrap().call_context.mod_id.clone();
+                            let spec = CommandSpec::parse(&unit, &spec_str, perm_level)
                                 .map_err(mlua::Error::runtime)?;
                             let key = lua.create_registry_value(handler)?;
                             b_cmd.lock().unwrap().registry.commands.push(
@@ -434,6 +373,32 @@ impl LuauRuntime {
                             Ok(())
                         },
                     )?,
+                )?;
+
+                // M:script_set(name, modules)
+                let b_set = bridge_for_mod.clone();
+                let modules = modules_for_mod.clone();
+                handle.set(
+                    "script_set",
+                    lua.create_function(move |lua, (_self, name, list): (Table, String, Value)| {
+                        let names = match list {
+                            Value::Table(list) => list.sequence_values().collect::<mlua::Result<Vec<String>>>()?,
+                            one => vec![String::from_lua(one, lua)?],
+                        };
+                        let set = {
+                            let mut b = b_set.lock().unwrap();
+                            let unit = b.call_context.mod_id.clone();
+                            if mod_of(&unit) != unit {
+                                return Err(mlua::Error::runtime("a script set can't declare another; declare it from init"));
+                            }
+                            let set = ScriptSet { mod_id: unit, name, modules: names };
+                            validate_set(&set, &b, |key| modules.is_loaded(key)).map_err(mlua::Error::runtime)?;
+                            b.sets.push(set.clone());
+                            set
+                        };
+                        modules.run_set(lua, &b_set, &set);
+                        Ok(())
+                    })?,
                 )?;
 
                 Ok(handle)
@@ -670,8 +635,10 @@ impl LuauRuntime {
             lua.create_function(
                 move |_, (dim, kind, a, b, c): (String, String, Value, Option<f64>, Option<f64>)| {
                     let pos = if let (Some(y), Some(z)) = (b, c) {
+                        // `as_f64` alone refuses whole numbers.
                         let x = a
                             .as_f64()
+                            .or_else(|| a.as_i64().map(|x| x as f64))
                             .ok_or_else(|| mlua::Error::runtime("expected number for x coordinate"))?;
                         [x, y, z]
                     } else {
@@ -732,52 +699,36 @@ impl LuauRuntime {
         )?;
 
         let panel_tbl = lua.create_table()?;
+        let bridge = self.bridge.clone();
         panel_tbl.set(
             "set",
-            lua.create_function(|lua, spec: Value| {
-                let json_val = crate::state::lua_value_to_json(&spec).ok_or_else(|| mlua::Error::runtime("horizon.panel.set expects serializable values"))?;
-                let mut obj = match json_val {
-                    serde_json::Value::Object(m) => m,
-                    _ => return Err(mlua::Error::runtime("horizon.panel.set expects a table")),
+            lua.create_function(move |_, (spec, player): (Value, Value)| {
+                let json = crate::state::lua_value_to_json(&spec)
+                    .ok_or_else(|| mlua::Error::runtime("horizon.panel.set expects serializable values"))?;
+                let serde_json::Value::Object(mut op) = json else {
+                    return Err(mlua::Error::runtime("horizon.panel.set expects a table"));
                 };
-                obj.insert("op".to_owned(), serde_json::Value::String("upsert".to_owned()));
-                let _ = lua;
-                crate::emit_panel_op_json(serde_json::Value::Object(obj).to_string());
-                Ok(())
+                op.iter_mut().for_each(|(key, value)| empty_tables_are_lists(key, value));
+                op.insert("op".to_owned(), "upsert".into());
+                emit_ui(&bridge, op.into(), &player)
             })?,
         )?;
-        panel_tbl.set(
-            "open",
-            lua.create_function(|_, id: String| {
-                let payload = serde_json::json!({ "op": "set_open", "id": id, "open": true });
-                crate::emit_panel_op_json(payload.to_string());
-                Ok(())
-            })?,
-        )?;
-        panel_tbl.set(
-            "close",
-            lua.create_function(|_, id: String| {
-                let payload = serde_json::json!({ "op": "set_open", "id": id, "open": false });
-                crate::emit_panel_op_json(payload.to_string());
-                Ok(())
-            })?,
-        )?;
-        panel_tbl.set(
-            "toggle",
-            lua.create_function(|_, id: String| {
-                let payload = serde_json::json!({ "op": "toggle", "id": id });
-                crate::emit_panel_op_json(payload.to_string());
-                Ok(())
-            })?,
-        )?;
-        panel_tbl.set(
-            "remove",
-            lua.create_function(|_, id: String| {
-                let payload = serde_json::json!({ "op": "remove", "id": id });
-                crate::emit_panel_op_json(payload.to_string());
-                Ok(())
-            })?,
-        )?;
+        for (name, op) in [
+            ("open", serde_json::json!({ "op": "set_open", "open": true })),
+            ("close", serde_json::json!({ "op": "set_open", "open": false })),
+            ("toggle", serde_json::json!({ "op": "toggle" })),
+            ("remove", serde_json::json!({ "op": "remove" })),
+        ] {
+            let bridge = self.bridge.clone();
+            panel_tbl.set(
+                name,
+                lua.create_function(move |_, (id, player): (String, Value)| {
+                    let mut op = op.clone();
+                    op["id"] = id.into();
+                    emit_ui(&bridge, op, &player)
+                })?,
+            )?;
+        }
         let b_panel = self.bridge.clone();
         panel_tbl.set(
             "on_action",
@@ -793,12 +744,16 @@ impl LuauRuntime {
                 Ok(())
             })?,
         )?;
+        h.set("ui", self.build_ui_table()?)?;
         h.set("panel", panel_tbl)?;
+        let b_inspect = self.bridge.clone();
         h.set(
             "inspect_entity",
-            lua.create_function(|_, (id, label): (u32, Option<String>)| {
-                crate::request_inspect_entity(id, label.unwrap_or_else(|| "entity".to_owned()));
-                Ok(())
+            lua.create_function(move |_, (id, label, player): (u32, Option<String>, Value)| {
+                crate::note_inspect();
+                let label = label.unwrap_or_else(|| "entity".to_owned());
+                let op = serde_json::json!({ "op": "inspect_entity", "id": id, "label": label });
+                emit_ui(&b_inspect, op, &player)
             })?,
         )?;
         let b_log = self.bridge.clone();
@@ -814,29 +769,19 @@ impl LuauRuntime {
         Ok(h)
     }
 
-    fn run_entries(&self) -> Result<(), String> {
-        let entries = self.bundle.entries.clone();
-        for (mod_id, key) in entries {
-            let Some(script) = self.bundle.modules.get(&key) else {
-                continue;
-            };
-            let prev = {
-                let mut b = self.bridge.lock().unwrap();
-                std::mem::replace(&mut b.call_context.mod_id, mod_id.clone())
-            };
-            let res = self
-                .lua
-                .load(&script.source)
-                .set_name(format!("@{}/{}", mod_id, script.archive_path))
-                .exec();
-            self.bridge.lock().unwrap().call_context.mod_id = prev;
-            if let Err(err) = res {
-                let msg = format!("{mod_id}:{} failed to load: {err}", script.archive_path);
-                self.bridge.lock().unwrap().last_error = Some(msg.clone());
-                return Err(msg);
-            }
-        }
-        Ok(())
+    /// Runs a mod's `scripts/init.luau`, if it has one.
+    pub(crate) fn run_entry(&self, mod_id: &str) -> Result<(), String> {
+        let script = self.bridge.lock().unwrap().bundle.modules.get(&format!("{mod_id}:init")).cloned();
+        let Some(script) = script else {
+            return Ok(());
+        };
+        self.modules.run(&self.lua, &self.bridge, &script).map(drop).map_err(|err| {
+            let msg = format!("{mod_id}:{} failed to load: {err}", script.archive_path);
+            let mut b = self.bridge.lock().unwrap();
+            b.last_error = Some(msg.clone());
+            b.failed.insert(mod_id.to_owned(), msg.clone());
+            msg
+        })
     }
 
     /// Advances `game_time` by 1 (or sets it explicitly), runs all due `after()` tasks
@@ -924,8 +869,96 @@ impl LuauRuntime {
         (true, feedback, actions)
     }
 
-    /// Dispatches `horizon.on(event_name, ...)` listeners matching `filter`.
-    pub fn dispatch_panel_action(&self, panel_id: &str, payload: &serde_json::Value) -> Vec<PendingAction> {
+    /// Builds `horizon.ui` from `ui.luau`.
+    fn build_ui_table(&self) -> mlua::Result<Table> {
+        let bridge = self.bridge.clone();
+        let emit = self.lua.create_function(move |_, (op, player): (Value, Value)| {
+            let json = crate::state::lua_value_to_json(&op)
+                .ok_or_else(|| mlua::Error::runtime("horizon.ui expects serializable values"))?;
+            if let Some(id) = json.get("id").and_then(|id| id.as_str()).filter(|_| player.is_nil()) {
+                let mut b = bridge.lock().unwrap();
+                let owner = b.call_context.mod_id.clone();
+                let windows = &mut b.registry.ui_windows;
+                match json.get("op").and_then(|op| op.as_str()) {
+                    Some("upsert") => _ = windows.insert(id.to_owned(), owner),
+                    Some("remove") => _ = windows.remove(id),
+                    _ => {}
+                }
+            }
+            emit_ui(&bridge, json, &player)
+        })?;
+        // The players who have a window open.
+        let bridge = self.bridge.clone();
+        let viewers = self.lua.create_function(move |lua, id: String| {
+            let b = bridge.lock().unwrap();
+            let online = b.call_context.world.players();
+            let players = b.ui.viewers(&id).into_iter().map(|(uuid, name)| {
+                match online.iter().find(|p| p.uuid == uuid) {
+                    Some(player) => player_to_lua(lua, player),
+                    // Joined this very tick.
+                    None => lua.create_table_from([("uuid", uuid), ("name", name)]),
+                }
+            });
+            lua.create_sequence_from(players.collect::<mlua::Result<Vec<_>>>()?)
+        })?;
+        // One window per id: declaring it again replaces its listener too.
+        let bridge = self.bridge.clone();
+        let on_action = self.lua.create_function(move |lua, (id, cb): (String, Function)| {
+            let key = lua.create_registry_value(cb)?;
+            let mut b = bridge.lock().unwrap();
+            let mod_id = b.call_context.mod_id.clone();
+            let old = b.registry.panel_listeners.insert(id, vec![(mod_id, key)]);
+            drop(b);
+            for (_, key) in old.into_iter().flatten() {
+                lua.remove_registry_value(key)?;
+            }
+            Ok(())
+        })?;
+        let log = self.lua.create_function({
+            let bridge = self.bridge.clone();
+            move |_, text: String| {
+                log::warn!("[finality_lua] {text}");
+                bridge.lock().unwrap().last_error = Some(text);
+                Ok(())
+            }
+        })?;
+        self.lua
+            .load(include_str!("ui.luau"))
+            .set_name("=horizon.ui")
+            .call((emit, on_action, viewers, log))
+    }
+
+    /// Handles one `PanelAction` a player's client sent: checks that it is about a panel this
+    /// player has open, then runs the panel's listeners with `player` filled in. Game actions
+    /// they queue (`run_command`, `summon`, ...) stay queued for the caller.
+    pub fn dispatch_player_action(&self, player: &PlayerSnapshot, action: serde_json::Value) {
+        let text = |name: &str| action.get(name).and_then(|v| v.as_str());
+        let (Some(panel_id), Some(kind)) = (text("panel_id"), text("kind")) else {
+            return;
+        };
+        {
+            let mut b = self.bridge.lock().unwrap();
+            if !b.ui.is_open(&player.uuid, panel_id) {
+                return;
+            }
+            if kind == "close" {
+                b.ui.closed_by_player(&player.uuid, panel_id);
+            }
+            b.call_context.feedback.clear();
+        }
+        let arg = crate::state::json_to_lua_value(&self.lua, &action);
+        if let (Ok(Value::Table(arg)), Ok(player)) = (arg, player_to_lua(&self.lua, player)) {
+            let _ = arg.set("player", player);
+            self.dispatch_panel_action(panel_id, arg);
+        }
+        // `horizon.feedback` answers the player, as in a command.
+        let mut b = self.bridge.lock().unwrap();
+        for text in std::mem::take(&mut b.call_context.feedback) {
+            b.scheduler.queue_action(PendingAction::Tell { who: player.name.clone(), text });
+        }
+    }
+
+    fn dispatch_panel_action(&self, panel_id: &str, arg: Table) {
         let listeners = {
             let b = self.bridge.lock().unwrap();
             b.registry
@@ -942,11 +975,8 @@ impl LuauRuntime {
                 .collect::<Vec<_>>()
         };
         if listeners.is_empty() {
-            return Vec::new();
+            return;
         }
-        let Ok(arg) = crate::state::json_to_lua_value(&self.lua, payload) else {
-            return Vec::new();
-        };
         for (mod_id, func) in listeners {
             let _ = self.call_isolated(
                 &mod_id,
@@ -955,10 +985,9 @@ impl LuauRuntime {
                 arg.clone(),
             );
         }
-        let mut b = self.bridge.lock().unwrap();
-        b.scheduler.take_actions()
     }
 
+    /// Dispatches `horizon.on(event_name, ...)` listeners matching `filter`.
     pub fn dispatch_event<A: mlua::IntoLuaMulti + Clone>(
         &self,
         event_name: &str,
@@ -989,6 +1018,129 @@ impl LuauRuntime {
             self.call_isolated(&mod_id, event_name, func, args.clone());
         }
         self.bridge.lock().unwrap().scheduler.take_actions()
+    }
+}
+
+/// Queues a UI operation for `player` (a player table, name or UUID), or for everyone if nil.
+/// An empty Lua table says nothing about being a list or a map. In a panel everything but its
+/// `style` is a list.
+fn empty_tables_are_lists(key: &str, value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) if map.is_empty() && key != "style" => *value = Vec::<()>::new().into(),
+        serde_json::Value::Object(map) => map.iter_mut().for_each(|(key, value)| empty_tables_are_lists(key, value)),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(|item| empty_tables_are_lists("", item)),
+        _ => {}
+    }
+}
+
+fn emit_ui(bridge: &Mutex<SharedBridge>, op: serde_json::Value, player: &Value) -> mlua::Result<()> {
+    let who = match player {
+        Value::Nil => {
+            bridge.lock().unwrap().ui.emit(op, None);
+            return Ok(());
+        }
+        Value::String(who) => who.to_str()?.to_owned(),
+        Value::Table(player) => player.get("uuid")?,
+        other => {
+            let kind = other.type_name();
+            return Err(mlua::Error::runtime(format!("expected a player, their name or UUID, got {kind}")));
+        }
+    };
+    let mut b = bridge.lock().unwrap();
+    // Someone who just left has no windows any more.
+    if let Some(uuid) = b.ui.find(&who).map(str::to_owned) {
+        b.ui.emit(op, Some(&uuid));
+    }
+    Ok(())
+}
+
+impl SharedBridge {
+    /// What is registered for entity type `kind`, noting that the running unit adds to it.
+    fn entity_def(&mut self, kind: &str) -> &mut EntityScriptDef {
+        let unit = &self.call_context.mod_id;
+        let def = self.registry.entities.entry(kind.to_owned()).or_insert_with(|| EntityScriptDef {
+            mod_id: unit.clone(),
+            kind: kind.to_owned(),
+            ..Default::default()
+        });
+        if !def.scripted_by.contains(unit) {
+            def.scripted_by.insert(unit.clone());
+        }
+        def
+    }
+}
+
+impl ModuleCache {
+    pub fn is_loaded(&self, key: &str) -> bool {
+        self.loaded.contains_key(key).unwrap_or(false)
+    }
+
+    /// Returns the value of a module, running it the first time.
+    fn require(&self, lua: &Lua, bridge: &Mutex<SharedBridge>, script: &LoadedScript) -> mlua::Result<Value> {
+        let key = script.key();
+        let cached = self.loaded.get::<Value>(key.as_str())?;
+        if !cached.is_nil() {
+            return Ok(cached);
+        }
+        let value = match self.run(lua, bridge, script)? {
+            Value::Nil => Value::Boolean(true),
+            value => value,
+        };
+        self.loaded.raw_set(key, &value)?;
+        Ok(value)
+    }
+
+    /// Runs a script as part of its unit.
+    fn run(&self, lua: &Lua, bridge: &Mutex<SharedBridge>, script: &LoadedScript) -> mlua::Result<Value> {
+        let chunk = lua
+            .load(&script.source)
+            .set_name(script.chunk_name())
+            .set_environment(self.env(lua, &script.mod_id)?);
+        let previous = {
+            let mut b = bridge.lock().unwrap();
+            let unit = unit_of(&b.sets, script);
+            std::mem::replace(&mut b.call_context.mod_id, unit)
+        };
+        let result = chunk.call(());
+        bridge.lock().unwrap().call_context.mod_id = previous;
+        result
+    }
+
+    /// Runs the scripts a set names. An error stops this set only.
+    pub fn run_set(&self, lua: &Lua, bridge: &Mutex<SharedBridge>, set: &ScriptSet) {
+        for name in &set.modules {
+            let script = {
+                let b = bridge.lock().unwrap();
+                let find = |module: &str| b.bundle.modules.get(&format!("{}:{module}", set.mod_id)).cloned();
+                find(name).or_else(|| find(&format!("{name}/init")))
+            };
+            // A folder without its own script is loaded by whoever requires from it.
+            let Some(script) = script else { continue };
+            if let Err(err) = self.require(lua, bridge, &script) {
+                let msg = format!("{}:{} failed to load: {err}", set.unit(), script.archive_path);
+                log::warn!("[finality_lua] {msg}");
+                let mut b = bridge.lock().unwrap();
+                b.last_error = Some(msg.clone());
+                b.failed.insert(set.unit(), msg);
+                return;
+            }
+        }
+    }
+
+    /// Global variables of one mod's scripts, on top of the shared read-only API. Works like
+    /// the table Luau's own sandbox gives a thread, so built-in calls stay as fast.
+    fn env(&self, lua: &Lua, mod_id: &str) -> mlua::Result<Table> {
+        if let Some(env) = self.envs.raw_get::<Option<Table>>(mod_id)? {
+            return Ok(env);
+        }
+        let meta = lua.create_table()?;
+        meta.raw_set("__index", &self.globals)?;
+        meta.set_readonly(true);
+        let env = lua.create_table()?;
+        env.set_metatable(Some(meta))?;
+        env.set_safeenv(true);
+        self.envs.raw_set(mod_id, &env)?;
+        Ok(env)
     }
 }
 
@@ -1048,6 +1200,10 @@ pub fn player_to_lua(lua: &Lua, p: &PlayerSnapshot) -> mlua::Result<Table> {
     t.set("name", p.name.as_str())?;
     t.set("uuid", p.uuid.as_str())?;
     t.set("position", vec3_to_lua(p.position))?;
+    let [x, y, z] = p.position;
+    t.set("x", x)?;
+    t.set("y", y)?;
+    t.set("z", z)?;
     t.set("yaw", p.yaw)?;
     t.set("pitch", p.pitch)?;
     t.set("dimension", p.dimension.as_str())?;
