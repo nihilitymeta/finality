@@ -36,6 +36,11 @@ Collapsible, searchable recursive viewer/editor for `horizon_core::nbt::Tag` (`s
 | Toggle mouse focus | `/inspect focus` or rebindable key **`key.finality.ui_focus`** (default **F8**, Controls -> Key Binds -> Miscellaneous, persisted in `horizon-extras.txt` as `finalityUiFocusKey`) |
 | Close | `/inspect close` (or window `X` button) |
 
+Crosshair inspection uses the engine's entity bounds and block raycast out to
+32 blocks: a block at or before the entity hides it. This is a client-side
+selection aid, not permission to read or edit remote server data. Server
+permissions still apply to authoritative data commands.
+
 ### Test mod: Inspector Stick
 
 See [`finality/examples/inspector_stick/`](../examples/inspector_stick/README.md) — adds `finality_inspector_stick:inspector_stick`. Right-clicking any entity opens the inspector panel for it (10-tick per-mob debounce) via the optional `horizon.inspect_entity` bridge registered in `crates/horizon-game/src/lib.rs`, suppressing vanilla entity menus.

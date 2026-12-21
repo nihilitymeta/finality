@@ -11,6 +11,12 @@ use horizon_core::nbt::parse_snbt;
 use winit::event::{ElementState, WindowEvent};
 use winit::keyboard::PhysicalKey;
 
+const INSPECT_REACH: f64 = 32.0;
+
+fn entity_before_block(entity_distance: f64, block_distance: Option<f64>) -> bool {
+    block_distance.is_none_or(|distance| entity_distance < distance)
+}
+
 impl Game<'_> {
     fn ensure_finality_ui(&mut self) -> Option<&mut FinalityUi> {
         if self.finality_ui.is_none() {
@@ -94,7 +100,16 @@ impl Game<'_> {
     }
 
     pub(super) fn finality_ui_crosshair_target(&self) -> Option<InspectTarget> {
-        if let Some((idx, _, _)) = self.mob_hit_within(32.0)
+        let (eye, direction) = self.aim()?;
+        let block = self.clip_ray(eye, direction, INSPECT_REACH);
+        let block_distance = block.as_ref().map(|hit| {
+            (0..3)
+                .map(|axis| (hit.point[axis] - eye[axis]).powi(2))
+                .sum::<f64>()
+                .sqrt()
+        });
+        if let Some((idx, distance, _)) = self.mob_hit_within(INSPECT_REACH)
+            && entity_before_block(distance, block_distance)
             && let Some(mob) = self.mobs.get(idx)
         {
             return Some(InspectTarget::Entity {
@@ -102,7 +117,7 @@ impl Game<'_> {
                 label: mob.kind.id.clone(),
             });
         }
-        if let Some(hit) = self.pick_unfiltered() {
+        if let Some(hit) = block {
             return Some(InspectTarget::Block {
                 pos: hit.pos,
             });
@@ -352,5 +367,18 @@ impl Game<'_> {
             return;
         }
         self.finality_ui = Some(ui);
+    }
+}
+
+#[cfg(test)]
+mod inspect_target_tests {
+    use super::entity_before_block;
+
+    #[test]
+    fn blocks_hide_entities_at_or_behind_the_hit() {
+        assert!(entity_before_block(3.0, None));
+        assert!(entity_before_block(3.0, Some(4.0)));
+        assert!(!entity_before_block(4.0, Some(4.0)));
+        assert!(!entity_before_block(5.0, Some(4.0)));
     }
 }
