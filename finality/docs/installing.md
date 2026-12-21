@@ -26,8 +26,36 @@ replaced, pruned or deselected by launcher updates, and this launcher never repl
 
 ## Linux
 
-`finality-linux.yml` builds `horizon-launcher-linux-x86_64.tar.gz`, the AppImage and
-`horizon-finality-linux-x86_64.tar.gz`; use them as above. Flatpak packaging is not written yet.
+`finality-linux.yml` builds `horizon-launcher-linux-x86_64.tar.gz`, the AppImage,
+`horizon-finality-linux-x86_64.tar.gz`, and the single-file Flatpak bundle `finality-linux-x86_64.flatpak`
+(targeting `org.freedesktop.Platform//26.08`).
+
+### Flatpak (Debian 13 / modern Linux)
+
+1. Install the bundle (Flatpak pulls `org.freedesktop.Platform//26.08` from Flathub if not already installed):
+
+   ```sh
+   flatpak install --user finality-linux-x86_64.flatpak
+   ```
+
+2. Run Finality from your application menu or with `flatpak run io.github.whos_carmen.Finality`, and let it
+   install upstream's latest Nightly base.
+3. Import the bundled Finality game over that base:
+
+   ```sh
+   flatpak run --command=horizon-launcher io.github.whos_carmen.Finality \
+     import-build --trust-unsigned /app/share/finality/horizon-finality-client
+   ```
+
+4. The build appears in **Versions** as **Finality · <date>**. The sandbox has read-only access to common
+   Minecraft launcher folders (including `~/.minecraft` and Flatpak Prism Launcher) so resource preparation
+   finds your Minecraft install automatically. Flatpak keeps its own data under
+   `~/.var/app/io.github.whos_carmen.Finality/data`.
+
+### Tarball / AppImage
+
+Use `horizon-launcher-linux-x86_64.tar.gz`, the AppImage, and `horizon-finality-linux-x86_64.tar.gz` as in
+the Windows steps above.
 
 ## What CI checks
 

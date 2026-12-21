@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.whos_carmen.Finality</id>
+  <name>Finality</name>
+  <summary>Horizon-based Minecraft: Java Edition 26.3 engine and launcher</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>LGPL-3.0-or-later</project_license>
+  <developer id="io.github.whos_carmen">
+    <name>Finality</name>
+  </developer>
+  <description>
+    <p>
+      Finality is a fork of Horizon, a Rust implementation of Minecraft: Java Edition 26.3,
+      packaged together with its desktop launcher as an unsigned Flatpak bundle.
+    </p>
+    <p>
+      The launcher downloads upstream Horizon's signed Nightly as a base and lets you import
+      the bundled Finality game build from /app/share/finality/horizon-finality-client.
+      Your own copy of Minecraft: Java Edition is required to prepare game resources.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.whos_carmen.Finality.desktop</launchable>
+  <url type="homepage">https://github.com/whos-carmen/finality</url>
+  <url type="bugtracker">https://github.com/whos-carmen/finality/issues</url>
+  <url type="vcs-browser">https://github.com/whos-carmen/finality</url>
+  <categories>
+    <category>Game</category>
+  </categories>
+  <content_rating type="oars-1.1" />
+</component>
