@@ -1,0 +1,201 @@
+name: finality windows
+run-name: finality windows (${{ inputs.tag || 'build only' }})
+# Finality-owned (not an upstream file). Builds the Finality game and the launcher for Windows x64, unsigned, on
+# GitHub-hosted runners, and optionally publishes them to a GitHub release of this repository.
+#   gh workflow run finality-windows.yml --ref <branch> -f tag=finality-2026-12-21
+# Without `tag` it only builds and uploads workflow artifacts (3 days).
+# The launcher still installs upstream's signed Nightly as its base; the Finality game is imported over it
+# (finality/docs/installing.md).
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to publish to (created if missing, files replaced); empty builds artifacts only
+        type: string
+        default: ''
+permissions:
+  contents: read
+concurrency:
+  group: finality-windows
+  cancel-in-progress: false
+env:
+  # Builds and smoke tests never reach the telemetry server (docs/telemetry.md).
+  HORIZON_TELEMETRY_URL: "off"
+  # The C runtime linked in: no Visual C++ redistributable needed.
+  RUSTFLAGS: -C target-feature=+crt-static
+jobs:
+  game:
+    name: game (windows x64)
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: rust
+        run: echo "version=$(cat tools/ci/rust-version)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, 2026-11
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: finality-game-windows
+      - name: Build the game (horizon-official links horizon-game, which holds Finality), ctl, prepare and server
+        run: cargo build --release --locked -p horizon-official --bin horizon-official -p horizon-ctl --bin horizon-ctl -p horizon-prepare --bin horizon-prepare -p horizon-server --bin horizon-server
+      - name: The launcher and players know the game as horizon-client
+        run: cp -f target/release/horizon-official.exe target/release/horizon-client.exe
+      - name: Windows x64 executables, system imports only
+        run: |
+          set -euo pipefail
+          for b in horizon-client horizon-ctl horizon-prepare horizon-server; do
+            python tools/check_pe_arch.py x64 "target/release/$b.exe"
+            python tools/check_imports.py "target/release/$b.exe"
+          done
+      - name: The game starts
+        run: |
+          target/release/horizon-client.exe --help > help.txt 2>&1
+          head -3 help.txt
+          grep -q -- '--resources' help.txt
+      - name: Package
+        run: |
+          set -euo pipefail
+          dir=horizon-finality-windows-x64
+          mkdir -p "dist/$dir"
+          for b in horizon-client horizon-ctl horizon-prepare horizon-server; do cp "target/release/$b.exe" "dist/$dir/"; done
+          printf 'Finality game build for Windows x64 (unsigned), commit %s.\nImport it: horizon-launcher import-build --trust-unsigned horizon-finality-windows-x64.zip\n' "$GITHUB_SHA" > "dist/$dir/README.txt"
+          (cd dist && 7z a -tzip "$dir.zip" "$dir" > /dev/null)
+          ls -l dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: finality-game-windows-x64
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 3
+
+  launcher:
+    name: launcher (windows x64)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      # Compiled in: this launcher never replaces itself with upstream's (launcher/src/backend.rs, self_update_allowed).
+      FINALITY_NO_SELF_UPDATE: '1'
+    defaults:
+      run:
+        working-directory: launcher
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, 2026-11
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: launcher
+          shared-key: finality-launcher-windows
+      - run: cargo build --release --locked
+      - name: Windows x64 executable, system imports only, no stray DLL search
+        run: |
+          python ../tools/check_pe_arch.py x64 target/release/horizon-launcher.exe
+          python ../tools/check_imports.py target/release/horizon-launcher.exe
+          python ../tools/test_launcher_dll_search.py target/release/horizon-launcher.exe
+      - name: The launcher starts
+        run: target/release/horizon-launcher.exe --version
+      - name: Package
+        run: |
+          set -euo pipefail
+          mkdir -p out dist
+          cp target/release/horizon-launcher.exe dist/
+          (cd dist && 7z a -tzip ../out/horizon-launcher-windows-x64.zip horizon-launcher.exe > /dev/null)
+          # The same binary under the setup's name opens the per-user installer (launcher/src/installer.rs).
+          cp target/release/horizon-launcher.exe out/horizon-launcher-setup.exe
+          ls -l out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: finality-launcher-windows-x64
+          path: launcher/out/*
+          if-no-files-found: error
+          retention-days: 3
+
+  smoke:
+    name: install and import (windows x64)
+    # What a developer does: install the launcher, let it install upstream's signed base, import the Finality game over
+    # it. Checks the build is listed, selected and starts. The game's resources are prepared from a player's own
+    # Minecraft, which CI has none of, so Play itself is not run here.
+    needs: [game, launcher]
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: files
+          merge-multiple: true
+      - name: Install a base, import Finality
+        env:
+          HORIZON_LAUNCHER_NO_SELF_UPDATE: '1'
+          HORIZON_GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          export HORIZON_LAUNCHER_HOME="${RUNNER_TEMP//\\//}/finality-smoke"
+          export HORIZON_HOME="$HORIZON_LAUNCHER_HOME/game"
+          rm -rf "$HORIZON_LAUNCHER_HOME"
+          (cd files && 7z x -y horizon-launcher-windows-x64.zip > /dev/null)
+          launcher="$PWD/files/horizon-launcher.exe"
+          retry() { for i in 1 2 3 4; do "$@" && return 0; sleep $((i * 15)); done; return 1; }
+          retry "$launcher" install latest
+          "$launcher" import-build --trust-unsigned files/horizon-finality-windows-x64.zip
+          "$launcher" --json versions --installed | tee installed.json
+          python - <<'PY'
+          import json, sys
+          d = json.load(open("installed.json"))
+          imported = [t for t in d["installed"] if t.startswith("imported-")]
+          assert len(imported) == 1, f"expected one imported build, got {d}"
+          assert d["selected"] == imported[0], f"imported build is not selected: {d}"
+          print("imported and selected:", imported[0])
+          PY
+          dir=$(echo "$HORIZON_LAUNCHER_HOME"/versions/imported-*)
+          [[ -f "$dir/.installed" ]] || { echo "::error::imported build has no .installed mark"; exit 1; }
+          [[ -f "$dir/imported.json" ]] || { echo "::error::imported build has no record"; exit 1; }
+          cmp "$dir/horizon-client.exe" <(7z x -so files/horizon-finality-windows-x64.zip horizon-finality-windows-x64/horizon-client.exe) \
+            || { echo "::error::installed game is not the Finality build"; exit 1; }
+          for f in horizon-ctl.exe horizon-prepare.exe; do [[ -f "$dir/$f" ]] || echo "::warning::$f missing from the imported version"; done
+          "$dir/horizon-client.exe" --help > help.txt 2>&1
+          head -3 help.txt
+          grep -q -- '--resources' help.txt
+
+  publish:
+    name: publish to release
+    needs: [game, launcher, smoke]
+    if: inputs.tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: files
+          merge-multiple: true
+      - name: Checksums
+        working-directory: files
+        run: sha256sum * > SHA256SUMS-windows.txt && cat SHA256SUMS-windows.txt
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+              --title "Finality $TAG" \
+              --notes "Unsigned Finality builds from $GITHUB_SHA. Install: finality/docs/installing.md"
+          fi
+          gh release upload "$TAG" files/* --repo "$GITHUB_REPOSITORY" --clobber
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url --jq .url

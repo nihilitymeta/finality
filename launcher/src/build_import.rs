@@ -35,6 +35,10 @@ pub fn is_imported(version: &str) -> bool {
 /// An imported build as a player reads it: `Imported · 2026-11-01`, or None for any other version.
 pub fn label(version: &str) -> Option<String> {
     let date = version.strip_prefix(PREFIX)?.get(..10)?;
+    // Finality's releases name their archive `horizon-finality-…`: those read as `Finality · <date>`.
+    if about(version).is_some_and(|a| a.file.to_ascii_lowercase().contains("finality")) {
+        return Some(format!("Finality · {date}"));
+    }
     Some(trf("Imported · {date}", &[("date", date)]))
 }
 

@@ -13,6 +13,7 @@ Policy: **no workflow runs unless the owner asks for one.** Every workflow in `.
 - Upstream's scheduled and push-triggered automation (release launcher, Mojang republish, parity runs, runner watch, issue/PR housekeeping) failed or idled on this private repo and only produced failure emails.
 - **Newly added upstream workflows start enabled.** After each sync, disable any new workflow file: `gh api -X PUT repos/whos-carmen/finality/actions/workflows/<id>/disable` (ids from `gh api repos/whos-carmen/finality/actions/workflows`).
 - **To do a run when asked:** enable that one workflow (`.../enable`), run it (`gh workflow run` or the Actions tab; a disabled workflow cannot be dispatched), then disable it again.
+- **Finality's own workflows are the exception:** `finality-*.yml` (`finality-windows.yml`, `finality-linux.yml`) are owned by this repo, stay enabled, and run only by hand (`workflow_dispatch`); see [`docs/installing.md`](docs/installing.md).
 - **Dependabot Updates** is a dynamic workflow driven by `.github/dependabot.yml` (monthly, `github-actions` ecosystem). It cannot be disabled through the workflows API; turn it off in the repo's Settings, Advanced Security, Dependabot version updates.
 
 ## Modified upstream files
@@ -58,6 +59,8 @@ Keep this table up to date whenever a Finality change edits a file outside `crat
 | `crates/horizon-client/src/mobs.rs` | Tracks `BLANK_AI_TYPES` side table and clears `mob.ai.goals` / `mob.ai.targets` before `part_goals::attach` |
 | `crates/horizon-client/src/game/modding/mods/mod.rs` | Passes `t.backing_template().to_owned()` to `tracking::register_templates` |
 | `crates/horizon-game/src/lib.rs` | Registers `request_inspect_entity` and JSON panel bridges between `horizon_client` and `horizon_mod_host` |
+| `launcher/src/backend.rs` | `self_update_allowed()` also honours the compile-time `FINALITY_NO_SELF_UPDATE`, so Finality launchers never replace themselves with upstream's |
+| `launcher/src/build_import.rs` | `label()` shows imported builds whose archive name contains `finality` as `Finality · <date>` |
 
 New Finality-only paths (not present upstream):
 - `crates/finality-lua/`

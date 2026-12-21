@@ -1,0 +1,188 @@
+name: finality linux
+run-name: finality linux (${{ inputs.tag || 'build only' }})
+# Finality-owned (not an upstream file). Builds the Finality game and the launcher for Linux x86_64 on GitHub-hosted
+# ubuntu-22.04 (glibc 2.35, so it runs on Debian 13 and newer), unsigned: tar.gz archives and the launcher's AppImage.
+# Not yet run, and no Flatpak yet (packaging/flatpak is still to be written).
+#   gh workflow run finality-linux.yml --ref <branch> -f tag=finality-2026-12-21
+# Without `tag` it only builds and uploads workflow artifacts (3 days). With one it adds its files to that release,
+# the same tag finality-windows.yml publishes to.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to publish to (created if missing, files replaced); empty builds artifacts only
+        type: string
+        default: ''
+permissions:
+  contents: read
+concurrency:
+  group: finality-linux
+  cancel-in-progress: false
+env:
+  HORIZON_TELEMETRY_URL: "off"
+jobs:
+  game:
+    name: game (linux x86_64)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: rust
+        run: echo "version=$(cat tools/ci/rust-version)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, 2026-11
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: finality-game-linux
+      - name: ALSA and udev headers
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
+      - name: Build the game (horizon-official links horizon-game, which holds Finality), ctl, prepare and server
+        run: cargo build --release --locked -p horizon-official --bin horizon-official -p horizon-ctl --bin horizon-ctl -p horizon-prepare --bin horizon-prepare -p horizon-server --bin horizon-server
+      - name: The launcher and players know the game as horizon-client
+        run: cp -f target/release/horizon-official target/release/horizon-client
+      - name: Baseline x86-64, newest glibc symbol, imports
+        run: |
+          set -euo pipefail
+          for b in horizon-client horizon-ctl horizon-prepare horizon-server; do
+            python3 tools/check_imports.py "target/release/$b" || echo "::warning::$b: import check failed"
+            objdump -T "target/release/$b" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1
+          done
+      - name: The game starts
+        run: |
+          target/release/horizon-client --help > help.txt 2>&1
+          head -3 help.txt
+          grep -q -- '--resources' help.txt
+      - name: Package
+        run: |
+          set -euo pipefail
+          dir=horizon-finality-linux-x86_64
+          mkdir -p "dist/$dir"
+          for b in horizon-client horizon-ctl horizon-prepare horizon-server; do cp "target/release/$b" "dist/$dir/"; done
+          printf 'Finality game build for Linux x86_64 (unsigned), commit %s.\nImport it: horizon-launcher import-build --trust-unsigned %s.tar.gz\n' "$GITHUB_SHA" "$dir" > "dist/$dir/README.txt"
+          tar czf "dist/$dir.tar.gz" -C dist "$dir"
+          ls -l dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: finality-game-linux-x86_64
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+
+  launcher:
+    name: launcher (linux x86_64)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    env:
+      # Compiled in: this launcher never replaces itself with upstream's (launcher/src/backend.rs, self_update_allowed).
+      FINALITY_NO_SELF_UPDATE: '1'
+    defaults:
+      run:
+        working-directory: launcher
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, 2026-11
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: launcher
+          shared-key: finality-launcher-linux
+      - name: Linux libraries GPUI and gilrs (controllers) link to
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libvulkan-dev libasound2-dev libudev-dev patchelf
+      - run: cargo build --release --locked
+      - name: The launcher starts
+        run: target/release/horizon-launcher --version
+      - name: Package (tar.gz and AppImage)
+        run: |
+          set -euo pipefail
+          mkdir -p out dist
+          ../packaging/linux/appimage.sh target/release/horizon-launcher finality out
+          cp target/release/horizon-launcher dist/
+          (cd dist && tar czf ../out/horizon-launcher-linux-x86_64.tar.gz horizon-launcher)
+          ls -l out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: finality-launcher-linux-x86_64
+          path: launcher/out/*
+          if-no-files-found: error
+          retention-days: 3
+
+  smoke:
+    name: install and import (linux x86_64)
+    # Install the launcher, let it install upstream's signed base, import the Finality game over it: it must be listed,
+    # selected and start. Play itself needs a player's own Minecraft for the resources, so it is not run.
+    needs: [game, launcher]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: files
+          merge-multiple: true
+      - name: Install a base, import Finality
+        env:
+          HORIZON_LAUNCHER_NO_SELF_UPDATE: '1'
+          HORIZON_GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          export HORIZON_LAUNCHER_HOME="$RUNNER_TEMP/finality-smoke"
+          export HORIZON_HOME="$HORIZON_LAUNCHER_HOME/game"
+          rm -rf "$HORIZON_LAUNCHER_HOME"
+          tar xzf files/horizon-launcher-linux-x86_64.tar.gz -C files
+          launcher="$PWD/files/horizon-launcher"
+          retry() { for i in 1 2 3 4; do "$@" && return 0; sleep $((i * 15)); done; return 1; }
+          retry "$launcher" install latest
+          "$launcher" import-build --trust-unsigned files/horizon-finality-linux-x86_64.tar.gz
+          "$launcher" --json versions --installed | tee installed.json
+          python3 - <<'PY'
+          import json
+          d = json.load(open("installed.json"))
+          imported = [t for t in d["installed"] if t.startswith("imported-")]
+          assert len(imported) == 1, f"expected one imported build, got {d}"
+          assert d["selected"] == imported[0], f"imported build is not selected: {d}"
+          print("imported and selected:", imported[0])
+          PY
+          dir=$(echo "$HORIZON_LAUNCHER_HOME"/versions/imported-*)
+          [[ -f "$dir/.installed" && -f "$dir/imported.json" ]] || { echo "::error::imported build is incomplete"; exit 1; }
+          tar xzOf files/horizon-finality-linux-x86_64.tar.gz horizon-finality-linux-x86_64/horizon-client | cmp - "$dir/horizon-client" \
+            || { echo "::error::installed game is not the Finality build"; exit 1; }
+          "$dir/horizon-client" --help > help.txt 2>&1
+          head -3 help.txt
+          grep -q -- '--resources' help.txt
+
+  publish:
+    name: publish to release
+    needs: [game, launcher, smoke]
+    if: inputs.tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: files
+          merge-multiple: true
+      - name: Checksums
+        working-directory: files
+        run: sha256sum * > SHA256SUMS-linux.txt && cat SHA256SUMS-linux.txt
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+              --title "Finality $TAG" \
+              --notes "Unsigned Finality builds from $GITHUB_SHA. Install: finality/docs/installing.md"
+          fi
+          gh release upload "$TAG" files/* --repo "$GITHUB_REPOSITORY" --clobber
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url --jq .url
