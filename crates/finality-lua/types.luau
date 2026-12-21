@@ -26,6 +26,9 @@ export type PlayerInfo = {
     name: string,
     uuid: string,
     position: vector,
+    x: number, -- the same position, in full precision
+    y: number,
+    z: number,
     yaw: number,
     pitch: number,
     dimension: string,

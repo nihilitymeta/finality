@@ -173,6 +173,8 @@ impl EntityPart for LuauEntityPart {
         };
         let (mod_id, func_opt, updated) = {
             let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            let now = event.entity.level(host).and_then(|level| level.game_time(host));
+            rt.bridge().lock().unwrap_or_else(|e| e.into_inner()).scheduler.catch_up(now);
             if let Some(init) = initial {
                 let mut bridge = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
                 bridge.social.restore(entity_id, &init);
@@ -758,6 +760,9 @@ impl Hooks for FinalityLua {
         let actions = {
             let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
             let lua = rt.lua();
+            // Goals only run every other tick, so they may not have moved the clock on yet.
+            let now = event.player.level(server).and_then(|level| level.game_time(server));
+            rt.bridge().lock().unwrap_or_else(|e| e.into_inner()).scheduler.catch_up(now);
             let snap = world_api::snapshot_player(server, event.player);
             if let Ok(p_tbl) = runtime::player_to_lua(lua, &snap) {
                 rt.dispatch_event("player_tick", None, p_tbl)

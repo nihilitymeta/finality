@@ -1200,6 +1200,10 @@ pub fn player_to_lua(lua: &Lua, p: &PlayerSnapshot) -> mlua::Result<Table> {
     t.set("name", p.name.as_str())?;
     t.set("uuid", p.uuid.as_str())?;
     t.set("position", vec3_to_lua(p.position))?;
+    let [x, y, z] = p.position;
+    t.set("x", x)?;
+    t.set("y", y)?;
+    t.set("z", z)?;
     t.set("yaw", p.yaw)?;
     t.set("pitch", p.pitch)?;
     t.set("dimension", p.dimension.as_str())?;
