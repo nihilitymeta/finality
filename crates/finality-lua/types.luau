@@ -201,6 +201,9 @@ export type ModHandle = {
     id: string,
     entity: (self: ModHandle, kind: string) -> EntityBuilder,
     command: (self: ModHandle, spec: string, perm_level: number, handler: (player: PlayerInfo?, args: { [string]: any }) -> ()) -> (),
+    -- Names scripts that `/scripts reload <mod> <name>` reloads on their own, and runs them now.
+    -- Each module also covers the folder of that name. Call it from init, before requiring them.
+    script_set: (self: ModHandle, name: string, modules: string | { string }) -> (),
 }
 
 export type Modkit = {

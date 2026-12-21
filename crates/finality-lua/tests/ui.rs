@@ -75,7 +75,7 @@ fn windows_draw_react_and_survive_reload() {
 
     // Only the window the new scripts no longer declare goes away.
     write(&root, "scripts/init.luau", script.replace(r#"horizon.ui.window({ id = "gone" })"#, ""));
-    rt.reload().unwrap();
+    rt.reload(None, None).unwrap();
     let ops = take_ops();
     assert_eq!(of(&ops, "remove"), vec![&json!({ "op": "remove", "id": "gone" })]);
     assert!(!of(&ops, "sync").is_empty(), "the kept window asks for its size again");

@@ -74,6 +74,9 @@ impl LuauGoal {
         let def_table: Table = {
             let b = rt.bridge().lock().unwrap();
             let ent = b.registry.entities.get(&self.entity_kind)?;
+            if self.mod_id != ent.mod_id {
+                self.mod_id.clone_from(&ent.mod_id);
+            }
             let goal = ent.goals.iter().find(|g| g.name == self.goal_name)?;
             lua.registry_value::<Table>(&goal.definition).ok()?
         };
@@ -196,7 +199,7 @@ impl LuauGoal {
                     id: entity_id, eyes, facing, noises: &pop.noises, level: level_opt, host, sight,
                 })?;
                 crate::social::install(scope, &mob_table, crate::social::Observer {
-                    id: entity_id, pos, level: level_opt, owner: &self.mod_id,
+                    id: entity_id, pos, level: level_opt, owner: crate::reload::mod_of(&self.mod_id),
                     data: &data_table, bridge: rt.bridge(), population: pop,
                 })?;
                 if let Some(np) = nearest_player {

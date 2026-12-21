@@ -1,13 +1,14 @@
-//! Sandboxed Luau AI scripting runtime for Horizon.
+//! Sandboxed Luau scripting runtime for Horizon.
 //!
 //! Ships as an isolated built-in crate wired into `horizon-mod-host`. Each enabled mod
 //! bundles its own Luau scripts under `scripts/*.luau` (or `.lua`), either inside an
-//! unpacked mod folder (hot-reloadable) or a `.hmod` zip archive (reloaded on `/ai_reload`).
+//! unpacked mod folder (hot-reloadable) or a `.hmod` zip archive (reloaded on `/scripts reload`).
 
 pub mod commands;
 pub mod goals;
 mod navigation;
 mod perception;
+pub mod reload;
 pub mod runtime;
 pub mod scheduler;
 pub mod scripts;
@@ -18,6 +19,7 @@ pub mod world_api;
 
 pub use commands::CommandSpec;
 pub use goals::LuauGoal;
+pub use reload::{ReloadReport, ScriptSet};
 pub use runtime::LuauRuntime;
 pub use scheduler::{PendingAction, Scheduler};
 pub use scripts::{ScriptBundle, ScriptPackage, load_bundle};
@@ -25,7 +27,8 @@ pub use state::{AI_STATE_ATTACHMENT, EntityAiState};
 pub use world_api::{NearbyEntitySnapshot, PlayerSnapshot, RaycastHit, SnapshotWorldView, WorldView, has_line_of_sight, raycast_blocks};
 
 use mod_api::{
-    self, AttachmentType, Command, EntityJoinLevelEvent, EntityPart, EntityPartState,
+    self, AttachmentType, Command, CommandArgumentError, CommandArgumentKind, CommandArgumentType,
+    CommandSender, CommandSuggestion, EntityJoinLevelEvent, EntityPart, EntityPartState,
     GeneralEntityTickEvent, GoalRegistrar, Hooks, HostSide, LivingDeathEvent,
     LivingIncomingDamageEvent, PlayerTickPostEvent, RegisterCommandsEvent, Registrar,
     RegistrationContext, RunModCommandEvent, ServerHost, ServerTickEvent, ServerTickPhase, Text,
@@ -149,11 +152,12 @@ pub fn runtime() -> Result<Arc<Mutex<LuauRuntime>>, String> {
     Ok(RUNTIME.get().cloned().unwrap_or(rt))
 }
 
-/// Triggers a hot-reload of bundled mod scripts while preserving entity NBT state.
-pub fn reload() -> Result<u64, String> {
+/// Reloads every mod's scripts, one mod's, or one of its script sets, while preserving entity
+/// NBT state.
+pub fn reload(mod_id: Option<&str>, set: Option<&str>) -> Result<ReloadReport, String> {
     let rt = runtime()?;
     let mut guard = rt.lock().unwrap_or_else(|e| e.into_inner());
-    guard.reload()
+    guard.reload(mod_id, set)
 }
 
 /// Returns the `ModEntry` installed by `horizon-mod-host`.
@@ -289,6 +293,46 @@ impl EntityPartState for LuauEntityPart {
     const DATA: &'static AttachmentType<EntityAiState> = &AI_STATE_ATTACHMENT;
 }
 
+/// The `<mod> [set]` argument of `/scripts reload`. Completions come from the scripts as they
+/// are now, so mods and sets added by a reload are offered right away.
+struct ReloadTarget;
+
+impl CommandArgumentType for ReloadTarget {
+    fn kind(&self) -> CommandArgumentKind {
+        CommandArgumentKind::Greedy
+    }
+
+    fn parse(&self, input: &str) -> Result<String, CommandArgumentError> {
+        if input.split_whitespace().count() > 2 {
+            return Err(CommandArgumentError::new(Text::literal("Expected a mod and one of its script sets")));
+        }
+        Ok(input.trim().to_owned())
+    }
+
+    fn suggest(&self, _: Option<&CommandSender>, prefix: &str) -> Vec<CommandSuggestion> {
+        let Ok(rt) = runtime() else {
+            return Vec::new();
+        };
+        let targets = rt.lock().unwrap_or_else(|e| e.into_inner()).reload_targets();
+        complete_target(&targets, prefix)
+            .into_iter()
+            .map(|(start, word)| CommandSuggestion::new(word).replacing_from(start))
+            .collect()
+    }
+}
+
+/// The words that fit where `prefix` ends, and the byte each replaces from.
+fn complete_target(targets: &[(String, Vec<String>)], prefix: &str) -> Vec<(usize, String)> {
+    let (start, words) = match prefix.split_once(' ') {
+        None => (0, targets.iter().map(|(id, _)| id).collect::<Vec<_>>()),
+        Some((mod_id, _)) => {
+            let sets = targets.iter().filter(|(id, _)| id == mod_id).flat_map(|(_, sets)| sets);
+            (mod_id.len() + 1, sets.collect())
+        }
+    };
+    words.into_iter().filter(|w| w.starts_with(&prefix[start..])).map(|w| (start, w.clone())).collect()
+}
+
 /// Top-level `Hooks` implementation installed by `horizon-mod-host`.
 #[derive(Default)]
 pub struct FinalityLua;
@@ -296,6 +340,7 @@ pub struct FinalityLua;
 #[mod_api::horizon_mod]
 impl Hooks for FinalityLua {
     fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
+        r.register_command_argument("reload_target", ReloadTarget);
         let rt = match runtime() {
             Ok(rt) => rt,
             Err(err) => {
@@ -345,6 +390,7 @@ impl Hooks for FinalityLua {
             populations.push((*level, local, world_api::collect_all_entities(host, *level)));
         }
 
+        let mut commands_changed = false;
         let actions = {
             let mut rt = rt.lock().unwrap_or_else(|e| e.into_inner());
             {
@@ -359,13 +405,25 @@ impl Hooks for FinalityLua {
                 .unwrap_or_else(|| rt.bridge().lock().unwrap().scheduler.game_time().saturating_add(1));
             // Check unpacked dev mod folders for edits once per second (every 20 ticks).
             if tick % 20 == 0 {
-                if let Err(err) = rt.reload_if_changed() {
-                    log::warn!("[finality_lua] hot-reload skipped: {err}");
+                match rt.reload_if_changed() {
+                    Ok(report) => {
+                        if !report.reloaded.is_empty() {
+                            log::info!("[finality_lua] scripts changed; reloaded {}", report.reloaded.join(", "));
+                        }
+                        for err in report.errors {
+                            log::warn!("[finality_lua] hot-reload: {err}");
+                        }
+                        commands_changed = report.commands_changed;
+                    }
+                    Err(err) => log::warn!("[finality_lua] hot-reload skipped: {err}"),
                 }
             }
             run_panel_actions(&rt);
             rt.tick_scheduler(Some(tick))
         };
+        if commands_changed {
+            host.commands().refresh_commands();
+        }
         flush_actions(host, actions);
         flush_dirty_states(host, &rt);
     }
@@ -406,6 +464,8 @@ impl Hooks for FinalityLua {
     }
 
     fn register_commands(&self, _host: &mut dyn ServerHost, event: &mut RegisterCommandsEvent<'_>) {
+        event.commands.push(Command::op("scripts reload [what:finality_lua:reload_target]", 2));
+        // The command's old name; reloads every mod.
         event.commands.push(Command::op("ai_reload", 2));
         if let Ok(rt) = runtime() {
             let specs = rt.lock().unwrap_or_else(|e| e.into_inner()).command_specs();
@@ -420,18 +480,25 @@ impl Hooks for FinalityLua {
         host: &mut dyn ServerHost,
         event: &mut RunModCommandEvent<'_>,
     ) -> mod_api::Flow {
-        if event.command.literals == ["ai_reload"] {
-            match reload() {
-                Ok(generation) => {
-                    let _ = host
-                        .commands()
-                        .feedback(Text::literal(format!("Reloaded Luau AI scripts (gen {generation})")));
-                }
-                Err(err) => {
-                    let _ = host
-                        .commands()
-                        .failure(Text::literal(format!("Luau reload failed: {err}")));
-                }
+        if event.command.literals == ["scripts", "reload"] || event.command.literals == ["ai_reload"] {
+            let what = event.command.arguments.iter().find_map(|arg| match &arg.value {
+                mod_api::CommandArgumentValue::Custom { value, .. } => Some(value.as_str()),
+                _ => None,
+            });
+            let mut words = what.unwrap_or_default().split_whitespace();
+            let report = reload(words.next(), words.next()).unwrap_or_else(|err| ReloadReport {
+                errors: vec![err],
+                ..Default::default()
+            });
+            if !report.reloaded.is_empty() {
+                let text = format!("Reloaded scripts: {}", report.reloaded.join(", "));
+                let _ = host.commands().feedback(Text::literal(text));
+            }
+            for err in report.errors {
+                let _ = host.commands().failure(Text::literal(format!("Script reload: {err}")));
+            }
+            if report.commands_changed {
+                host.commands().refresh_commands();
             }
             return mod_api::Flow::Cancel;
         }
@@ -816,5 +883,19 @@ fn flush_dirty_states(host: &mut dyn ServerHost, rt: &Arc<Mutex<LuauRuntime>>) {
         let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
         let mut b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
         b.dirty_states.extend(retry);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reload_completes_mods_then_their_sets() {
+        let targets = [("alpha".to_owned(), vec!["ai".to_owned(), "panels".to_owned()]), ("beta".to_owned(), vec![])];
+        assert_eq!(complete_target(&targets, "a"), [(0, "alpha".to_owned())]);
+        assert_eq!(complete_target(&targets, "alpha "), [(6, "ai".to_owned()), (6, "panels".to_owned())]);
+        assert_eq!(complete_target(&targets, "alpha p"), [(6, "panels".to_owned())]);
+        assert!(complete_target(&targets, "beta ").is_empty());
     }
 }

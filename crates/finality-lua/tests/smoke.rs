@@ -594,7 +594,7 @@ fn loads_scripts_from_hmod_zip_archive() {
         path: zip_path.clone(),
     }])
     .unwrap();
-    assert_eq!(bundle.entries.len(), 1);
+    assert!(bundle.modules.values().any(|s| s.module_name == "init"));
 
     let rt = LuauRuntime::new(vec![ScriptPackage {
         mod_id: "packed_mod".to_owned(),
@@ -629,10 +629,10 @@ fn hot_reload_updates_script_and_preserves_entity_state() {
         .entity_states
         .insert(7, EntityAiState::from_map(map));
 
-    assert!(!rt.reload_if_changed().unwrap());
+    assert!(rt.reload_if_changed().unwrap().reloaded.is_empty());
 
     write_script(&mod_dir, "scripts/init.luau", r#"horizon.log("v2")"#);
-    assert!(rt.reload_if_changed().unwrap());
+    assert_eq!(rt.reload_if_changed().unwrap().reloaded, ["hot_mod"]);
     assert_eq!(rt.generation(), 1);
     assert_eq!(
         rt.bridge().lock().unwrap().logs,

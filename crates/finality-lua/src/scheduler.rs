@@ -2,6 +2,7 @@
 //! end-of-tick action queue for authoritative writes triggered from read-only goal ticks.
 
 use mlua::RegistryKey;
+use std::collections::BTreeSet;
 
 /// One deferred Luau callback scheduled via `horizon.after(ticks, fn)`.
 pub struct ScheduledTask {
@@ -101,10 +102,8 @@ impl Scheduler {
         std::mem::take(&mut self.actions)
     }
 
-    /// Clears all pending timers (used on hot-reload so stale closures don't fire).
-    pub fn clear_tasks(&mut self, lua: &mlua::Lua) {
-        for task in self.tasks.drain(..) {
-            let _ = lua.remove_registry_value(task.callback);
-        }
+    /// Removes the pending timers of `units` and returns their callbacks.
+    pub fn take_tasks_of(&mut self, units: &BTreeSet<String>) -> Vec<RegistryKey> {
+        self.tasks.extract_if(.., |t| units.contains(&t.mod_id)).map(|t| t.callback).collect()
     }
 }

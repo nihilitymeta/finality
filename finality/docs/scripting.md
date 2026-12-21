@@ -10,9 +10,9 @@ It stays **headless** (no `egui`, `wgpu`, or `winit` dependency). For the UI/dev
 
 - Registered as built-in mod `finality_lua` (`side = "both"`, `builtin = true`, `default_enabled = true`) in `crates/horizon-mod-host/src/loading.rs`.
 - `finality_lua::register_packages(...)` collects all loaded content mod packages (unpacked folders and `.hmod` zip archives).
-- Bundled scripts under `scripts/*.luau` and `scripts/*.lua` load into a single sandboxed Luau VM with shared `package.loaded` caching.
+- Bundled scripts under `scripts/*.luau` and `scripts/*.lua` load into a single sandboxed Luau VM with shared `package.loaded` caching. Global variables are each mod's own; share between mods with `require("@other_mod/module")`.
 - `loadstring`, `dofile`, and `loadfile` are stripped **before** calling `lua.sandbox(true)`.
-- Hot reload: `/ai_reload` (re-reads scripts, resets sandbox cleanly via `sandbox(false)` -> reinstall -> `sandbox(true)`).
+- Hot reload: `/scripts reload [mod] [set]`, and automatically about a second after a script in an unpacked mod folder is saved. See [Reloading](#reloading).
 - Optional UI bridges (registered once in `crates/horizon-game/src/lib.rs`, keeping `finality-lua` independent of `finality-ui`):
   - `horizon.inspect_entity(id, label?)` forwards to `set_inspect_entity_handler`. When called inside an `entity_interact` handler, `finality-lua` returns `InteractionResult::Success` so vanilla entity menus (e.g. Wandering Trader) do not also open.
   - `horizon.panel.{set, open, close, toggle, remove, on_action}` serializes declarative `PanelOp` JSON messages to `finality-ui` via `set_panel_op_handler` and receives `PanelAction` payloads back via `dispatch_panel_action_json`.
@@ -22,18 +22,46 @@ It stays **headless** (no `egui`, `wgpu`, or `winit` dependency). For the UI/dev
 
 | File | Responsibility |
 | --- | --- |
-| `src/lib.rs` | Built-in manifest (`MANIFEST_TOML`), `FinalityLua` `Hooks`, `LuauEntityPart`, `/ai_reload`, action/dirty-state flushing, optional `inspect_entity` callback |
-| `src/runtime.rs` | `LuauRuntime`, sandboxing, `require` alias resolution (`@modkit`, `@<mod_id>/<path>`), `modkit` & `horizon` globals, `AiRegistry`, `call_isolated`, reload |
+| `src/lib.rs` | Built-in manifest (`MANIFEST_TOML`), `FinalityLua` `Hooks`, `LuauEntityPart`, `/scripts reload`, action/dirty-state flushing, optional `inspect_entity` callback |
+| `src/runtime.rs` | `LuauRuntime`, sandboxing, `require` alias resolution (`@modkit`, `@<mod_id>/<path>`), `modkit` & `horizon` globals, `AiRegistry`, `call_isolated` |
+| `src/reload.rs` | Script sets, and reloading only the mods and sets affected by a change |
 | `src/ui.luau` | `horizon.ui`: window handles, canvas drawing and event callbacks over the panel bridge |
 | `src/goals.rs` | `LuauGoal` implementing `mod_api::Goal`, `mob` proxy (`data`, `jump`, `look_at`, `navigate_to`, `delta_movement`, senses, raycasting) |
 | `src/navigation.rs` | Goal-only reachability snapshots, bounded cover candidate shortlist and destination scoring through `finality-nav` |
 | `src/sight.rs` | Per-callback ray budget (32) and shared read caches behind `mob:has_line_of_sight`, `mob:raycast_blocks` and `mob:can_see` |
 | `src/world_api.rs` | `WorldView` / `SnapshotWorldView`, `surface_height_at` (world-space Y from `Heightmap::MotionBlocking`), `raycast_blocks` & `has_line_of_sight` over `finality-nav`'s shared DDA |
 | `src/state.rs` | `EntityAiState` (`Wire`) and `AI_STATE_ATTACHMENT` (`finality_lua:state`) with native nested NBT <-> JSON <-> Luau conversion |
-| `src/scripts.rs` | Script discovery/loading from mod folders and `.hmod` archives, FNV-1a bundle fingerprinting |
+| `src/scripts.rs` | Script discovery/loading from mod folders and `.hmod` archives |
 | `src/scheduler.rs` | Persistent `game_time`, `horizon.after(ticks, fn)`, end-of-tick `PendingAction` queue |
 | `src/commands.rs` | `CommandSpec` parser/matcher bridging mod command syntax to `mod_api::Command` |
 | `tests/smoke.rs` | Unit/smoke tests (`cargo test -p finality-lua`) |
+
+## Reloading
+
+| Command (operator level 2) | Reloads |
+| --- | --- |
+| `/scripts reload` | every mod's scripts |
+| `/scripts reload my_mod` | one mod's scripts |
+| `/scripts reload my_mod ai` | one of the mod's script sets |
+
+Tab-complete offers the mods and sets that exist right now. `/ai_reload` still works as the old name of `/scripts reload`.
+
+A mod names its sets in `scripts/init.luau`:
+
+```lua
+local M = require("@modkit").mod("my_mod")
+
+M:script_set("ai", { "ai", "goals" }) -- scripts/ai.luau and everything in scripts/ai/ and scripts/goals/
+M:script_set("panels", "ui/panels")
+```
+
+- Declaring a set runs the scripts it names, in order (`scripts/ai.luau`, or `scripts/ai/init.luau`). A folder with neither only says which files belong to the set; they load when something requires them.
+- Declare a set before requiring any of its scripts. A script can be in one set only.
+- A set owns everything its scripts register: goals, events, commands, `horizon.after` timers, panel listeners and `horizon.ui` windows. Reloading it clears and re-runs just that.
+- Scripts in no set belong to the mod as a whole. Editing one reloads the whole mod; reloading a set leaves them, and their local state, alone.
+- Whatever depends on the reloaded scripts reloads too: sets or mods that `require` one of them, and those scripting the same entity type. Keep one entity type's scripts in one set, and put helpers that several sets use outside the sets.
+- A script that doesn't parse leaves the running version in place. One that fails while running stops its own set (or its mod, outside a set) until it is fixed. Both are reported once, in chat for the command and in the log for saved files.
+- Saved entity state is kept. New goals attach to mobs that spawn or load afterwards. Commands a reload adds or removes reach players right away.
 
 ## Reachable destinations
 

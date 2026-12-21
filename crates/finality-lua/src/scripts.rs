@@ -2,7 +2,7 @@
 //!
 //! Each enabled mod may ship scripts under `scripts/` (`.luau` or `.lua`) inside
 //! either an unpacked mod folder (hot-reloadable via mtime/hash checks) or a `.hmod`
-//! zip archive (reloaded from disk on `/ai_reload`).
+//! zip archive (reloaded from disk on `/scripts reload`).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -26,18 +26,35 @@ pub struct LoadedScript {
     pub source: String,
 }
 
-/// All scripts discovered across enabled mod packages, plus a deterministic fingerprint
-/// used to detect changes during hot-reload.
+impl LoadedScript {
+    /// The script's key in [`ScriptBundle::modules`].
+    pub fn key(&self) -> String {
+        format!("{}:{}", self.mod_id, self.module_name)
+    }
+
+    /// The name error messages show.
+    pub fn chunk_name(&self) -> String {
+        format!("@{}/{}", self.mod_id, self.archive_path)
+    }
+}
+
+/// All scripts discovered across enabled mod packages.
 #[derive(Clone, Debug, Default)]
 pub struct ScriptBundle {
-    /// Entry scripts (`scripts/init.luau` or `scripts/init.lua`) in package order.
-    pub entries: Vec<(String, String)>,
-    /// All modules indexed by `(mod_id, module_name)` and bare `module_name` lookup.
+    /// All modules by `<mod_id>:<module_name>`. `init` is a mod's entry script.
     pub modules: BTreeMap<String, LoadedScript>,
-    pub fingerprint: u64,
+    /// Mod ids in load order.
+    pub package_order: Vec<String>,
 }
 
 impl ScriptBundle {
+    /// Takes the scripts that `pick` selects from `next`, leaving the others as they are.
+    pub fn replace(&mut self, next: &ScriptBundle, pick: impl Fn(&LoadedScript) -> bool) {
+        self.modules.retain(|_, script| !pick(script));
+        let new = next.modules.iter().filter(|(_, script)| pick(script));
+        self.modules.extend(new.map(|(key, script)| (key.clone(), script.clone())));
+    }
+
     /// Resolves a module name from `require(...)` (supporting `@<mod_id>/<path>` and `@<path>`).
     pub fn resolve(&self, current_mod: Option<&str>, raw: &str) -> Option<&LoadedScript> {
         let stripped = raw.strip_prefix('@').unwrap_or(raw);
@@ -72,11 +89,8 @@ impl ScriptBundle {
 /// Loads all `scripts/*.luau` and `scripts/*.lua` files from each package.
 pub fn load_bundle(packages: &[ScriptPackage]) -> Result<ScriptBundle, String> {
     let mut bundle = ScriptBundle::default();
-    let mut hasher = Fnv1a::new();
 
     for pkg in packages {
-        hasher.update(pkg.mod_id.as_bytes());
-        hasher.update(&[0]);
         let files = if pkg.path.is_dir() {
             read_folder_scripts(&pkg.path)?
         } else if pkg.path.is_file() {
@@ -85,20 +99,11 @@ pub fn load_bundle(packages: &[ScriptPackage]) -> Result<ScriptBundle, String> {
             continue;
         };
 
-        let mut init_key: Option<String> = None;
         for (rel_path, source) in files {
-            hasher.update(rel_path.as_bytes());
-            hasher.update(&[1]);
-            hasher.update(source.as_bytes());
-            hasher.update(&[2]);
-
             let Some(module_name) = script_module_name(&rel_path) else {
                 continue;
             };
             let key = format!("{}:{module_name}", pkg.mod_id);
-            if module_name == "init" {
-                init_key = Some(key.clone());
-            }
             bundle.modules.insert(
                 key,
                 LoadedScript {
@@ -110,12 +115,9 @@ pub fn load_bundle(packages: &[ScriptPackage]) -> Result<ScriptBundle, String> {
             );
         }
 
-        if let Some(key) = init_key {
-            bundle.entries.push((pkg.mod_id.clone(), key));
-        }
+        bundle.package_order.push(pkg.mod_id.clone());
     }
 
-    bundle.fingerprint = hasher.finish();
     Ok(bundle)
 }
 
@@ -221,27 +223,4 @@ pub fn read_package_file(package: &Path, rel_path: &str) -> Option<Vec<u8>> {
         entry.take(MAX_ASSET_BYTES + 1).read_to_end(&mut bytes).ok()?;
     }
     (bytes.len() as u64 <= MAX_ASSET_BYTES).then_some(bytes)
-}
-
-/// Small deterministic 64-bit FNV-1a hash for script-bundle change detection.
-struct Fnv1a(u64);
-
-impl Fnv1a {
-    const OFFSET: u64 = 0xcbf29ce484222325;
-    const PRIME: u64 = 0x00000100000001b3;
-
-    fn new() -> Self {
-        Self(Self::OFFSET)
-    }
-
-    fn update(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 ^= u64::from(b);
-            self.0 = self.0.wrapping_mul(Self::PRIME);
-        }
-    }
-
-    fn finish(self) -> u64 {
-        self.0
-    }
 }
