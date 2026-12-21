@@ -1,8 +1,8 @@
 //! Goal-local senses. Game events are evidence of disturbances, not entity lookups.
 use crate::runtime::{value_to_vec3, vec3_to_lua};
-use crate::sight::{BUDGET_MESSAGE, SightScan};
 use crate::world_api::{is_opaque_block_id, raycast_blocks};
 use mlua::{Error, Result, Scope, Table, Value};
+use crate::sight::{BUDGET_MESSAGE, SightScan};
 use mod_api::{BlockKey, Host, LevelRef};
 use std::sync::Arc;
 
@@ -128,9 +128,7 @@ impl Listener<'_> {
     /// Whether terrain blocks the straight line from the eyes to `target`,
     /// counted against the callback's ray budget.
     fn sight_blocked(&self, target: Pos) -> Result<bool> {
-        let Some(level) = self.level else {
-            return Ok(true);
-        };
+        let Some(level) = self.level else { return Ok(true) };
         self.sight
             .cast(
                 self.eyes,

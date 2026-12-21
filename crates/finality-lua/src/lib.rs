@@ -22,10 +22,7 @@ pub use runtime::LuauRuntime;
 pub use scheduler::{PendingAction, Scheduler};
 pub use scripts::{ScriptBundle, ScriptPackage, load_bundle};
 pub use state::{AI_STATE_ATTACHMENT, EntityAiState};
-pub use world_api::{
-    NearbyEntitySnapshot, PlayerSnapshot, RaycastHit, SnapshotWorldView, WorldView,
-    has_line_of_sight, raycast_blocks,
-};
+pub use world_api::{NearbyEntitySnapshot, PlayerSnapshot, RaycastHit, SnapshotWorldView, WorldView, has_line_of_sight, raycast_blocks};
 
 use mod_api::{
     self, AttachmentType, Command, EntityJoinLevelEvent, EntityPart, EntityPartState,
@@ -72,11 +69,7 @@ pub fn dispatch_panel_action_json(json: &str) {
     let Ok(parsed) = serde_json::from_str::<serde_json::Value>(json) else {
         return;
     };
-    let panel_id = parsed
-        .get("panel_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_owned();
+    let panel_id = parsed.get("panel_id").and_then(|v| v.as_str()).unwrap_or("").to_owned();
     let Ok(rt) = rt.try_lock() else {
         return;
     };
@@ -162,10 +155,7 @@ impl EntityPart for LuauEntityPart {
                 .unwrap_or_default()
         };
         for (mod_id, priority, name, flags) in entries {
-            log::info!(
-                "[finality_lua] attached goal {name} (prio {priority}) to {}",
-                self.kind
-            );
+            log::info!("[finality_lua] attached goal {name} (prio {priority}) to {}", self.kind);
             goals.add_goal(
                 priority,
                 LuauGoal::new(self.runtime.clone(), mod_id, self.kind.clone(), name, flags),
@@ -173,11 +163,7 @@ impl EntityPart for LuauEntityPart {
         }
     }
 
-    fn general_entity_tick(
-        &self,
-        host: &mut dyn ServerHost,
-        event: &mut GeneralEntityTickEvent<'_>,
-    ) {
+    fn general_entity_tick(&self, host: &mut dyn ServerHost, event: &mut GeneralEntityTickEvent<'_>) {
         let entity_id = event.entity.id();
         // Only hydrate from NBT if not already loaded in memory (prevents clobbering
         // writes made by a Luau `Goal` earlier in the same tick).
@@ -200,14 +186,17 @@ impl EntityPart for LuauEntityPart {
             }
             let maybe_cb = {
                 let b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
-                b.registry.entities.get(event.kind).and_then(|ent| {
-                    ent.on_tick.as_ref().and_then(|key| {
-                        rt.lua()
-                            .registry_value::<mlua::Function>(key)
-                            .ok()
-                            .map(|f| (ent.mod_id.clone(), f))
+                b.registry
+                    .entities
+                    .get(event.kind)
+                    .and_then(|ent| {
+                        ent.on_tick.as_ref().and_then(|key| {
+                            rt.lua()
+                                .registry_value::<mlua::Function>(key)
+                                .ok()
+                                .map(|f| (ent.mod_id.clone(), f))
+                        })
                     })
-                })
             };
             let Some((mod_id, func)) = maybe_cb else {
                 return;
@@ -304,12 +293,7 @@ impl Hooks for FinalityLua {
     }
 
     fn server_tick(&self, host: &mut dyn ServerHost, event: &mut ServerTickEvent<'_>) {
-        if !matches!(
-            event.phase,
-            ServerTickPhase::ServerTickEnd {
-                world_running: true
-            }
-        ) {
+        if !matches!(event.phase, ServerTickPhase::ServerTickEnd { world_running: true }) {
             return;
         }
         let Ok(rt) = runtime() else {
@@ -341,14 +325,8 @@ impl Hooks for FinalityLua {
                     ..Default::default()
                 });
             }
-            let tick = live_game_time.unwrap_or_else(|| {
-                rt.bridge()
-                    .lock()
-                    .unwrap()
-                    .scheduler
-                    .game_time()
-                    .saturating_add(1)
-            });
+            let tick = live_game_time
+                .unwrap_or_else(|| rt.bridge().lock().unwrap().scheduler.game_time().saturating_add(1));
             // Check unpacked dev mod folders for edits once per second (every 20 ticks).
             if tick % 20 == 0 {
                 if let Err(err) = rt.reload_if_changed() {
@@ -386,11 +364,7 @@ impl Hooks for FinalityLua {
         }
     }
 
-    fn entity_leave_level(
-        &self,
-        _: &mut dyn ServerHost,
-        event: &mut mod_api::EntityLeaveLevelEvent<'_>,
-    ) {
+    fn entity_leave_level(&self, _: &mut dyn ServerHost, event: &mut mod_api::EntityLeaveLevelEvent<'_>) {
         if let Ok(rt) = runtime() {
             let rt = rt.lock().unwrap();
             let mut b = rt.bridge().lock().unwrap();
@@ -418,9 +392,9 @@ impl Hooks for FinalityLua {
         if event.command.literals == ["ai_reload"] {
             match reload() {
                 Ok(generation) => {
-                    let _ = host.commands().feedback(Text::literal(format!(
-                        "Reloaded Luau AI scripts (gen {generation})"
-                    )));
+                    let _ = host
+                        .commands()
+                        .feedback(Text::literal(format!("Reloaded Luau AI scripts (gen {generation})")));
                 }
                 Err(err) => {
                     let _ = host
@@ -498,12 +472,7 @@ impl Hooks for FinalityLua {
                     let _ = ev_tbl.set("y", pos[1]);
                     let _ = ev_tbl.set("z", pos[2]);
                     let _ = ev_tbl.set("natural", !event.loaded_from_disk);
-                    rt.call_isolated(
-                        &mod_id,
-                        &format!("{}::on_spawned", event.kind),
-                        func,
-                        ev_tbl,
-                    );
+                    rt.call_isolated(&mod_id, &format!("{}::on_spawned", event.kind), func, ev_tbl);
                 }
             }
             let mut b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
@@ -709,7 +678,11 @@ impl Hooks for FinalityLua {
         let Ok(rt) = runtime() else {
             return mod_api::Flow::Continue;
         };
-        let item_id = event.click.stack.item().id(server);
+        let item_id = event
+            .click
+            .stack
+            .item()
+            .id(server);
         let actions = {
             let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
             let lua = rt.lua();
@@ -746,10 +719,9 @@ fn flush_actions(host: &mut dyn ServerHost, actions: Vec<PendingAction>) {
             }
             PendingAction::Tell { who, text } => {
                 // Safe server-level chat delivery without shelling out to raw commands where possible.
-                let _ = host.commands().run_command(&format!(
-                    "tellraw {who} {}",
-                    serde_json::json!({ "text": text })
-                ));
+                let _ = host
+                    .commands()
+                    .run_command(&format!("tellraw {who} {}", serde_json::json!({ "text": text })));
             }
             PendingAction::ActionBar { who, text } => {
                 let _ = host.commands().run_command(&format!(

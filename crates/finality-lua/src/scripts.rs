@@ -182,10 +182,7 @@ fn read_zip_scripts(path: &Path) -> Result<Vec<(String, String)>, String> {
         if entry.is_dir() {
             continue;
         }
-        let name = entry
-            .name()
-            .map_err(|e| format!("{}: {e}", path.display()))?
-            .replace('\\', "/");
+        let name = entry.name().map_err(|e| format!("{}: {e}", path.display()))?.replace('\\', "/");
         if !name.starts_with("scripts/") {
             continue;
         }

@@ -126,10 +126,7 @@ impl LuauRuntime {
             bundle,
         };
         runtime.install_globals()?;
-        runtime
-            .lua
-            .sandbox(true)
-            .map_err(|e| format!("luau sandbox: {e}"))?;
+        runtime.lua.sandbox(true).map_err(|e| format!("luau sandbox: {e}"))?;
         runtime.run_entries()?;
         Ok(runtime)
     }
@@ -195,13 +192,9 @@ impl LuauRuntime {
         }
         self.bundle = next;
         // Briefly unlock globals to reinstall fresh package.loaded/API tables, then re-sandbox.
-        self.lua
-            .sandbox(false)
-            .map_err(|e| format!("luau unsandbox: {e}"))?;
+        self.lua.sandbox(false).map_err(|e| format!("luau unsandbox: {e}"))?;
         self.install_globals()?;
-        self.lua
-            .sandbox(true)
-            .map_err(|e| format!("luau sandbox: {e}"))?;
+        self.lua.sandbox(true).map_err(|e| format!("luau sandbox: {e}"))?;
         self.run_entries()?;
         Ok(self.generation())
     }
@@ -239,15 +232,9 @@ impl LuauRuntime {
         let globals = lua.globals();
 
         // Remove `loadstring` (and `dofile`/`loadfile` if present) before locking the sandbox.
-        globals
-            .raw_set("loadstring", Value::Nil)
-            .map_err(|e| e.to_string())?;
-        globals
-            .raw_set("dofile", Value::Nil)
-            .map_err(|e| e.to_string())?;
-        globals
-            .raw_set("loadfile", Value::Nil)
-            .map_err(|e| e.to_string())?;
+        globals.raw_set("loadstring", Value::Nil).map_err(|e| e.to_string())?;
+        globals.raw_set("dofile", Value::Nil).map_err(|e| e.to_string())?;
+        globals.raw_set("loadfile", Value::Nil).map_err(|e| e.to_string())?;
 
         let package_loaded = lua.create_table().map_err(|e| e.to_string())?;
         let modkit_table = self.build_modkit_table().map_err(|e| e.to_string())?;
@@ -344,13 +331,14 @@ impl LuauRuntime {
                     lua.create_function(move |lua, (_self, kind): (Table, String)| {
                         {
                             let mut b = b_ent.lock().unwrap();
-                            b.registry.entities.entry(kind.clone()).or_insert_with(|| {
-                                EntityScriptDef {
+                            b.registry
+                                .entities
+                                .entry(kind.clone())
+                                .or_insert_with(|| EntityScriptDef {
                                     mod_id: m_id_ent.clone(),
                                     kind: kind.clone(),
                                     ..Default::default()
-                                }
-                            });
+                                });
                         }
                         let e_tbl = lua.create_table()?;
                         e_tbl.set("kind", kind.clone())?;
@@ -366,11 +354,11 @@ impl LuauRuntime {
                                     let entry = pair?;
                                     let priority: i32 = entry.get(1)?;
                                     let def: Table = entry.get(2)?;
-                                    let name: String = def
-                                        .get::<Option<String>>("name")?
-                                        .unwrap_or_else(|| format!("luau_goal_{priority}"));
-                                    let flags =
-                                        parse_goal_flags(def.get::<Option<Table>>("flags")?);
+                                    let name: String =
+                                        def.get::<Option<String>>("name")?.unwrap_or_else(|| {
+                                            format!("luau_goal_{priority}")
+                                        });
+                                    let flags = parse_goal_flags(def.get::<Option<Table>>("flags")?);
                                     let definition = lua.create_registry_value(def)?;
                                     goals.push(RegisteredGoal {
                                         priority,
@@ -400,11 +388,8 @@ impl LuauRuntime {
                                         move |lua, (_self, cb): (Table, Function)| {
                                             let key = lua.create_registry_value(cb)?;
                                             let mut b = b_cb.lock().unwrap();
-                                            let ent = b
-                                                .registry
-                                                .entities
-                                                .entry(k_cb.clone())
-                                                .or_default();
+                                            let ent =
+                                                b.registry.entities.entry(k_cb.clone()).or_default();
                                             if let Some(old) = ent.$field.replace(key) {
                                                 let _ = lua.remove_registry_value(old);
                                             }
@@ -440,12 +425,12 @@ impl LuauRuntime {
                             let spec = CommandSpec::parse(&m_id_cmd, &spec_str, perm_level)
                                 .map_err(mlua::Error::runtime)?;
                             let key = lua.create_registry_value(handler)?;
-                            b_cmd
-                                .lock()
-                                .unwrap()
-                                .registry
-                                .commands
-                                .push(RegisteredCommand { spec, handler: key });
+                            b_cmd.lock().unwrap().registry.commands.push(
+                                RegisteredCommand {
+                                    spec,
+                                    handler: key,
+                                },
+                            );
                             Ok(())
                         },
                     )?,
@@ -630,9 +615,8 @@ impl LuauRuntime {
                 let from = value_to_vec3(&from)?;
                 let to = value_to_vec3(&to)?;
                 let b = b_rblk.lock().unwrap();
-                let hit = crate::world_api::raycast_blocks(from, to, |x, y, z| {
-                    b.call_context.world.is_opaque(x, y, z)
-                });
+                let hit =
+                    crate::world_api::raycast_blocks(from, to, |x, y, z| b.call_context.world.is_opaque(x, y, z));
                 match hit {
                     Some(hit) => Ok(Value::Table(hit_to_lua(lua, &hit)?)),
                     None => Ok(Value::Nil),
@@ -751,17 +735,12 @@ impl LuauRuntime {
         panel_tbl.set(
             "set",
             lua.create_function(|lua, spec: Value| {
-                let json_val = crate::state::lua_value_to_json(&spec).ok_or_else(|| {
-                    mlua::Error::runtime("horizon.panel.set expects serializable values")
-                })?;
+                let json_val = crate::state::lua_value_to_json(&spec).ok_or_else(|| mlua::Error::runtime("horizon.panel.set expects serializable values"))?;
                 let mut obj = match json_val {
                     serde_json::Value::Object(m) => m,
                     _ => return Err(mlua::Error::runtime("horizon.panel.set expects a table")),
                 };
-                obj.insert(
-                    "op".to_owned(),
-                    serde_json::Value::String("upsert".to_owned()),
-                );
+                obj.insert("op".to_owned(), serde_json::Value::String("upsert".to_owned()));
                 let _ = lua;
                 crate::emit_panel_op_json(serde_json::Value::Object(obj).to_string());
                 Ok(())
@@ -938,12 +917,7 @@ impl LuauRuntime {
         };
         let player_val = player_table.map(Value::Table).unwrap_or(Value::Nil);
         self.bridge.lock().unwrap().call_context.feedback.clear();
-        self.call_isolated(
-            &mod_id,
-            &format!("command({usage})"),
-            func,
-            (player_val, args_table),
-        );
+        self.call_isolated(&mod_id, &format!("command({usage})"), func, (player_val, args_table));
         let mut b = self.bridge.lock().unwrap();
         let feedback = std::mem::take(&mut b.call_context.feedback);
         let actions = b.scheduler.take_actions();
@@ -951,11 +925,7 @@ impl LuauRuntime {
     }
 
     /// Dispatches `horizon.on(event_name, ...)` listeners matching `filter`.
-    pub fn dispatch_panel_action(
-        &self,
-        panel_id: &str,
-        payload: &serde_json::Value,
-    ) -> Vec<PendingAction> {
+    pub fn dispatch_panel_action(&self, panel_id: &str, payload: &serde_json::Value) -> Vec<PendingAction> {
         let listeners = {
             let b = self.bridge.lock().unwrap();
             b.registry
@@ -1057,11 +1027,7 @@ pub fn hit_to_lua(lua: &Lua, hit: &crate::world_api::RaycastHit) -> mlua::Result
     let t = lua.create_table()?;
     t.set(
         "block",
-        vec3_to_lua([
-            hit.block[0] as f64,
-            hit.block[1] as f64,
-            hit.block[2] as f64,
-        ]),
+        vec3_to_lua([hit.block[0] as f64, hit.block[1] as f64, hit.block[2] as f64]),
     )?;
     t.set("position", vec3_to_lua(hit.position))?;
     t.set(

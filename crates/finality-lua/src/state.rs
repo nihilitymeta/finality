@@ -28,8 +28,8 @@ impl Default for EntityAiState {
 
 impl EntityAiState {
     pub fn from_map(map: Map<String, JsonValue>) -> Self {
-        let json =
-            serde_json::to_string(&JsonValue::Object(map)).unwrap_or_else(|_| "{}".to_owned());
+        let json = serde_json::to_string(&JsonValue::Object(map))
+            .unwrap_or_else(|_| "{}".to_owned());
         Self { json }
     }
 
@@ -54,9 +54,7 @@ impl EntityAiState {
     pub fn decode_nbt(compound: &Compound) -> Result<Self, AttachmentError> {
         let mut map = Map::new();
         for (k, v) in compound.iter() {
-            if let Ok(key) = k.to_string() {
-                map.insert(key, nbt_to_json(v));
-            }
+            if let Ok(key) = k.to_string() { map.insert(key, nbt_to_json(v)); }
         }
         Ok(Self::from_map(map))
     }
@@ -151,9 +149,7 @@ pub fn nbt_to_json(tag: &Tag) -> JsonValue {
         Tag::Compound(compound) => {
             let mut map = Map::new();
             for (k, v) in compound.iter() {
-                if let Ok(key) = k.to_string() {
-                    map.insert(key, nbt_to_json(v));
-                }
+                if let Ok(key) = k.to_string() { map.insert(key, nbt_to_json(v)); }
             }
             JsonValue::Object(map)
         }

@@ -5,9 +5,11 @@
 //! `nearest`, `raycast_blocks`, `has_line_of_sight`) hits the live `&dyn Host` and
 //! `LevelRef` directly with zero `unsafe` and zero stale block caches.
 
-use crate::runtime::{LuauRuntime, hit_to_lua, player_to_lua, value_to_vec3, vec3_to_lua};
-use crate::sight::{BUDGET_MESSAGE, SightScan};
+use crate::runtime::{
+    LuauRuntime, hit_to_lua, player_to_lua, value_to_vec3, vec3_to_lua,
+};
 use crate::state::{lua_table_to_state, state_to_lua_table};
+use crate::sight::{BUDGET_MESSAGE, SightScan};
 use crate::world_api::{collect_nearby, collect_players, is_opaque_block_id, surface_height_at};
 use mlua::{Function, Table, Value};
 use mod_api::{BlockKey, Goal, GoalContext, GoalFlags};
@@ -140,11 +142,7 @@ impl LuauGoal {
             .map(|lvl| collect_players(host, lvl, dimension.as_deref().unwrap_or_default()))
             .unwrap_or_default();
         let nearest_player = {
-            let players = if live_players.is_empty() {
-                &population.players
-            } else {
-                &live_players
-            };
+            let players = if live_players.is_empty() { &population.players } else { &live_players };
             players.iter().min_by(|a, b| {
                 let da = dist_sq(a.position, pos);
                 let db = dist_sq(b.position, pos);
@@ -158,17 +156,9 @@ impl LuauGoal {
 
         let pop = population.as_ref();
         let neighbors = move |r: f64| {
-            if !r.is_finite() || r < 0.0 {
-                return Vec::new();
-            }
-            let live = level_opt
-                .map(|lvl| collect_nearby(host, lvl, entity_id, pos, r))
-                .unwrap_or_default();
-            if live.is_empty() {
-                pop.nearby(entity_id, pos, r)
-            } else {
-                live
-            }
+            if !r.is_finite() || r < 0.0 { return Vec::new(); }
+            let live = level_opt.map(|lvl| collect_nearby(host, lvl, entity_id, pos, r)).unwrap_or_default();
+            if live.is_empty() { pop.nearby(entity_id, pos, r) } else { live }
         };
         // One ray budget and one set of read caches per callback; see `sight.rs`.
         let sight = SightScan::<BlockKey>::new();
@@ -202,32 +192,13 @@ impl LuauGoal {
                 )?;
                 mob_table.set("data", data_table.clone())?;
                 mob_table.set("dimension", dimension.as_deref())?;
-                crate::perception::install(
-                    scope,
-                    &mob_table,
-                    crate::perception::Listener {
-                        id: entity_id,
-                        eyes,
-                        facing,
-                        noises: &pop.noises,
-                        level: level_opt,
-                        host,
-                        sight,
-                    },
-                )?;
-                crate::social::install(
-                    scope,
-                    &mob_table,
-                    crate::social::Observer {
-                        id: entity_id,
-                        pos,
-                        level: level_opt,
-                        owner: &self.mod_id,
-                        data: &data_table,
-                        bridge: rt.bridge(),
-                        population: pop,
-                    },
-                )?;
+                crate::perception::install(scope, &mob_table, crate::perception::Listener {
+                    id: entity_id, eyes, facing, noises: &pop.noises, level: level_opt, host, sight,
+                })?;
+                crate::social::install(scope, &mob_table, crate::social::Observer {
+                    id: entity_id, pos, level: level_opt, owner: &self.mod_id,
+                    data: &data_table, bridge: rt.bridge(), population: pop,
+                })?;
                 if let Some(np) = nearest_player {
                     mob_table.set("nearest_player", player_to_lua(lua, np)?)?;
                 }
@@ -236,10 +207,8 @@ impl LuauGoal {
                 mob_table.set(
                     "block",
                     scope.create_function(move |_, (_self, x, y, z): (Table, i32, i32, i32)| {
-                        Ok(
-                            level_opt
-                                .and_then(|lvl| lvl.block(host, [x, y, z]).map(|b| b.id(host))),
-                        )
+                        Ok(level_opt
+                            .and_then(|lvl| lvl.block(host, [x, y, z]).map(|b| b.id(host))))
                     })?,
                 )?;
                 mob_table.set(
@@ -277,9 +246,7 @@ impl LuauGoal {
                     "raycast_blocks",
                     scope.create_function(move |lua, (_self, to): (Table, Value)| {
                         let target = value_to_vec3(&to)?;
-                        let Some(lvl) = level_opt else {
-                            return Ok(Value::Nil);
-                        };
+                        let Some(lvl) = level_opt else { return Ok(Value::Nil) };
                         let hit = sight
                             .cast(
                                 eye_pos,
@@ -298,9 +265,7 @@ impl LuauGoal {
                     "has_line_of_sight",
                     scope.create_function(move |_, (_self, to): (Table, Value)| {
                         let target = value_to_vec3(&to)?;
-                        let Some(lvl) = level_opt else {
-                            return Ok(false);
-                        };
+                        let Some(lvl) = level_opt else { return Ok(false) };
                         sight
                             .cast(
                                 eye_pos,
@@ -337,14 +302,7 @@ impl LuauGoal {
                 mob_table.set(
                     "navigate_to",
                     scope.create_function(
-                        move |_,
-                              (_self, a, b, c, d): (
-                            Table,
-                            Value,
-                            f64,
-                            Option<f64>,
-                            Option<f64>,
-                        )| {
+                        move |_, (_self, a, b, c, d): (Table, Value, f64, Option<f64>, Option<f64>)| {
                             let (target, speed) = parse_nav_args(a, b, c, d)?;
                             c_nav.lock().unwrap().move_to = Some((target, speed));
                             Ok(true)
@@ -355,14 +313,7 @@ impl LuauGoal {
                 mob_table.set(
                     "move_to",
                     scope.create_function(
-                        move |_,
-                              (_self, a, b, c, d): (
-                            Table,
-                            Value,
-                            f64,
-                            Option<f64>,
-                            Option<f64>,
-                        )| {
+                        move |_, (_self, a, b, c, d): (Table, Value, f64, Option<f64>, Option<f64>)| {
                             let (target, speed) = parse_nav_args(a, b, c, d)?;
                             c_move.lock().unwrap().move_to = Some((target, speed));
                             Ok(true)
@@ -373,14 +324,7 @@ impl LuauGoal {
                 mob_table.set(
                     "move_toward",
                     scope.create_function(
-                        move |_,
-                              (_self, a, b, c, d): (
-                            Table,
-                            Value,
-                            f64,
-                            Option<f64>,
-                            Option<f64>,
-                        )| {
+                        move |_, (_self, a, b, c, d): (Table, Value, f64, Option<f64>, Option<f64>)| {
                             let (target, speed) = parse_nav_args(a, b, c, d)?;
                             c_mt.lock().unwrap().move_to = Some((target, speed));
                             Ok(true)

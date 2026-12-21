@@ -1,8 +1,8 @@
-use finality_lua::state::{lua_table_to_state, state_to_lua_table};
 use finality_lua::{
     CommandSpec, EntityAiState, LuauRuntime, ScriptPackage, WorldView, has_line_of_sight,
     load_bundle, raycast_blocks,
 };
+use finality_lua::state::{lua_table_to_state, state_to_lua_table};
 use mlua::{Function, Table, Value};
 use mod_api::{CommandArgument, CommandArgumentValue, CommandInvocation, DimensionKey};
 use std::collections::HashMap;
@@ -669,10 +669,7 @@ fn entity_ai_state_round_trips_native_nested_nbt() {
     assert_eq!(out["psychology"]["avoidance"], 0.75);
     assert_eq!(out["psychology"]["alert"], true);
     assert_eq!(out["psychology"]["last_seen_tick"], 123456);
-    assert_eq!(
-        out["psychology"]["tags"],
-        serde_json::json!(["loud", "fast"])
-    );
+    assert_eq!(out["psychology"]["tags"], serde_json::json!(["loud", "fast"]));
 }
 
 #[test]
@@ -735,10 +732,7 @@ end)
     let mut inv = CommandInvocation::new(
         vec!["sched".to_owned(), "greet".to_owned()],
         vec![
-            CommandArgument::new(
-                "name".to_owned(),
-                CommandArgumentValue::String("Alex".into()),
-            ),
+            CommandArgument::new("name".to_owned(), CommandArgumentValue::String("Alex".into())),
             CommandArgument::new("n".to_owned(), CommandArgumentValue::Number(7.0)),
         ],
         DimensionKey::OVERWORLD,
@@ -758,7 +752,10 @@ fn native_raycast_blocks_and_line_of_sight_and_world_reads() {
     blocks.insert((2, 70, 2), "minecraft:glass".to_owned());
 
     let world = TestWorld { blocks };
-    assert_eq!(world.block_id(5, 64, 0).as_deref(), Some("minecraft:stone"));
+    assert_eq!(
+        world.block_id(5, 64, 0).as_deref(),
+        Some("minecraft:stone")
+    );
     assert_eq!(world.surface_height(5, 0), Some(65));
 
     // Blocked by stone wall at x = 5.
