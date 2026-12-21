@@ -272,6 +272,8 @@ pub enum PanelOp {
     Sync { id: String },
     /// Reads mod fonts and images again on next use.
     ReloadAssets,
+    /// Removes every panel, for a new or ended connection.
+    Clear,
 }
 
 /// User interaction emitted when a widget inside a declared panel is used.
@@ -397,6 +399,10 @@ impl PanelManager {
                 }
             }
             PanelOp::ReloadAssets => self.assets.clear(),
+            PanelOp::Clear => {
+                self.panels.clear();
+                self.state.clear();
+            }
         }
     }
 

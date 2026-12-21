@@ -1,8 +1,21 @@
 -- A resizable terminal: more columns and rows appear as the window grows.
 local CELL_W, CELL_H, BAR, PAD = 8, 16, 26, 8
 
-local lines = { "Finality demo terminal", 'Type "help" and press Enter.', "" }
-local input = ""
+-- What each player has typed and seen, by UUID: everyone has a terminal of their own.
+local sessions = {}
+
+local function session(player)
+	local s = sessions[player.uuid]
+	if not s then
+		s = { lines = { "Finality demo terminal", 'Type "help" and press Enter.', "" }, input = "" }
+		sessions[player.uuid] = s
+	end
+	return s
+end
+
+horizon.on("player_leave", function(player)
+	sessions[player.uuid] = nil
+end)
 
 local win = horizon.ui.window({
 	id = "finality_custom_ui:terminal",
@@ -28,17 +41,19 @@ local commands = {
 	time = function()
 		return `game time {horizon.game_time()}`
 	end,
-	clear = function()
-		table.clear(lines)
+	clear = function(player)
+		table.clear(session(player).lines)
 		return nil
 	end,
-	exit = function()
-		win:close()
+	exit = function(player)
+		win:close(player)
 		return nil
 	end,
 }
 
 win:canvas(function(g)
+	local s = session(g.player)
+	local lines, input = s.lines, s.input
 	g:text(12, 5, "terminal", { color = "#52d77b", size = 13 })
 	g:text(g.width - 18, 3, "×", { color = "#52d77b", size = 17 })
 	g:line(0, BAR, g.width, BAR, "#1f4d2e")
@@ -65,38 +80,42 @@ end, {
 })
 
 win:on("text", function(e)
-	input ..= e.text
-	win:redraw()
+	local s = session(e.player)
+	s.input ..= e.text
+	win:redraw(e.player)
 end)
 
 win:on("paste", function(e)
-	input ..= string.gsub(e.text, "%c", " ")
-	win:redraw()
+	local s = session(e.player)
+	s.input ..= string.gsub(e.text, "%c", " ")
+	win:redraw(e.player)
 end)
 
 win:on("key", function(e)
 	if not e.pressed then
 		return
 	end
+	local s = session(e.player)
+	local lines, input = s.lines, s.input
 	if e.key == "Backspace" then
-		input = string.sub(input, 1, -2)
+		s.input = string.sub(input, 1, -2)
 	elseif e.key == "Enter" then
 		table.insert(lines, "> " .. input)
 		local run = commands[input]
-		local reply = if run then run() elseif input == "" then nil else `unknown command "{input}"`
+		local reply = if run then run(e.player) elseif input == "" then nil else `unknown command "{input}"`
 		if reply then
 			table.insert(lines, reply)
 		end
-		input = ""
+		s.input = ""
 	else
 		return
 	end
-	win:redraw()
+	win:redraw(e.player)
 end)
 
 win:on("click", function(e)
-	if e.y < BAR and e.x > win.width - 30 then
-		win:close()
+	if e.y < BAR and e.x > e.width - 30 then
+		win:close(e.player)
 	end
 end)
 

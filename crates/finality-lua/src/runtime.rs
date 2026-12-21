@@ -7,6 +7,7 @@ use crate::scheduler::{PendingAction, Scheduler};
 use crate::reload::{ScriptSet, mod_of, unit_of, validate_set};
 use crate::scripts::{LoadedScript, ScriptBundle, ScriptPackage, load_bundle};
 use crate::state::EntityAiState;
+use crate::ui_players::UiPlayers;
 use crate::world_api::{EmptyWorldView, NearbyEntitySnapshot, PlayerSnapshot, WorldView};
 use mlua::{FromLua, Function, Lua, RegistryKey, Table, Value, Vector};
 use mod_api::GoalFlags;
@@ -105,6 +106,8 @@ pub struct SharedBridge {
     /// Latest log lines emitted via `horizon.log(...)` (useful for tests & diagnostics).
     pub logs: Vec<String>,
     pub(crate) social: crate::social::SocialWorld,
+    /// Panels and windows of the players on this server.
+    pub ui: UiPlayers,
     /// Entity IDs whose `EntityAiState` changed in memory and need committing to NBT.
     pub dirty_states: HashSet<u32>,
 }
@@ -691,52 +694,35 @@ impl LuauRuntime {
         )?;
 
         let panel_tbl = lua.create_table()?;
+        let bridge = self.bridge.clone();
         panel_tbl.set(
             "set",
-            lua.create_function(|lua, spec: Value| {
-                let json_val = crate::state::lua_value_to_json(&spec).ok_or_else(|| mlua::Error::runtime("horizon.panel.set expects serializable values"))?;
-                let mut obj = match json_val {
-                    serde_json::Value::Object(m) => m,
-                    _ => return Err(mlua::Error::runtime("horizon.panel.set expects a table")),
+            lua.create_function(move |_, (spec, player): (Value, Value)| {
+                let json = crate::state::lua_value_to_json(&spec)
+                    .ok_or_else(|| mlua::Error::runtime("horizon.panel.set expects serializable values"))?;
+                let serde_json::Value::Object(mut op) = json else {
+                    return Err(mlua::Error::runtime("horizon.panel.set expects a table"));
                 };
-                obj.insert("op".to_owned(), serde_json::Value::String("upsert".to_owned()));
-                let _ = lua;
-                crate::emit_panel_op_json(serde_json::Value::Object(obj).to_string());
-                Ok(())
+                op.insert("op".to_owned(), "upsert".into());
+                emit_ui(&bridge, op.into(), &player)
             })?,
         )?;
-        panel_tbl.set(
-            "open",
-            lua.create_function(|_, id: String| {
-                let payload = serde_json::json!({ "op": "set_open", "id": id, "open": true });
-                crate::emit_panel_op_json(payload.to_string());
-                Ok(())
-            })?,
-        )?;
-        panel_tbl.set(
-            "close",
-            lua.create_function(|_, id: String| {
-                let payload = serde_json::json!({ "op": "set_open", "id": id, "open": false });
-                crate::emit_panel_op_json(payload.to_string());
-                Ok(())
-            })?,
-        )?;
-        panel_tbl.set(
-            "toggle",
-            lua.create_function(|_, id: String| {
-                let payload = serde_json::json!({ "op": "toggle", "id": id });
-                crate::emit_panel_op_json(payload.to_string());
-                Ok(())
-            })?,
-        )?;
-        panel_tbl.set(
-            "remove",
-            lua.create_function(|_, id: String| {
-                let payload = serde_json::json!({ "op": "remove", "id": id });
-                crate::emit_panel_op_json(payload.to_string());
-                Ok(())
-            })?,
-        )?;
+        for (name, op) in [
+            ("open", serde_json::json!({ "op": "set_open", "open": true })),
+            ("close", serde_json::json!({ "op": "set_open", "open": false })),
+            ("toggle", serde_json::json!({ "op": "toggle" })),
+            ("remove", serde_json::json!({ "op": "remove" })),
+        ] {
+            let bridge = self.bridge.clone();
+            panel_tbl.set(
+                name,
+                lua.create_function(move |_, (id, player): (String, Value)| {
+                    let mut op = op.clone();
+                    op["id"] = id.into();
+                    emit_ui(&bridge, op, &player)
+                })?,
+            )?;
+        }
         let b_panel = self.bridge.clone();
         panel_tbl.set(
             "on_action",
@@ -754,11 +740,14 @@ impl LuauRuntime {
         )?;
         h.set("ui", self.build_ui_table()?)?;
         h.set("panel", panel_tbl)?;
+        let b_inspect = self.bridge.clone();
         h.set(
             "inspect_entity",
-            lua.create_function(|_, (id, label): (u32, Option<String>)| {
-                crate::request_inspect_entity(id, label.unwrap_or_else(|| "entity".to_owned()));
-                Ok(())
+            lua.create_function(move |_, (id, label, player): (u32, Option<String>, Value)| {
+                crate::note_inspect();
+                let label = label.unwrap_or_else(|| "entity".to_owned());
+                let op = serde_json::json!({ "op": "inspect_entity", "id": id, "label": label });
+                emit_ui(&b_inspect, op, &player)
             })?,
         )?;
         let b_log = self.bridge.clone();
@@ -877,10 +866,10 @@ impl LuauRuntime {
     /// Builds `horizon.ui` from `ui.luau`.
     fn build_ui_table(&self) -> mlua::Result<Table> {
         let bridge = self.bridge.clone();
-        let emit = self.lua.create_function(move |_, op: Value| {
+        let emit = self.lua.create_function(move |_, (op, player): (Value, Value)| {
             let json = crate::state::lua_value_to_json(&op)
                 .ok_or_else(|| mlua::Error::runtime("horizon.ui expects serializable values"))?;
-            if let Some(id) = json.get("id").and_then(|id| id.as_str()) {
+            if let Some(id) = json.get("id").and_then(|id| id.as_str()).filter(|_| player.is_nil()) {
                 let mut b = bridge.lock().unwrap();
                 let owner = b.call_context.mod_id.clone();
                 let windows = &mut b.registry.ui_windows;
@@ -890,8 +879,21 @@ impl LuauRuntime {
                     _ => {}
                 }
             }
-            crate::emit_panel_op_json(json.to_string());
-            Ok(())
+            emit_ui(&bridge, json, &player)
+        })?;
+        // The players who have a window open.
+        let bridge = self.bridge.clone();
+        let viewers = self.lua.create_function(move |lua, id: String| {
+            let b = bridge.lock().unwrap();
+            let online = b.call_context.world.players();
+            let players = b.ui.viewers(&id).into_iter().map(|(uuid, name)| {
+                match online.iter().find(|p| p.uuid == uuid) {
+                    Some(player) => player_to_lua(lua, player),
+                    // Joined this very tick.
+                    None => lua.create_table_from([("uuid", uuid), ("name", name)]),
+                }
+            });
+            lua.create_sequence_from(players.collect::<mlua::Result<Vec<_>>>()?)
         })?;
         // One window per id: declaring it again replaces its listener too.
         let bridge = self.bridge.clone();
@@ -917,12 +919,40 @@ impl LuauRuntime {
         self.lua
             .load(include_str!("ui.luau"))
             .set_name("=horizon.ui")
-            .call((emit, on_action, log))
+            .call((emit, on_action, viewers, log))
     }
 
-    /// Runs the `horizon.panel.on_action` listeners of a panel. Game actions they queue
-    /// (`run_command`, `summon`, ...) stay queued for the next server tick.
-    pub fn dispatch_panel_action(&self, panel_id: &str, payload: &serde_json::Value) {
+    /// Handles one `PanelAction` a player's client sent: checks that it is about a panel this
+    /// player has open, then runs the panel's listeners with `player` filled in. Game actions
+    /// they queue (`run_command`, `summon`, ...) stay queued for the caller.
+    pub fn dispatch_player_action(&self, player: &PlayerSnapshot, action: serde_json::Value) {
+        let text = |name: &str| action.get(name).and_then(|v| v.as_str());
+        let (Some(panel_id), Some(kind)) = (text("panel_id"), text("kind")) else {
+            return;
+        };
+        {
+            let mut b = self.bridge.lock().unwrap();
+            if !b.ui.is_open(&player.uuid, panel_id) {
+                return;
+            }
+            if kind == "close" {
+                b.ui.closed_by_player(&player.uuid, panel_id);
+            }
+            b.call_context.feedback.clear();
+        }
+        let arg = crate::state::json_to_lua_value(&self.lua, &action);
+        if let (Ok(Value::Table(arg)), Ok(player)) = (arg, player_to_lua(&self.lua, player)) {
+            let _ = arg.set("player", player);
+            self.dispatch_panel_action(panel_id, arg);
+        }
+        // `horizon.feedback` answers the player, as in a command.
+        let mut b = self.bridge.lock().unwrap();
+        for text in std::mem::take(&mut b.call_context.feedback) {
+            b.scheduler.queue_action(PendingAction::Tell { who: player.name.clone(), text });
+        }
+    }
+
+    fn dispatch_panel_action(&self, panel_id: &str, arg: Table) {
         let listeners = {
             let b = self.bridge.lock().unwrap();
             b.registry
@@ -941,9 +971,6 @@ impl LuauRuntime {
         if listeners.is_empty() {
             return;
         }
-        let Ok(arg) = crate::state::json_to_lua_value(&self.lua, payload) else {
-            return;
-        };
         for (mod_id, func) in listeners {
             let _ = self.call_isolated(
                 &mod_id,
@@ -986,6 +1013,28 @@ impl LuauRuntime {
         }
         self.bridge.lock().unwrap().scheduler.take_actions()
     }
+}
+
+/// Queues a UI operation for `player` (a player table, name or UUID), or for everyone if nil.
+fn emit_ui(bridge: &Mutex<SharedBridge>, op: serde_json::Value, player: &Value) -> mlua::Result<()> {
+    let who = match player {
+        Value::Nil => {
+            bridge.lock().unwrap().ui.emit(op, None);
+            return Ok(());
+        }
+        Value::String(who) => who.to_str()?.to_owned(),
+        Value::Table(player) => player.get("uuid")?,
+        other => {
+            let kind = other.type_name();
+            return Err(mlua::Error::runtime(format!("expected a player, their name or UUID, got {kind}")));
+        }
+    };
+    let mut b = bridge.lock().unwrap();
+    // Someone who just left has no windows any more.
+    if let Some(uuid) = b.ui.find(&who).map(str::to_owned) {
+        b.ui.emit(op, Some(&uuid));
+    }
+    Ok(())
 }
 
 impl SharedBridge {

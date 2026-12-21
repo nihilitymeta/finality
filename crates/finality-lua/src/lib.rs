@@ -15,6 +15,8 @@ pub mod scripts;
 mod sight;
 mod social;
 pub mod state;
+mod ui_net;
+pub mod ui_players;
 pub mod world_api;
 
 pub use commands::CommandSpec;
@@ -33,7 +35,6 @@ use mod_api::{
     LivingIncomingDamageEvent, PlayerTickPostEvent, RegisterCommandsEvent, Registrar,
     RegistrationContext, RunModCommandEvent, ServerHost, ServerTickEvent, ServerTickPhase, Text,
 };
-use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Manifest for registering `finality_lua` as a built-in mod in `horizon-mod-host`.
@@ -53,53 +54,15 @@ static RUNTIME: OnceLock<Arc<Mutex<LuauRuntime>>> = OnceLock::new();
 static INSPECT_ENTITY_CB: OnceLock<fn(u32, String)> = OnceLock::new();
 static PANEL_OP_CB: OnceLock<fn(String)> = OnceLock::new();
 
-/// Registers a host-provided callback receiving JSON-serialized `PanelOp` payloads.
+/// Registers the client's callback receiving the JSON-serialized `PanelOp`s the server sends.
 pub fn set_panel_op_handler(cb: fn(String)) {
     let _ = PANEL_OP_CB.set(cb);
 }
 
-/// Forwards a JSON-serialized `PanelOp` to the registered host UI handler, if any.
-pub fn emit_panel_op_json(json: String) {
-    if let Some(cb) = PANEL_OP_CB.get() {
-        cb(json);
-    }
-}
-
-/// UI events waiting for the Luau runtime, oldest first.
-static PANEL_ACTIONS: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
-const MAX_PANEL_ACTIONS: usize = 4096;
-
-/// Dispatches a JSON-serialized `PanelAction` from the host UI into registered Luau listeners.
-///
-/// Runs right away when the runtime is free. While the server thread holds it, the event waits
-/// in order for the next event or server tick, so no click or key press is lost.
+/// Takes a JSON-serialized `PanelAction` from this client's UI, to be sent to the scripts on
+/// the server with the next client tick.
 pub fn dispatch_panel_action_json(json: &str) {
-    {
-        let mut queue = PANEL_ACTIONS.lock().unwrap_or_else(|e| e.into_inner());
-        if queue.len() >= MAX_PANEL_ACTIONS {
-            log::warn!("[finality_lua] too many UI events waiting; dropping the oldest");
-            queue.pop_front();
-        }
-        queue.push_back(json.to_owned());
-    }
-    let Ok(rt) = runtime() else {
-        return;
-    };
-    if let Ok(rt) = rt.try_lock() {
-        run_panel_actions(&rt);
-    }
-}
-
-fn run_panel_actions(rt: &LuauRuntime) {
-    loop {
-        let next = PANEL_ACTIONS.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
-        let Some(json) = next else { return };
-        let Ok(action) = serde_json::from_str::<serde_json::Value>(&json) else {
-            continue;
-        };
-        let panel_id = action.get("panel_id").and_then(|v| v.as_str()).unwrap_or_default();
-        rt.dispatch_panel_action(panel_id, &action);
-    }
+    ui_net::queue_action(json);
 }
 
 /// Reads a font or image that a script named, such as `assets/my_mod/font/terminal.ttf`,
@@ -120,12 +83,9 @@ std::thread_local! {
     static INSPECT_FIRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Forwards an entity inspection request to the registered host callback, if any.
-pub fn request_inspect_entity(id: u32, label: String) {
-    if let Some(cb) = INSPECT_ENTITY_CB.get() {
-        INSPECT_FIRED.with(|f| f.set(true));
-        cb(id, label);
-    }
+/// Notes that the running callback opened an inspector, so an interaction counts as handled.
+pub(crate) fn note_inspect() {
+    INSPECT_FIRED.with(|f| f.set(true));
 }
 
 fn package_store() -> &'static Mutex<Vec<ScriptPackage>> {
@@ -341,6 +301,7 @@ pub struct FinalityLua;
 impl Hooks for FinalityLua {
     fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
         r.register_command_argument("reload_target", ReloadTarget);
+        ui_net::register(r);
         let rt = match runtime() {
             Ok(rt) => rt,
             Err(err) => {
@@ -418,7 +379,6 @@ impl Hooks for FinalityLua {
                     Err(err) => log::warn!("[finality_lua] hot-reload skipped: {err}"),
                 }
             }
-            run_panel_actions(&rt);
             rt.tick_scheduler(Some(tick))
         };
         if commands_changed {
@@ -426,6 +386,48 @@ impl Hooks for FinalityLua {
         }
         flush_actions(host, actions);
         flush_dirty_states(host, &rt);
+        ui_net::flush(host, &rt);
+    }
+
+    fn player_logged_in(&self, host: &mut dyn ServerHost, event: &mut mod_api::PlayerLoggedInEvent<'_>) {
+        let (Some(player), Ok(rt)) = (host.player(event.player), runtime()) else {
+            return;
+        };
+        let snap = world_api::snapshot_player(host, player, "");
+        let actions = {
+            let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+            rt.bridge().lock().unwrap_or_else(|e| e.into_inner()).ui.join(&snap.uuid, &snap.name);
+            match runtime::player_to_lua(rt.lua(), &snap) {
+                Ok(player) => rt.dispatch_event("player_join", None, player),
+                Err(_) => Vec::new(),
+            }
+        };
+        flush_actions(host, actions);
+        ui_net::flush(host, &rt);
+    }
+
+    fn player_leaving(&self, host: &mut dyn ServerHost, event: &mut mod_api::PlayerLeavingEvent<'_>) {
+        let (Some(player), Ok(rt)) = (host.player(event.player), runtime()) else {
+            return;
+        };
+        let snap = world_api::snapshot_player(host, player, "");
+        let actions = {
+            let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+            rt.bridge().lock().unwrap_or_else(|e| e.into_inner()).ui.leave(&snap.uuid);
+            match runtime::player_to_lua(rt.lua(), &snap) {
+                Ok(player) => rt.dispatch_event("player_leave", None, player),
+                Err(_) => Vec::new(),
+            }
+        };
+        flush_actions(host, actions);
+    }
+
+    fn client_tick_post(&self, host: &mut dyn mod_api::ClientHost, _: &mut mod_api::ClientTickPostEvent) {
+        ui_net::send_actions(host);
+    }
+
+    fn client_disconnecting(&self, _: &dyn mod_api::ClientHost, _: &mut mod_api::ClientDisconnectingEvent) {
+        ui_net::disconnected();
     }
 
     fn vanilla_game_event(
@@ -447,6 +449,7 @@ impl Hooks for FinalityLua {
             let rt = rt.lock().unwrap();
             let mut b = rt.bridge().lock().unwrap();
             b.social = Default::default();
+            b.ui.clear_players();
             b.entity_states.clear();
             b.dirty_states.clear();
             b.call_context = Default::default();
@@ -517,6 +520,7 @@ impl Hooks for FinalityLua {
             let _ = host.commands().feedback(Text::literal(line));
         }
         flush_actions(host, actions);
+        ui_net::flush(host, &rt);
         if matched {
             mod_api::Flow::Cancel
         } else {

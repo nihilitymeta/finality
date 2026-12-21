@@ -212,6 +212,9 @@ export type Modkit = {
     tell: (who: string, text: string) -> (),
 }
 
+-- A player table, or a player's name or UUID
+export type PlayerRef = PlayerInfo | string
+
 -- "#rgb", "#rrggbb", "#rrggbbaa", or { r, g, b [, a] } from 0 to 255
 export type UiColor = string | { number }
 
@@ -245,6 +248,7 @@ export type UiText = UiColor | {
 
 -- Coordinates are UI points from the canvas's top-left corner.
 export type UiCanvas = {
+    player: PlayerInfo, -- who this is drawn for
     width: number,
     height: number,
     rect: (self: UiCanvas, x: number, y: number, w: number, h: number, style: UiShape?) -> (),
@@ -285,9 +289,10 @@ export type UiWindowSpec = {
 
 -- Fields present depend on the event; see finality/docs/scripting.md.
 export type UiEvent = {
+    player: PlayerInfo, -- whose window it happened in
     x: number,
     y: number,
-    width: number,
+    width: number, -- canvas size; in `resize`, the window's
     height: number,
     button: "left" | "right" | "middle",
     dragging: boolean,
@@ -308,23 +313,22 @@ export type UiEventName =
 
 export type UiWindow = {
     id: string,
-    is_open: boolean,
-    width: number?, -- canvas size, once it has been shown
-    height: number?,
     canvas: (self: UiWindow, draw: (g: UiCanvas) -> (), options: UiCanvasOptions?) -> UiWindow,
-    redraw: (self: UiWindow) -> (),
+    -- `player` in these: only for that player; everyone without it.
+    redraw: (self: UiWindow, player: PlayerRef?) -> (),
     on: ((self: UiWindow, name: UiEventName, cb: (e: UiEvent) -> ()) -> UiWindow)
         & ((self: UiWindow, name: "action", cb: (action: PanelAction) -> ()) -> UiWindow),
     set: (self: UiWindow, changes: { [string]: any }) -> (),
-    open: (self: UiWindow) -> (),
-    close: (self: UiWindow) -> (),
-    toggle: (self: UiWindow) -> (),
+    viewers: (self: UiWindow) -> { PlayerInfo }, -- who has it open
+    open: (self: UiWindow, player: PlayerRef?) -> (),
+    close: (self: UiWindow, player: PlayerRef?) -> (),
+    toggle: (self: UiWindow, player: PlayerRef?) -> (),
     remove: (self: UiWindow) -> (),
-    set_pos: (self: UiWindow, x: number, y: number) -> (),
-    set_size: (self: UiWindow, width: number, height: number) -> (),
-    focus: (self: UiWindow) -> (),
-    minimize: (self: UiWindow) -> (),
-    restore: (self: UiWindow) -> (),
+    set_pos: (self: UiWindow, x: number, y: number, player: PlayerRef?) -> (),
+    set_size: (self: UiWindow, width: number, height: number, player: PlayerRef?) -> (),
+    focus: (self: UiWindow, player: PlayerRef?) -> (),
+    minimize: (self: UiWindow, player: PlayerRef?) -> (),
+    restore: (self: UiWindow, player: PlayerRef?) -> (),
 }
 
 export type UiApi = {
@@ -332,6 +336,7 @@ export type UiApi = {
 }
 
 export type PanelAction = {
+    player: PlayerInfo,
     panel_id: string,
     widget_id: string,
     kind: string,
@@ -358,11 +363,12 @@ export type PanelSpec = {
 }
 
 export type PanelApi = {
-    set: (spec: PanelSpec) -> (),
-    open: (id: string) -> (),
-    close: (id: string) -> (),
-    toggle: (id: string) -> (),
-    remove: (id: string) -> (),
+    -- With `player`, only that player gets, sees or loses the panel; everyone without it.
+    set: (spec: PanelSpec, player: PlayerRef?) -> (),
+    open: (id: string, player: PlayerRef?) -> (),
+    close: (id: string, player: PlayerRef?) -> (),
+    toggle: (id: string, player: PlayerRef?) -> (),
+    remove: (id: string, player: PlayerRef?) -> (),
     on_action: (panel_id: string, cb: (action: PanelAction) -> ()) -> (),
 }
 
@@ -385,7 +391,7 @@ export type HorizonApi = {
     feedback: (text: string) -> (),
     panel: PanelApi,
     ui: UiApi,
-    inspect_entity: (id: number, label: string?) -> (),
+    inspect_entity: (id: number, label: string?, player: PlayerRef?) -> (),
     log: (text: string) -> (),
 }
 

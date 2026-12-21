@@ -48,7 +48,7 @@ See [`finality/examples/inspector_stick/`](../examples/inspector_stick/README.md
 ## Architecture for future complex UIs
 
 - Keep `finality-ui` decoupled from `finality-lua`.
-- For multiplayer UIs, validate mutations server-side and pass snapshots/actions over Horizon's mod payload channel (`crates/horizon-mod-api/src/parts/payloads/`).
+- For multiplayer UIs, use `horizon.ui` / `horizon.panel` from server scripts ([`scripting.md`](scripting.md#players-and-servers)); a Rust subsystem can send its own payloads (`crates/horizon-mod-api/src/parts/payloads/`). Either way, validate what clients send on the server.
 
 ## Generic declarative panel schema (`src/panels.rs`)
 
@@ -68,6 +68,7 @@ Colours are `"#rgb"`, `"#rrggbb"`, `"#rrggbbaa"` or `[r, g, b]` / `[r, g, b, a]`
 - `set_canvas` — `{ id, canvas, draw }`: replaces what a canvas shows
 - `sync` — `{ id }`: reports canvas sizes and the window rectangle again
 - `reload_assets` — reads mod fonts and images again on next use
+- `clear` — removes every panel; sent when a player joins and applied when they leave
 
 ### `PanelElement` (`type` tag)
 - **Layouts:** `heading`, `text`, `separator`, `row` (`children`), `section` (`title`, `default_open`, `children`), `stat_grid` (`items`, `columns`), `button_grid` (`columns`, `buttons`)
@@ -81,7 +82,7 @@ Colours are `"#rgb"`, `"#rrggbb"`, `"#rrggbbaa"` or `[r, g, b]` / `[r, g, b, a]`
 `src/assets.rs` resolves `"<mod_id>:<path>"` through a byte loader the host installs (`set_asset_loader`, wired in `crates/horizon-game/src/lib.rs` to `finality_lua::read_package_asset`), so this crate knows nothing about mod packages.
 
 ### `PanelAction` payload (emitted to `horizon.panel.on_action`)
-`{ panel_id, widget_id, kind, value?, command? }`. When `command` is present, `horizon-client` runs it through `handle_chat_input` and also forwards the JSON action to `finality-lua`.
+`{ panel_id, widget_id, kind, value?, command? }`. When `command` is present, `horizon-client` runs it through `handle_chat_input` and also forwards the JSON action to `finality-lua`, which sends it to the server's scripts with `player` added.
 
 ### Example consumer
 `nihilitymeta/horizon-parasite-mod` (`luau-port`, `scripts/finality/ui.lua`) defines 4 panels via `/finality ui [list|hud|tune|spawner|all]`: **Tracked Mobs** (with per-row **Locate** button), **Live Watch HUD** (with **Locate** button), **Mob Tuning**, and **Test Spawner**.

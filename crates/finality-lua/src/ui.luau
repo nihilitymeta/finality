@@ -1,6 +1,9 @@
 -- `horizon.ui`: windows a mod styles and draws itself, on top of the same operations as
 -- `horizon.panel`. Loaded by `runtime.rs`, which passes in the operation emitter.
-local emit, on_action, log = ...
+--
+-- Scripts run on the server and every player has their own view of a window. Methods that end in
+-- `player` act for that player, or for everyone without one.
+local emit, on_action, viewers, log = ...
 
 local ui = {}
 
@@ -101,7 +104,8 @@ local function send(win)
 	emit(spec)
 end
 
-local function fire(win, name, event)
+local function fire(win, name, event, player)
+	event.player = player
 	for _, callback in win._listeners[name] or {} do
 		local ok, err = pcall(callback, event)
 		if not ok then
@@ -111,19 +115,28 @@ local function fire(win, name, event)
 end
 
 local function handle(win, action)
-	local kind, value = action.kind, action.value or {}
+	local player = action.player
+	local kind, value = action.kind, action.value
+	local event = if type(value) == "table" then value else {}
 	if kind == "canvas_resize" then
-		win.width, win.height = value.width, value.height
-		win:redraw()
+		-- The numbers come from the player's client.
+		local width, height = tonumber(event.width), tonumber(event.height)
+		if width and height and width >= 0 and height >= 0 and width <= 100000 and height <= 100000 then
+			win._sizes[player.uuid] = { width, height }
+			win:redraw(player)
+		end
 	elseif kind == "close" then
-		win.is_open = false
-		fire(win, "close", {})
+		fire(win, "close", {}, player)
 	elseif string.sub(kind, 1, 7) == "canvas_" then
-		fire(win, string.sub(kind, 8), value)
+		local size = win._sizes[player.uuid]
+		if size then
+			event.width, event.height = size[1], size[2]
+			fire(win, string.sub(kind, 8), event, player)
+		end
 	elseif string.sub(kind, 1, 7) == "window_" then
-		fire(win, string.sub(kind, 8), value)
+		fire(win, string.sub(kind, 8), event, player)
 	else
-		fire(win, "action", action)
+		fire(win, "action", action, player)
 	end
 end
 
@@ -132,9 +145,9 @@ function ui.window(spec)
 	assert(type(spec) == "table" and type(spec.id) == "string", "horizon.ui.window needs a table with an `id`")
 	local win = setmetatable({
 		id = spec.id,
-		is_open = spec.open ~= false,
 		_spec = table.clone(spec),
 		_listeners = {},
+		_sizes = {}, -- canvas size of each player, by UUID
 	}, Window)
 	on_action(spec.id, function(action)
 		handle(win, action)
@@ -144,7 +157,8 @@ function ui.window(spec)
 	return win
 end
 
---- Draws the window's contents with `draw(g)`: now, on every resize, and on `redraw()`.
+--- Draws the window's contents with `draw(g)` for each player (`g.player`): when they first see
+--- it, whenever they resize it, and on `redraw()`.
 function Window.canvas(win, draw, options)
 	assert(type(draw) == "function", "win:canvas needs a draw function")
 	local canvas = if options then table.clone(options) else {}
@@ -157,12 +171,14 @@ function Window.canvas(win, draw, options)
 	return win
 end
 
-function Window.redraw(win)
-	-- Until the window has been shown there is no size to draw for; its first size event draws.
-	if not win._draw or not win.width or win._drawing then
+local function draw_for(win, player)
+	-- Until the player's client has shown the window there is no size to draw for; its first
+	-- size event draws.
+	local size = win._sizes[player.uuid]
+	if not size then
 		return
 	end
-	local g = setmetatable({ width = win.width, height = win.height, _ops = {} }, Canvas)
+	local g = setmetatable({ player = player, width = size[1], height = size[2], _ops = {} }, Canvas)
 	win._drawing = true
 	local ok, err = pcall(win._draw, g)
 	win._drawing = false
@@ -172,7 +188,24 @@ function Window.redraw(win)
 		g:rect(0, 0, g.width, g.height, "#300a0af0")
 		g:text(8, 8, tostring(err), { color = "#ff8080", font = "monospace", size = 12, wrap = g.width - 16 })
 	end
-	emit({ op = "set_canvas", id = win.id, canvas = "canvas", draw = g._ops })
+	emit({ op = "set_canvas", id = win.id, canvas = "canvas", draw = g._ops }, player)
+end
+
+function Window.redraw(win, player)
+	if not win._draw or win._drawing then
+		return
+	end
+	local uuid = if type(player) == "table" then player.uuid else player
+	for _, viewer in viewers(win.id) do
+		if not uuid or viewer.uuid == uuid or viewer.name == uuid then
+			draw_for(win, viewer)
+		end
+	end
+end
+
+--- The players who have the window open.
+function Window.viewers(win)
+	return viewers(win.id)
 end
 
 function Window.on(win, name, callback)
@@ -195,47 +228,40 @@ function Window.set(win, changes)
 	send(win)
 end
 
-function Window.open(win)
-	win.is_open = true
-	emit({ op = "set_open", id = win.id, open = true })
+function Window.open(win, player)
+	emit({ op = "set_open", id = win.id, open = true }, player)
 end
 
-function Window.close(win)
-	win.is_open = false
-	emit({ op = "set_open", id = win.id, open = false })
+function Window.close(win, player)
+	emit({ op = "set_open", id = win.id, open = false }, player)
 end
 
-function Window.toggle(win)
-	if win.is_open then
-		win:close()
-	else
-		win:open()
-	end
+function Window.toggle(win, player)
+	emit({ op = "toggle", id = win.id }, player)
 end
 
 function Window.remove(win)
-	win.is_open = false
 	emit({ op = "remove", id = win.id })
 end
 
-function Window.set_pos(win, x, y)
-	emit({ op = "set_rect", id = win.id, pos = { x, y } })
+function Window.set_pos(win, x, y, player)
+	emit({ op = "set_rect", id = win.id, pos = { x, y } }, player)
 end
 
-function Window.set_size(win, width, height)
-	emit({ op = "set_rect", id = win.id, size = { width, height } })
+function Window.set_size(win, width, height, player)
+	emit({ op = "set_rect", id = win.id, size = { width, height } }, player)
 end
 
-function Window.focus(win)
-	emit({ op = "focus", id = win.id })
+function Window.focus(win, player)
+	emit({ op = "focus", id = win.id }, player)
 end
 
-function Window.minimize(win)
-	emit({ op = "set_minimized", id = win.id, minimized = true })
+function Window.minimize(win, player)
+	emit({ op = "set_minimized", id = win.id, minimized = true }, player)
 end
 
-function Window.restore(win)
-	emit({ op = "set_minimized", id = win.id, minimized = false })
+function Window.restore(win, player)
+	emit({ op = "set_minimized", id = win.id, minimized = false }, player)
 end
 
 return ui

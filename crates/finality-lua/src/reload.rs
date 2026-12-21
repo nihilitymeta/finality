@@ -168,7 +168,7 @@ impl LuauRuntime {
             b.last_error = None;
             (affected, old_windows)
         };
-        crate::emit_panel_op_json(r#"{"op":"reload_assets"}"#.to_owned());
+        self.bridge().lock().unwrap().ui.emit(serde_json::json!({ "op": "reload_assets" }), None);
 
         let mut reloaded = Vec::new();
         let order = self.bridge().lock().unwrap().bundle.package_order.clone();
@@ -185,10 +185,11 @@ impl LuauRuntime {
         }
 
         let commands_changed = self.command_specs() != commands_before;
-        let b = self.bridge().lock().unwrap();
+        let mut b = self.bridge().lock().unwrap();
         // A window the new scripts did not declare again has nobody left to draw it.
-        for id in old_windows.iter().filter(|id| !b.registry.ui_windows.contains_key(*id)) {
-            crate::emit_panel_op_json(serde_json::json!({ "op": "remove", "id": id }).to_string());
+        let kept = b.registry.ui_windows.clone();
+        for id in old_windows.into_iter().filter(|id| !kept.contains_key(id)) {
+            b.ui.emit(serde_json::json!({ "op": "remove", "id": id }), None);
         }
         errors.extend(b.failed.values().cloned());
         ReloadReport { generation: b.registry.generation, reloaded, errors, commands_changed }

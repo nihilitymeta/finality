@@ -29,9 +29,7 @@ win:canvas(function(g)
 end)
 
 local function tick()
-	if win.is_open then
-		win:redraw()
-	end
+	win:redraw() -- for whoever has it open
 	horizon.after(20, tick)
 end
 horizon.after(20, tick)

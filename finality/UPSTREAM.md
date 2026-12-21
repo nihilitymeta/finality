@@ -23,7 +23,7 @@ Keep this table up to date whenever a Finality change edits a file outside `crat
 | File | Why it is modified |
 | --- | --- |
 | `Cargo.toml` | Adds `finality-lua`, `finality-ui`, and `finality-nav` as workspace members |
-| `Cargo.lock` | Lockfile entries for `finality-nav`, `finality-lua` (`mlua`, `luau0-src`, `zip`) and `finality-ui` (`egui`, `egui-winit`, etc.) |
+| `Cargo.lock` | Lockfile entries for `finality-nav`, `finality-lua` (`mlua`, `luau0-src`, `zip`, `flate2`) and `finality-ui` (`egui`, `egui-winit`, etc.) |
 | `crates/horizon-client-lib/Cargo.toml` | Adds `finality-nav` for bounded reachability |
 | `crates/horizon-client/src/mobs/path.rs` | Shares native neighbor evaluation between A* and reachability; includes 26.3 terrain test |
 | `crates/horizon-client/src/mobs/nav.rs` | Constructs a read-only finder using the current mob's movement profile |

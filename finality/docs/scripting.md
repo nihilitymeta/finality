@@ -14,8 +14,8 @@ It stays **headless** (no `egui`, `wgpu`, or `winit` dependency). For the UI/dev
 - `loadstring`, `dofile`, and `loadfile` are stripped **before** calling `lua.sandbox(true)`.
 - Hot reload: `/scripts reload [mod] [set]`, and automatically about a second after a script in an unpacked mod folder is saved. See [Reloading](#reloading).
 - Optional UI bridges (registered once in `crates/horizon-game/src/lib.rs`, keeping `finality-lua` independent of `finality-ui`):
-  - `horizon.inspect_entity(id, label?)` forwards to `set_inspect_entity_handler`. When called inside an `entity_interact` handler, `finality-lua` returns `InteractionResult::Success` so vanilla entity menus (e.g. Wandering Trader) do not also open.
-  - `horizon.panel.{set, open, close, toggle, remove, on_action}` serializes declarative `PanelOp` JSON messages to `finality-ui` via `set_panel_op_handler` and receives `PanelAction` payloads back via `dispatch_panel_action_json`.
+  - `horizon.inspect_entity(id, label?, player?)` opens the inspector for that player (everyone without one) through `set_inspect_entity_handler` on their client. When called inside an `entity_interact` handler, `finality-lua` returns `InteractionResult::Success` so vanilla entity menus (e.g. Wandering Trader) do not also open.
+  - `horizon.panel.{set, open, close, toggle, remove, on_action}` sends declarative `PanelOp`s from the server's scripts to players' clients, which hand them to `finality-ui` via `set_panel_op_handler` and return `PanelAction`s via `dispatch_panel_action_json` (see [Players and servers](#players-and-servers)).
   - `horizon.ui.window(spec)` declares a window the mod styles and draws itself, over the same bridge (see [Custom windows](#custom-windows-horizonui)).
 
 ## Module layout
@@ -25,6 +25,8 @@ It stays **headless** (no `egui`, `wgpu`, or `winit` dependency). For the UI/dev
 | `src/lib.rs` | Built-in manifest (`MANIFEST_TOML`), `FinalityLua` `Hooks`, `LuauEntityPart`, `/scripts reload`, action/dirty-state flushing, optional `inspect_entity` callback |
 | `src/runtime.rs` | `LuauRuntime`, sandboxing, `require` alias resolution (`@modkit`, `@<mod_id>/<path>`), `modkit` & `horizon` globals, `AiRegistry`, `call_isolated` |
 | `src/reload.rs` | Script sets, and reloading only the mods and sets affected by a change |
+| `src/ui_players.rs` | Which panels each player has and has open, what waits to be sent to them, and what later joiners get |
+| `src/ui_net.rs` | The `finality_lua:ui` payload channel between server scripts and client UI |
 | `src/ui.luau` | `horizon.ui`: window handles, canvas drawing and event callbacks over the panel bridge |
 | `src/goals.rs` | `LuauGoal` implementing `mod_api::Goal`, `mob` proxy (`data`, `jump`, `look_at`, `navigate_to`, `delta_movement`, senses, raycasting) |
 | `src/navigation.rs` | Goal-only reachability snapshots, bounded cover candidate shortlist and destination scoring through `finality-nav` |
@@ -158,19 +160,34 @@ win:canvas(function(g)
     g:circle(g.width / 2, g.height / 2, 40, "#7dcfff")
     g:text(8, 8, "Hello", { font = "my_mod:title", size = 20 })
 end)
-win:on("click", function(e) horizon.log(`{e.x}, {e.y}`) end)
+win:on("click", function(e) horizon.log(`{e.player.name}: {e.x}, {e.y}`) end)
 ```
 
-- **Drawing.** The draw function runs when the window is first shown, whenever it is resized, and on `win:redraw()`; not every frame. What it drew stays on screen in between, so change your state and call `redraw()`. An error in it is shown in the window.
+### Players and servers
+
+Scripts run on the server: a dedicated one, the LAN host, or the game itself in singleplayer. The same script works in all three. Every player has their own view of a window or panel, with its own size, position and open state.
+
+- **For whom.** `win:open(player)` acts for one player, `win:open()` for everyone. The same goes for `close`, `toggle`, `redraw`, `focus`, `minimize`, `restore`, `set_pos(x, y, player)`, `set_size(w, h, player)`, and for `horizon.panel`'s `set(spec, player)`, `open(id, player)`, `close`, `toggle` and `remove`. A player is a player table, a name or a UUID. In a command, pass the command's `player`, or the window opens on everybody's screen.
+- **Who did it.** Every event and panel action has `player`. The draw function runs once for each player who has the window open, with `g.player`; `win:viewers()` lists them.
+- **State.** Keep what differs between players in a table keyed by `player.uuid`, and drop it on the `player_leave` event. `horizon.on("player_join", function(player) ... end)` is the place to open something for a player who arrives.
+- **Joining later.** Windows and panels declared for everyone also reach players who join later. What was sent to one player is gone when they leave.
+- **Trust.** The server ignores events for a window the player doesn't have open, so what you open only for operators can be used only by them. The rest of an event is whatever the client says: check a price, a distance or a permission in the callback, not in the drawing.
+- **Delay.** A click or key takes a round trip to the server before the window changes, plus up to a tick on either side.
+- **Install the mod on both sides** if it has fonts or images; clients read those from their own copy. Players without Finality can join and see no windows.
+- Drawings are compressed, and a newer drawing replaces an unsent older one. Still, redraw when something changed, not every tick for everybody.
+
+### Reference
+
+- **Drawing.** The draw function runs when the window is first shown, whenever its player resizes it, and on `win:redraw()`; not every frame. What it drew stays on screen in between, so change your state and call `redraw()`. An error in it is shown in the window.
 - **Shapes** take a colour or a table: `rect`, `circle` (`fill`, `stroke`, `width`, and `rounding` for `rect`), `line`, `path` (`color`, `width`; `closed = true` with `fill` makes a convex polygon), `text`, `image`, `clip` / `unclip`. Text with `advance = n` puts each character in its own `n`-wide cell, for terminal-like grids.
 - **Fonts and images** are named `"<mod_id>:<path>"` and read from the mod's own package: `assets/<mod_id>/font/<path>.ttf` (or `.otf`) and `assets/<mod_id>/textures/<path>.png`. A missing font falls back to monospace; a missing image draws nothing. Both log a warning.
 - **Mouse** (`x`, `y`, `button`, `shift`, `ctrl`, `alt`): `mouse_down`, `mouse_up`, `click`, `mouse_move` (`dragging`; only while a button is held unless `hover = true`), `scroll` (`dx`, `dy` in lines).
 - **Keyboard**, with `keyboard = true` in the canvas options: `key` (`key`, `pressed`, `repeat`, modifiers; names as in egui: `Enter`, `Backspace`, `Left`, `A`), `text` for typed characters, `paste`. Escape gives the keyboard back to the game unless `capture_escape = true`; the UI focus key (F8) always works.
-- **Window events**: `move` (`x`, `y`), `resize` (`width`, `height` of the whole window; `win.width` and `win.height` are the canvas), `minimize`, `restore`, `close` (by the player), and `action` for widgets in `elements`.
+- **Window events**: `move` (`x`, `y`), `resize` (`width`, `height` of the whole window; in canvas events they are the canvas's), `minimize`, `restore`, `close` (by the player), and `action` for widgets in `elements`.
 - **Window methods**: `open`, `close`, `toggle`, `remove`, `set_pos`, `set_size`, `focus`, `minimize`, `restore` (these two need a title bar), and `set` for anything else in the declaration, such as `win:set({ style = ... })`.
 - **Your own title bar**: `titlebar = false`, draw it, and list it in `drag_zones`.
 - **Reload**: windows are declared again by the reloaded script and keep their place and open state. One that is no longer declared is removed.
-- Windows show only in the game process that runs the script (single-player or the host), like `horizon.panel`. Commands a UI callback queues run on the next server tick, so they wait while the game is paused.
+- `horizon.feedback` in a UI callback answers the player who caused it. While singleplayer is paused, UI events wait.
 
 Example: [`finality/examples/custom_ui/`](../examples/custom_ui/README.md).
 
