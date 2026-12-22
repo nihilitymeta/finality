@@ -68,6 +68,12 @@ impl Filesystem {
             })
     }
 
+    fn has_file_ancestor(&self, path: &str) -> bool {
+        path.match_indices('/')
+            .skip(1)
+            .any(|(i, _)| self.files.contains_key(&path[..i]))
+    }
+
     /// Replace or create a file, creating implicit parent directories.
     pub fn write(&mut self, path: &str, data: &[u8]) -> Result<(), Error> {
         if !valid_path(path, false) {
@@ -76,10 +82,8 @@ impl Filesystem {
         if self.directory(path) {
             return Err(Error::IsDirectory);
         }
-        for (i, _) in path.match_indices('/').skip(1) {
-            if self.files.contains_key(&path[..i]) {
-                return Err(Error::NotDirectory);
-            }
+        if self.has_file_ancestor(path) {
+            return Err(Error::NotDirectory);
         }
         let old = self.files.get(path).map_or(0, Vec::len);
         if data.len() > MAX_FILE_BYTES
@@ -97,6 +101,9 @@ impl Filesystem {
         if !valid_path(path, true) {
             return Err(Error::InvalidPath);
         }
+        if self.has_file_ancestor(path) {
+            return Err(Error::NotDirectory);
+        }
         if let Some(data) = self.files.get(path) {
             return Ok(data);
         }
@@ -110,6 +117,9 @@ impl Filesystem {
     pub fn remove(&mut self, path: &str) -> Result<(), Error> {
         if !valid_path(path, true) {
             return Err(Error::InvalidPath);
+        }
+        if self.has_file_ancestor(path) {
+            return Err(Error::NotDirectory);
         }
         if let Some(data) = self.files.remove(path) {
             self.total -= data.len();
@@ -126,6 +136,9 @@ impl Filesystem {
     pub fn list(&self, path: &str) -> Result<Vec<String>, Error> {
         if !valid_path(path, true) {
             return Err(Error::InvalidPath);
+        }
+        if self.has_file_ancestor(path) {
+            return Err(Error::NotDirectory);
         }
         if self.files.contains_key(path) {
             return Err(Error::NotDirectory);
@@ -257,6 +270,9 @@ mod tests {
         assert_eq!(fs.read("/a"), Err(Error::IsDirectory));
         assert_eq!(fs.remove("/a"), Err(Error::IsDirectory));
         assert_eq!(fs.list("/a/b"), Err(Error::NotDirectory));
+        assert_eq!(fs.read("/a/b/c"), Err(Error::NotDirectory));
+        assert_eq!(fs.remove("/a/b/c"), Err(Error::NotDirectory));
+        assert_eq!(fs.list("/a/b/c"), Err(Error::NotDirectory));
     }
 
     #[test]
@@ -307,6 +323,30 @@ mod tests {
                 Err(Error::InvalidSnapshot)
             );
         }
+    }
+
+    #[test]
+    fn snapshot_bounds_and_unordered_entries() {
+        let mut count = b"FVFS\x01\x00".to_vec();
+        count.extend_from_slice(&((MAX_FILES + 1) as u16).to_le_bytes());
+        assert_eq!(Filesystem::from_snapshot(&count), Err(Error::LimitExceeded));
+        let mut path = b"FVFS\x01\x00\x01\x00".to_vec();
+        path.extend_from_slice(&((MAX_PATH + 1) as u16).to_le_bytes());
+        assert_eq!(Filesystem::from_snapshot(&path), Err(Error::LimitExceeded));
+        let mut data = b"FVFS\x01\x00\x01\x00\x02\x00/x".to_vec();
+        data.extend_from_slice(&((MAX_FILE_BYTES + 1) as u32).to_le_bytes());
+        assert_eq!(Filesystem::from_snapshot(&data), Err(Error::LimitExceeded));
+
+        let mut unordered = b"FVFS\x01\x00\x02\x00".to_vec();
+        for path in [b"/z", b"/a"] {
+            unordered.extend_from_slice(&2_u16.to_le_bytes());
+            unordered.extend_from_slice(path);
+            unordered.extend_from_slice(&0_u32.to_le_bytes());
+        }
+        let fs = Filesystem::from_snapshot(&unordered).unwrap();
+        assert_eq!(fs.list("/"), Ok(vec!["a".into(), "z".into()]));
+        assert_ne!(fs.snapshot(), unordered);
+        assert_eq!(Filesystem::from_snapshot(&fs.snapshot()), Ok(fs));
     }
 
     #[test]

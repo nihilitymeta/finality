@@ -17,3 +17,11 @@ empty directory cannot be represented, and removing its last file removes it.
 Operations are bounded by the crate's public limits and failed writes do not
 change state. Listing returns sorted immediate child names. Contents are opaque
 bytes. No API interprets a virtual path as a host path.
+
+A file used as an ancestor produces `NotDirectory` for read, write, remove and
+list. Path comparisons are exact UTF-8 byte comparisons: Unicode is not
+normalized, and visually confusable names can be distinct. Consumers displaying
+names should take care to distinguish or flag confusables. Noncanonical input
+paths (such as repeated separators, `.` or `..`) are rejected rather than
+normalized. Snapshot entries need not be sorted on input; encoding produces a
+canonical sorted order.
