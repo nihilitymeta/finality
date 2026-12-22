@@ -1,7 +1,7 @@
 //! Opaque identities for fluid names retained from unavailable content.
 use crate::{FluidKey, Host, UnresolvedFluid};
 /// A registered fluid, or an opaque retained name from unavailable content.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 #[derive(horizon_mod_api_macros::Wire)]
 pub enum FluidIdentity {
