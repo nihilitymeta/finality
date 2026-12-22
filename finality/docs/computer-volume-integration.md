@@ -1,9 +1,9 @@
 # Computer volume integration: first slice
 
-This is a design and investigation, **not an implemented computer or storage
-backend**. The existing `finality-vfs` stores bounded files and can encode and
-validate a snapshot; it does not persist one. The offline computer example and
-developer terminal do not provide a block entity or durable volume.
+This is a design and investigation, **not an implemented computer**. The
+`finality-vfs` crate has a separate world-scoped volume store for bounded snapshots,
+but it is not connected to a block entity or game lifecycle. The offline computer
+example and developer terminal do not provide a block entity or durable volume.
 
 ## Available native API
 
