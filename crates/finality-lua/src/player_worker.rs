@@ -48,14 +48,23 @@ fn execute_inner(
     let start = Instant::now();
     let mut command = Command::new(worker);
     command
+        .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    // SAFETY: the child-side closure only calls setrlimit, and touches no shared Rust state.
+    // SAFETY: child-side operations are async-signal-safe syscalls and touch no shared Rust state.
     #[cfg(target_os = "linux")]
     unsafe {
         use std::os::unix::process::CommandExt;
         command.pre_exec(|| {
+            // Fail closed if the kernel cannot enforce either prerequisite. CLOEXEC
+            // preserves stdio while preventing accidental inheritance at exec.
+            if libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 4u32) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
             let limit = libc::rlimit {
                 rlim_cur: 256 * 1024 * 1024,
                 rlim_max: 256 * 1024 * 1024,

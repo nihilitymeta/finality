@@ -122,3 +122,85 @@ fn observed_exit_is_rejected_if_supervisor_delayed_past_deadline() {
     assert!(observed_exit, "test must exercise an already-reaped child");
     assert_eq!(result, ResultCode::TimedOut);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_exec_clears_environment_and_inheritable_descriptors_and_sets_no_new_privs() {
+    use std::os::fd::AsRawFd;
+    let file = std::fs::File::open("/dev/null").unwrap();
+    // Test-only: use a high descriptor, with CLOEXEC deliberately cleared.
+    let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, 200) };
+    assert_eq!(fd, 200, "test requires descriptor 200 to be free");
+    let script =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/worker-prerequisites.sh");
+    let result = execute(&script, b"", Duration::from_secs(5));
+    unsafe { libc::close(fd) };
+    assert_eq!(result, ResultCode::Complete);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_launch_fails_closed_when_required_syscalls_are_denied() {
+    const CHILD: &str = "FINALITY_SECCOMP_TEST_CHILD";
+    if let Ok(which) = std::env::var(CHILD) {
+        let denied = match which.as_str() {
+            "close_range" => libc::SYS_close_range,
+            "prctl" => libc::SYS_prctl,
+            _ => panic!("unexpected test mode"),
+        } as u32;
+        // Apply the irreversible test filter only in a dedicated subprocess.
+        let filter = [
+            libc::sock_filter {
+                code: 0x20,
+                jt: 0,
+                jf: 0,
+                k: 0,
+            }, // seccomp_data.nr
+            libc::sock_filter {
+                code: 0x15,
+                jt: 0,
+                jf: 1,
+                k: denied,
+            },
+            libc::sock_filter {
+                code: 0x06,
+                jt: 0,
+                jf: 0,
+                k: 0x0005_0000 | libc::EPERM as u32,
+            },
+            libc::sock_filter {
+                code: 0x06,
+                jt: 0,
+                jf: 0,
+                k: 0x7fff_0000,
+            },
+        ];
+        let program = libc::sock_fprog {
+            len: filter.len() as u16,
+            filter: filter.as_ptr() as *mut _,
+        };
+        unsafe {
+            assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+            assert_eq!(
+                libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program),
+                0
+            );
+        }
+        assert_eq!(
+            execute(worker(), b"", Duration::from_secs(5)),
+            ResultCode::WorkerError
+        );
+        return;
+    }
+    for denied in ["close_range", "prctl"] {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "linux_launch_fails_closed_when_required_syscalls_are_denied",
+            ])
+            .env(CHILD, denied)
+            .status()
+            .unwrap();
+        assert!(status.success(), "subprocess failed for {denied}");
+    }
+}
