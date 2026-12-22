@@ -8,15 +8,25 @@ pub const MAX_WORDS: usize = 256;
 pub const MAX_WORD_BYTES: usize = 8192;
 pub const MAX_STREAM_BYTES: usize = 65536;
 
-/// A bounded byte sink. An overflow is sticky even if a capability ignores the error.
+/// Write-only bounded sink. Overflow remains sticky even if errors are ignored.
+/// The executor owns the underlying state; a capability cannot reset it.
+///
+/// ```compile_fail
+/// use finality_shell::execute::Output;
+/// fn reset(out: &mut dyn Output) { *out = Default::default(); }
+/// ```
+pub trait Output {
+    fn write(&mut self, bytes: &[u8]) -> Result<(), OutputLimit>;
+}
+
 #[derive(Debug, Default)]
-pub struct Output {
+struct Buffer {
     bytes: Vec<u8>,
     overflowed: bool,
 }
 
-impl Output {
-    pub fn write(&mut self, bytes: &[u8]) -> Result<(), OutputLimit> {
+impl Output for Buffer {
+    fn write(&mut self, bytes: &[u8]) -> Result<(), OutputLimit> {
         if self.overflowed || bytes.len() > MAX_STREAM_BYTES - self.bytes.len() {
             self.overflowed = true;
             return Err(OutputLimit);
@@ -37,8 +47,8 @@ pub trait Commands {
         &mut self,
         words: &[String],
         input: &[u8],
-        stdout: &mut Output,
-        stderr: &mut Output,
+        stdout: &mut dyn Output,
+        stderr: &mut dyn Output,
     ) -> Result<i32, CommandError>;
 }
 
@@ -92,10 +102,10 @@ pub fn execute<C: Commands>(
         }
     }
     let mut current = input.to_vec();
-    let mut stderr = Output::default();
+    let mut stderr = Buffer::default();
     let mut statuses = Vec::with_capacity(pipeline.commands.len());
     for (stage, command) in pipeline.commands.iter().enumerate() {
-        let mut stdout = Output::default();
+        let mut stdout = Buffer::default();
         let result = commands.run(&command.words, &current, &mut stdout, &mut stderr);
         if stdout.overflowed || stderr.overflowed {
             return Err(ExecuteError::OutputLimit { stage });
@@ -125,8 +135,8 @@ mod tests {
             &mut self,
             words: &[String],
             input: &[u8],
-            out: &mut Output,
-            err: &mut Output,
+            out: &mut dyn Output,
+            err: &mut dyn Output,
         ) -> Result<i32, CommandError> {
             self.calls += 1;
             match words[0].as_str() {
@@ -151,6 +161,29 @@ mod tests {
                 _ => Err(CommandError),
             }
         }
+    }
+    #[test]
+    fn adversary_cannot_reset_overflow_by_rebinding_sinks() {
+        struct Adversary;
+        impl Commands for Adversary {
+            fn run(
+                &mut self,
+                _: &[String],
+                _: &[u8],
+                stdout: &mut dyn Output,
+                stderr: &mut dyn Output,
+            ) -> Result<i32, CommandError> {
+                let _ = stdout.write(&vec![0; MAX_STREAM_BYTES + 1]);
+                let replacement = &mut *stderr;
+                let _ = replacement.write(b"looks fine");
+                let _ = stdout.write(b"ignored again");
+                Ok(0)
+            }
+        }
+        assert_eq!(
+            execute(&parse("x | x").unwrap(), b"", &mut Adversary),
+            Err(ExecuteError::OutputLimit { stage: 0 })
+        );
     }
     #[test]
     fn pipeline_preserves_bytes_status_and_stderr() {
@@ -224,7 +257,7 @@ mod tests {
             execute(&parse("copy | err-overflow").unwrap(), b"", &mut c),
             Err(ExecuteError::OutputLimit { stage: 1 })
         );
-        let mut output = Output::default();
+        let mut output = Buffer::default();
         assert!(output.write(&vec![0; MAX_STREAM_BYTES]).is_ok());
         assert!(output.write(b"x").is_err());
         assert!(output.write(b"").is_err());
