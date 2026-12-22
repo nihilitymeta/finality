@@ -18,12 +18,12 @@ Policy: **no workflow runs unless the owner asks for one.** Every workflow in `.
 
 ## Modified upstream files
 
-Keep this table up to date whenever a Finality change edits a file outside `crates/finality-lua/`, `crates/finality-ui/`, `crates/finality-nav/`, or `finality/`.
+Keep this table up to date whenever a Finality change edits a file outside `crates/finality-lua/`, `crates/finality-ui/`, `crates/finality-nav/`, `crates/finality-shell/`, or `finality/`.
 
 | File | Why it is modified |
 | --- | --- |
-| `Cargo.toml` | Adds `finality-lua`, `finality-ui`, and `finality-nav` as workspace members |
-| `Cargo.lock` | Lockfile entries for `finality-nav`, `finality-lua` (`mlua`, `luau0-src`, `zip`, `flate2`) and `finality-ui` (`egui`, `egui-winit`, etc.) |
+| `Cargo.toml` | Adds `finality-lua`, `finality-ui`, `finality-nav`, and `finality-shell` as workspace members |
+| `Cargo.lock` | Lockfile entries for `finality-shell`, `finality-nav`, `finality-lua` (`mlua`, `luau0-src`, `zip`, `flate2`) and `finality-ui` (`egui`, `egui-winit`, etc.) |
 | `crates/horizon-client-lib/Cargo.toml` | Adds `finality-nav` for bounded reachability |
 | `crates/horizon-client/src/mobs/path.rs` | Shares native neighbor evaluation between A* and reachability; includes 26.3 terrain test |
 | `crates/horizon-client/src/mobs/nav.rs` | Constructs a read-only finder using the current mob's movement profile |

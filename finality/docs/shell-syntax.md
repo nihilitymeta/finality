@@ -1,0 +1,7 @@
+# Shell-like syntax foundation
+
+`finality-shell` is an internal, pure parser, not an interpreter. It does not execute commands, access files, or expose an API to players. Its AST is not a security authorization mechanism. Redirection targets are literal strings; any future execution design must separately define and constrain all effects.
+
+The accepted language is one nonempty pipeline of commands separated by `|`. A command has one or more words (the first is its name), plus zero or more `<`, `>` or `>>` redirections, each followed by a word. Redirections may be interspersed with words; their relative order is retained. Only spaces and tabs separate tokens. Single quotes preserve literal content. Double quotes preserve literal content but reject backslash, `$` and backticks. Outside quotes, backslash quotes the next character. Adjacent quoted and unquoted fragments form one word, including empty quoted words. There is no expansion, globbing, comment, variable, substitution, list, background job, descriptor redirection, here-document, or multiline syntax. Unsupported metacharacters must be quoted or escaped to be literal. Newlines, carriage returns and NUL are rejected even in quotes or escapes. The language intentionally differs from Bash; do not treat successful parsing as Bash compatibility.
+
+Inputs are limited to 8192 UTF-8 bytes and 256 lexical tokens. Errors include a byte offset; malformed input is rejected rather than recovered. No filesystem or host process operations are provided.

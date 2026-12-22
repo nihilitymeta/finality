@@ -1,0 +1,11 @@
+[package]
+name = "finality-shell"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Bounded parser for a deliberately small shell-like language"
+
+[lints]
+workspace = true

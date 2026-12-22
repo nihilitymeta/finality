@@ -1949,6 +1949,10 @@ name = "finality-nav"
 version = "0.1.0"
 
 [[package]]
+name = "finality-shell"
+version = "0.1.0"
+
+[[package]]
 name = "finality-ui"
 version = "0.1.0"
 dependencies = [
