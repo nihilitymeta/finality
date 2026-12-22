@@ -214,6 +214,7 @@ fn an_empty_table_in_a_panel_is_an_empty_list() {
 }
 
 #[test]
+#[cfg(feature = "dev-terminal")]
 fn developer_terminal_is_per_player_and_does_not_execute_input() {
     let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../finality/examples/terminal_dev");
     let rt = LuauRuntime::new(vec![ScriptPackage { mod_id: "finality_terminal_dev".into(), path: example }]).unwrap();
@@ -225,12 +226,24 @@ fn developer_terminal_is_per_player_and_does_not_execute_input() {
     event(&rt, "ann", id, "canvas_text", json!({ "text": "help" }));
     event(&rt, "ann", id, "canvas_key", json!({ "key": "Enter", "pressed": true }));
     let ops = sent(&rt, "ann");
-    assert!(of(&ops, "set_canvas").last().unwrap().to_string().contains("commands: help"));
+    assert!(of(&ops, "set_canvas").last().unwrap().to_string().contains("help echo cat ls write rm"));
     event(&rt, "ann", id, "canvas_text", json!({ "text": "say unsafe" }));
     event(&rt, "ann", id, "canvas_key", json!({ "key": "Enter", "pressed": true }));
     let ops = sent(&rt, "ann");
     assert!(of(&ops, "set_canvas").last().unwrap().to_string().contains("unknown command"));
+    event(&rt, "ann", id, "canvas_text", json!({ "text": "echo secret | write /x" }));
+    event(&rt, "ann", id, "canvas_key", json!({ "key": "Enter", "pressed": true }));
+    rt.lua().load(r#"horizon.panel.open("finality_terminal_dev:terminal", "bo")"#).exec().unwrap();
+    event(&rt, "bo", id, "canvas_resize", json!({ "width": 600, "height": 240 }));
+    event(&rt, "bo", id, "canvas_text", json!({ "text": "cat /x", "player": { "uuid": "ann" } }));
+    event(&rt, "bo", id, "canvas_key", json!({ "key": "Enter", "pressed": true, "player": { "uuid": "ann" } }));
+    let shown = format!("{:?}", sent(&rt, "bo"));
+    assert!(shown.contains("NotFound"), "{shown}");
+    assert!(!shown.contains("secret"));
+    event(&rt, "ann", id, "canvas_text", json!({ "text": "cat /x" }));
+    event(&rt, "ann", id, "canvas_key", json!({ "key": "Enter", "pressed": true }));
+    assert!(format!("{:?}", sent(&rt, "ann")).contains("secret"));
+    assert!(rt.lua().load(r#"horizon.dev_terminal_run("help")"#).exec().is_err());
     assert!(rt.tick_scheduler(Some(1)).is_empty());
-    assert!(of(&sent(&rt, "bo"), "set_canvas").is_empty());
     assert_eq!(rt.bridge().lock().unwrap().last_error, None);
 }

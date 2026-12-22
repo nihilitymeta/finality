@@ -380,6 +380,8 @@ export type DevShellParseResult = { ok: boolean, stages: number?, words: number?
 
 export type HorizonApi = {
     dev_shell_parse: ((source: string) -> DevShellParseResult)?,
+    -- Opt-in developer fixture only; callable during its authenticated panel key event.
+    dev_terminal_run: ((source: string) -> string)?,
     on: (event_name: string, cb: (...any) -> (), filter: string?) -> (),
     game_time: () -> number,
     ticks: () -> number,

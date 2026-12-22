@@ -17,6 +17,8 @@ pub mod scripts;
 mod sight;
 mod social;
 pub mod state;
+#[cfg(feature = "dev-terminal")]
+mod dev_terminal;
 mod ui_net;
 pub mod ui_players;
 pub mod world_api;
@@ -416,7 +418,13 @@ impl Hooks for FinalityLua {
         let snap = world_api::snapshot_player(host, player);
         let actions = {
             let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
-            rt.bridge().lock().unwrap_or_else(|e| e.into_inner()).ui.leave(&snap.uuid);
+            {
+                let bridge = rt.bridge();
+                let mut b = bridge.lock().unwrap_or_else(|e| e.into_inner());
+                b.ui.leave(&snap.uuid);
+                #[cfg(feature = "dev-terminal")]
+                b.dev_terminal.remove(&snap.uuid);
+            }
             match runtime::player_to_lua(rt.lua(), &snap) {
                 Ok(player) => rt.dispatch_event("player_leave", None, player),
                 Err(_) => Vec::new(),
@@ -453,6 +461,11 @@ impl Hooks for FinalityLua {
             let mut b = rt.bridge().lock().unwrap();
             b.social = Default::default();
             b.ui.clear_players();
+            #[cfg(feature = "dev-terminal")]
+            {
+                b.dev_terminal = Default::default();
+                b.terminal_actor = None;
+            }
             b.entity_states.clear();
             b.dirty_states.clear();
             b.call_context = Default::default();

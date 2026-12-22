@@ -108,6 +108,10 @@ pub struct SharedBridge {
     pub(crate) social: crate::social::SocialWorld,
     /// Panels and windows of the players on this server.
     pub ui: UiPlayers,
+    #[cfg(feature = "dev-terminal")]
+    pub(crate) dev_terminal: crate::dev_terminal::Sessions,
+    #[cfg(feature = "dev-terminal")]
+    pub(crate) terminal_actor: Option<String>,
     /// Entity IDs whose `EntityAiState` changed in memory and need committing to NBT.
     pub dirty_states: HashSet<u32>,
 }
@@ -463,6 +467,20 @@ impl LuauRuntime {
     fn build_horizon_table(&self) -> mlua::Result<Table> {
         let lua = &self.lua;
         let h = lua.create_table()?;
+
+        // Only available during a server-authenticated terminal panel action. No caller-supplied identity.
+        #[cfg(feature = "dev-terminal")]
+        {
+            let bridge = self.bridge.clone();
+            h.set("dev_terminal_run", lua.create_function(move |_, source: mlua::LuaString| {
+                let mut b = bridge.lock().unwrap();
+                if b.call_context.mod_id != "finality_terminal_dev" { return Err(mlua::Error::runtime("developer terminal fixture only")); }
+                let actor = b.terminal_actor.clone().ok_or_else(|| mlua::Error::runtime("terminal action required"))?;
+                let bytes = source.as_bytes();
+                let source = std::str::from_utf8(&bytes).map_err(|_| mlua::Error::runtime("invalid UTF-8"))?;
+                Ok(b.dev_terminal.run(&actor, source))
+            })?)?;
+        }
 
         // Opt-in developer inspection only: no command dispatch or worker access.
         #[cfg(feature = "dev-shell-parser")]
@@ -983,10 +1001,18 @@ impl LuauRuntime {
             }
             b.call_context.feedback.clear();
         }
+        #[cfg(feature = "dev-terminal")]
+        let terminal_uuid = player.uuid.clone();
         let arg = crate::state::json_to_lua_value(&self.lua, &action);
         if let (Ok(Value::Table(arg)), Ok(player)) = (arg, player_to_lua(&self.lua, player)) {
             let _ = arg.set("player", player);
+            #[cfg(feature = "dev-terminal")]
+            if panel_id == "finality_terminal_dev:terminal" && kind == "canvas_key" {
+                self.bridge.lock().unwrap().terminal_actor = Some(terminal_uuid);
+            }
             self.dispatch_panel_action(panel_id, arg);
+            #[cfg(feature = "dev-terminal")]
+            { self.bridge.lock().unwrap().terminal_actor = None; }
         }
         // `horizon.feedback` answers the player, as in a command.
         let mut b = self.bridge.lock().unwrap();

@@ -212,3 +212,12 @@ bounded counts. It provides no AST, dispatch, I/O, process execution or player w
 The function is absent by default. It is a developer diagnostic, not an authorization or
 player-input API. See `finality/examples/shell_parser_dev/` for a fixed startup fixture and
 `finality/docs/shell-syntax.md` for accepted syntax.
+
+### Opt-in developer terminal bridge
+
+With the `dev-terminal` build feature, `horizon.dev_terminal_run(source)` is
+available solely to `finality_terminal_dev` while handling its authenticated
+terminal panel key event. It accepts no player identity; the server binds the
+sender. It executes only bounded native builtins over a per-player volatile VFS,
+not player scripts or host commands. Files are deleted on player leave or server
+restart, not persisted. See `finality/examples/terminal_dev/README.md`.

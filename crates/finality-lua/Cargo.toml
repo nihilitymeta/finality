@@ -9,9 +9,11 @@ description = "Sandboxed Luau scripting runtime for Finality (mod-bundled script
 
 [features]
 dev-shell-parser = ["dep:finality-shell"]
+dev-terminal = ["dep:finality-shell", "dep:finality-vfs"]
 
 [dependencies]
 finality-shell = { path = "../finality-shell", optional = true }
+finality-vfs = { path = "../finality-vfs", optional = true }
 finality-nav = { path = "../finality-nav" }
 uuid = { version = "1", features = ["v4"] }
 horizon-core = { path = "../horizon-core" }

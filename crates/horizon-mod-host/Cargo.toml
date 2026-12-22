@@ -39,6 +39,7 @@ workspace = true
 
 [features]
 dev-shell-parser = ["finality-lua/dev-shell-parser"]
+dev-terminal = ["finality-lua/dev-terminal"]
 default = ["audio", "controllers", "horizon-extras"]
 audio = ["horizon-client/audio"]
 controllers = ["horizon-client/controllers"]

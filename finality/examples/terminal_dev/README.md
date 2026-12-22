@@ -1,21 +1,24 @@
-# Developer terminal UI prototype
+# Developer terminal (opt-in)
 
-This opt-in example tests a resizable egui-backed `horizon.ui` terminal, **not a
-computer or shell**. `/terminaldev` opens it for the invoking player; F8 toggles
-UI input. Type `help`, `players`, `time`, `clear`, or `exit` and press Enter.
-Only these fixed Luau UI actions exist. Input is not evaluated as code or passed
-to the native shell, parser, worker, host, or game-command executor. There are
-no pipelines, files, redirection, or player programs.
+Build `horizon-game` with `--features dev-terminal`, install this folder as
+`horizon-mods/finality_terminal_dev`, and enable it in `horizon-mods.txt`.
+`/terminaldev` opens the window; F8 toggles UI input. This is a trusted developer
+fixture, not a player-programmable computer. It never starts a host process,
+worker, Luau program, or game command.
 
-Each player's bounded input and scrollback are held in server memory across
-window close/reopen, but discarded on player leave, script reload or server
-restart. This is not durable computer storage. The current mod API does not
-expose the native computer/shell/VFS; a safe bridge would be required before
-this can become a persistent playable computer. See
-[`computer-foundations-example.md`](../../docs/computer-foundations-example.md).
+The native parser and executor support bounded pipelines and the builtins
+`help`, `echo`, `cat`, `ls`, `write`, and `rm`. Paths must be absolute virtual
+paths (`/notes`); no host filesystem access exists. For example,
+`echo hello | write /notes`, then `cat /notes`. `cat` and `write` consume pipeline
+input. Shell redirections are currently rejected. `clear` and `exit` are local
+UI controls.
 
-Install by copying this folder into `<game-dir>/horizon-mods/finality_terminal_dev`
-and adding `finality_terminal_dev` to `horizon-mods.txt`. Enter a world and run
-`/terminaldev`. No `dev-shell-parser` feature is needed. Verify help and an
-unknown command, resize, close/reopen, and check another player has a separate
-session. This is a trusted developer fixture, not a sandbox/security boundary.
+The server binds execution to the authenticated panel sender, not a UUID in
+client input. Each connected player gets a separate bounded in-memory VFS; at
+most 32 namespaces exist concurrently. Files are discarded on player leave and server stop; they survive window close
+and script reload while the runtime remains alive. Scrollback is cleared on player
+leave or script reload and is otherwise held in the script runtime. There is **no persistence** or durable save. The VFS has
+256 files, 64 KiB per file and 1 MiB total per player; shell streams are limited
+to 64 KiB. Session allocation failures and parsing/execution errors are shown.
+This developer-only bridge is available only to the named fixture while handling
+its panel key event; trusted server mods are not a security boundary.

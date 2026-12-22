@@ -7,7 +7,7 @@ local sessions = {}
 local function session(player)
 	local s = sessions[player.uuid]
 	if not s then
-		s = { lines = { "Developer UI terminal (no shell)", 'Type "help" and press Enter.', "" }, input = "" }
+		s = { lines = { "Developer shell (volatile VFS)", 'Type "help" and press Enter.', "" }, input = "" }
 		sessions[player.uuid] = s
 	end
 	return s
@@ -27,34 +27,11 @@ local win = horizon.ui.window({
 	style = { fill = "#0b0f0c", stroke = "#52d77b", stroke_width = 1, rounding = 8, padding = 0 },
 })
 
-local commands = {
-	help = function()
-		return "commands: help, players, time, clear, exit (no shell)"
-	end,
-	players = function()
-		local names = {}
-		for _, player in horizon.players() do
-			table.insert(names, player.name)
-		end
-		return `{#names} online: {table.concat(names, ", ")}`
-	end,
-	time = function()
-		return `game time {horizon.game_time()}`
-	end,
-	clear = function(player)
-		table.clear(session(player).lines)
-		return nil
-	end,
-	exit = function(player)
-		win:close(player)
-		return nil
-	end,
-}
 
 win:canvas(function(g)
 	local s = session(g.player)
 	local lines, input = s.lines, s.input
-	g:text(12, 5, "developer terminal (UI only)", { color = "#52d77b", size = 13 })
+	g:text(12, 5, "developer shell (volatile VFS)", { color = "#52d77b", size = 13 })
 	g:text(g.width - 18, 3, "×", { color = "#52d77b", size = 17 })
 	g:line(0, BAR, g.width, BAR, "#1f4d2e")
 
@@ -101,10 +78,15 @@ win:on("key", function(e)
 		s.input = string.sub(input, 1, -2)
 	elseif e.key == "Enter" then
 		table.insert(lines, "> " .. input)
-		local run = commands[input]
-		local reply = if run then run(e.player) elseif input == "" then nil else `unknown command "{input}"`
-		if reply then
-			table.insert(lines, reply)
+		if input == "clear" then
+			table.clear(lines)
+		elseif input == "exit" then
+			win:close(e.player)
+		elseif input ~= "" then
+			local reply = if horizon.dev_terminal_run then horizon.dev_terminal_run(input) else "dev-terminal feature disabled"
+			for line in string.gmatch(reply, "[^\n]+") do
+				table.insert(lines, string.sub(line, 1, 512))
+			end
 		end
 		s.input = ""
 		while #lines > 100 do
