@@ -38,6 +38,7 @@ sha2 = "0.10"
 workspace = true
 
 [features]
+dev-shell-parser = ["finality-lua/dev-shell-parser"]
 default = ["audio", "controllers", "horizon-extras"]
 audio = ["horizon-client/audio"]
 controllers = ["horizon-client/controllers"]

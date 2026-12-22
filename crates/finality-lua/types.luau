@@ -375,7 +375,11 @@ export type PanelApi = {
     on_action: (panel_id: string, cb: (action: PanelAction) -> ()) -> (),
 }
 
+-- Only present in builds with the dev-shell-parser Cargo feature.
+export type DevShellParseResult = { ok: boolean, stages: number?, words: number?, redirections: number? }
+
 export type HorizonApi = {
+    dev_shell_parse: ((source: string) -> DevShellParseResult)?,
     on: (event_name: string, cb: (...any) -> (), filter: string?) -> (),
     game_time: () -> number,
     ticks: () -> number,

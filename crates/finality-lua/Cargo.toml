@@ -7,7 +7,11 @@ rust-version.workspace = true
 publish = false
 description = "Sandboxed Luau scripting runtime for Finality (mod-bundled scripts, mob AI goals, events, commands, native NBT state)"
 
+[features]
+dev-shell-parser = ["dep:finality-shell"]
+
 [dependencies]
+finality-shell = { path = "../finality-shell", optional = true }
 finality-nav = { path = "../finality-nav" }
 uuid = { version = "1", features = ["v4"] }
 horizon-core = { path = "../horizon-core" }

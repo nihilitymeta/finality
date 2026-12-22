@@ -464,6 +464,43 @@ impl LuauRuntime {
         let lua = &self.lua;
         let h = lua.create_table()?;
 
+        // Opt-in developer inspection only: no command dispatch or worker access.
+        #[cfg(feature = "dev-shell-parser")]
+        h.set(
+            "dev_shell_parse",
+            lua.create_function(|lua, source: mlua::LuaString| {
+                let result = lua.create_table()?;
+                let bytes = source.as_bytes();
+                let parsed = std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(|text| finality_shell::parse(text).ok());
+                match parsed {
+                    Some(pipeline) => {
+                        result.set("ok", true)?;
+                        result.set("stages", pipeline.commands.len())?;
+                        result.set(
+                            "words",
+                            pipeline
+                                .commands
+                                .iter()
+                                .map(|c| c.words.len())
+                                .sum::<usize>(),
+                        )?;
+                        result.set(
+                            "redirections",
+                            pipeline
+                                .commands
+                                .iter()
+                                .map(|c| c.redirections.len())
+                                .sum::<usize>(),
+                        )?;
+                    }
+                    None => result.set("ok", false)?,
+                }
+                Ok(result)
+            })?,
+        )?;
+
         // horizon.on(event_name, callback [, filter])
         let b_on = self.bridge.clone();
         h.set(

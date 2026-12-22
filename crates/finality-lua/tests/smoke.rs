@@ -837,3 +837,55 @@ end)
     assert!(matched);
     assert_eq!(feedback, vec!["true:true:65".to_owned()]);
 }
+
+#[test]
+fn dev_shell_parser_feature_visibility_and_fixture() {
+    let dir = tempdir().unwrap();
+    write_script(
+        dir.path(),
+        "scripts/init.lua",
+        include_str!("../../../finality/examples/shell_parser_dev/scripts/init.lua"),
+    );
+    let rt = LuauRuntime::new(vec![ScriptPackage {
+        mod_id: "finality_shell_parser_dev".into(),
+        path: dir.path().to_owned(),
+    }])
+    .unwrap();
+    let bridge = rt.bridge();
+    let logs = &bridge.lock().unwrap().logs;
+    #[cfg(feature = "dev-shell-parser")]
+    assert_eq!(
+        logs,
+        &["SHELL_DEV|ok|stages=2|words=3|redirections=1|invalid=rejected"]
+    );
+    #[cfg(not(feature = "dev-shell-parser"))]
+    assert_eq!(
+        logs,
+        &["SHELL_DEV|disabled: build with dev-shell-parser feature"]
+    );
+}
+
+#[cfg(feature = "dev-shell-parser")]
+#[test]
+fn dev_shell_parser_rejects_bad_and_oversize_input() {
+    let dir = tempdir().unwrap();
+    write_script(
+        dir.path(),
+        "scripts/init.lua",
+        r#"
+local p = horizon.dev_shell_parse
+assert(p ~= nil)
+assert(not p(string.rep("x", 8193)).ok)
+assert(not p(string.char(255)).ok)
+local r = p("a | b c")
+assert(r.ok and r.stages == 2 and r.words == 3 and r.redirections == 0)
+horizon.log("parser limits ok")
+"#,
+    );
+    let rt = LuauRuntime::new(vec![ScriptPackage {
+        mod_id: "dev_parser_test".into(),
+        path: dir.path().to_owned(),
+    }])
+    .unwrap();
+    assert_eq!(rt.bridge().lock().unwrap().logs, ["parser limits ok"]);
+}

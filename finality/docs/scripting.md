@@ -201,3 +201,14 @@ Example: [`finality/examples/custom_ui/`](../examples/custom_ui/README.md).
 - **`entity_interact` argument order:** listeners receive `(dimension, mob, player, held)`.
 - **`horizon.ticks()`:** alias for `horizon.game_time()` backed by persistent world game time. It is already up to date in goals, `on_tick` and `player_tick`, so it goes up by one between ticks.
 - **Player tables** (`mob.nearest_player`, `horizon.players()`, events, commands) have `position` (a vector) and the same position as `x`, `y` and `z`.
+
+### Opt-in developer shell parser inspection
+
+With Cargo feature `finality-lua/dev-shell-parser` only, trusted mod scripts receive
+`horizon.dev_shell_parse(source)`. It returns `{ok = false}` for invalid UTF-8 or syntax,
+or `{ok = true, stages = n, words = n, redirections = n}`. This is pure bounded parsing:
+input is limited by the parser to 8192 bytes and 256 tokens, and the result contains only
+bounded counts. It provides no AST, dispatch, I/O, process execution or player worker.
+The function is absent by default. It is a developer diagnostic, not an authorization or
+player-input API. See `finality/examples/shell_parser_dev/` for a fixed startup fixture and
+`finality/docs/shell-syntax.md` for accepted syntax.
