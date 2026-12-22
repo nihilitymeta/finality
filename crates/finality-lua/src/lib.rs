@@ -7,6 +7,7 @@
 pub mod commands;
 pub mod goals;
 mod navigation;
+mod player_vm;
 mod perception;
 pub mod reload;
 pub mod runtime;
