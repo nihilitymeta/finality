@@ -10,6 +10,7 @@ description = "Sandboxed Luau scripting runtime for Finality (mod-bundled script
 [features]
 dev-shell-parser = ["dep:finality-shell"]
 dev-terminal = ["dep:finality-shell", "dep:finality-vfs"]
+dev-computer-fixture = ["dep:finality-vfs"]
 
 [dependencies]
 finality-shell = { path = "../finality-shell", optional = true }

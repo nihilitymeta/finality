@@ -38,6 +38,7 @@ sha2 = "0.10"
 workspace = true
 
 [features]
+dev-computer-fixture = ["finality-lua/dev-computer-fixture"]
 dev-shell-parser = ["finality-lua/dev-shell-parser"]
 dev-terminal = ["finality-lua/dev-terminal"]
 default = ["audio", "controllers", "horizon-extras"]

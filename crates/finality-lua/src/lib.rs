@@ -19,6 +19,8 @@ mod social;
 pub mod state;
 #[cfg(feature = "dev-terminal")]
 mod dev_terminal;
+#[cfg(feature = "dev-computer-fixture")]
+mod dev_computer;
 mod ui_net;
 pub mod ui_players;
 pub mod world_api;
@@ -306,6 +308,8 @@ pub struct FinalityLua;
 #[mod_api::horizon_mod]
 impl Hooks for FinalityLua {
     fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
+        #[cfg(feature = "dev-computer-fixture")]
+        dev_computer::register(r);
         r.register_command_argument("reload_target", ReloadTarget);
         ui_net::register(r);
         let rt = match runtime() {
@@ -332,6 +336,11 @@ impl Hooks for FinalityLua {
                 );
             }
         }
+    }
+
+    #[cfg(feature = "dev-computer-fixture")]
+    fn blocks(&self, _: &RegistrationContext, event: &mut mod_api::BlocksEvent<'_>) {
+        dev_computer::blocks(event);
     }
 
     fn server_tick(&self, host: &mut dyn ServerHost, event: &mut ServerTickEvent<'_>) {
