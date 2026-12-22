@@ -1,5 +1,9 @@
 # Player program execution: experimental worker foundation
 
+**Current state:** execution is disabled at both the supervisor and binary entry points.
+The historical implementation described below is retained only in test builds; see
+[Fail-closed execution gate](#fail-closed-execution-gate).
+
 This is **unwired and not a production security boundary**. Nothing in the game invokes it; do not route player programs to it. The separate `player-worker` executable runs one Luau source request per fresh process using `player_vm`, then exits. Its empty environment exposes no host callbacks, world, filesystem, shell, mod or computer APIs, input, output, or persistence. Return values and errors are discarded. The native shell remains a separate future component.
 
 The internal supervisor accepts at most 64 KiB of source, sends it as stdin terminated by EOF, accepts exactly one response byte, and discards stderr. It starts a fresh trusted worker for every request, uses nonblocking Unix pipes and a wall-clock watchdog, kills on timeout, waits for the direct child, and has bounded IPC buffers. On non-Unix platforms the supervisor currently returns an error without starting a worker. The worker also has an 8 MiB mlua heap limit and cooperative interrupt limit. On Linux the supervisor sets a 256 MiB `RLIMIT_AS` before exec, covering the child's address space including startup and compilation. This can prevent allocation, not guarantee a graceful error; limits may need platform-specific tuning. The worker must be launched through the supervisor to receive this limit. Other platforms have **no OS memory limit** here. Neither this nor the VM heap limit is a total system memory or process-tree quota.
@@ -25,3 +29,17 @@ process-count limit, or process-tree containment. The supervisor kills and reaps
 the direct worker, so descendants can survive even a successful request or timeout.
 Do not expose it to untrusted programs until those boundaries and lifecycle controls
 are designed and enforced; this change does not make the worker a sandbox.
+
+### Fail-closed execution gate
+
+The supervisor's normal `execute` entry point now unconditionally returns
+`Unavailable` without starting a process, on every platform and for every request.
+The `player-worker` binary also exits unsuccessfully without reading input or
+executing code, including when directly invoked. There is no environment variable,
+argument, feature or prerequisite probe that enables execution. The old supervisor
+loop is compiled only into tests for trusted fixture coverage, not production.
+This deliberately disables the formerly working trusted worker demonstration as
+well; the shell portion remains available. Re-enabling execution requires replacing
+this gate as part of a reviewed, complete OS boundary, not merely observing that a
+host supports namespaces or cgroups. Other Luau mod APIs and the in-process VM
+remain outside this gate and must not be used for hostile player code.

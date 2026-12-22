@@ -38,10 +38,10 @@ fn run(worker: &Path) -> Result<(), String> {
         result.statuses
     );
     let outcome = player_worker::execute(worker, b"local answer = 6 * 7", Duration::from_secs(10));
-    if outcome != player_worker::ResultCode::Complete {
+    if outcome != player_worker::ResultCode::Unavailable {
         return Err(format!("worker: {outcome:?}"));
     }
-    println!("worker: {outcome:?} (return values are discarded)");
+    println!("worker: {outcome:?} (execution disabled)");
     Ok(())
 }
 

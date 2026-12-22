@@ -10,12 +10,15 @@ pub(crate) enum ResultCode {
     Failed,
     TimedOut,
     WorkerError,
+    Unavailable,
 }
 
 /// The worker path must be trusted, not player-controlled.
 #[cfg(unix)]
 pub(crate) fn execute(worker: &Path, source: &[u8], timeout: Duration) -> ResultCode {
-    execute_inner(worker, source, timeout, |_| {})
+    // No runtime flag, configuration, or host probe can authorize this incomplete boundary.
+    let _ = (worker, source, timeout);
+    ResultCode::Unavailable
 }
 
 #[cfg(all(unix, test))]
@@ -28,7 +31,12 @@ pub(crate) fn execute_with_hook(
     execute_inner(worker, source, timeout, hook)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, test))]
+pub(crate) fn execute_fixture(worker: &Path, source: &[u8], timeout: Duration) -> ResultCode {
+    execute_inner(worker, source, timeout, |_| {})
+}
+
+#[cfg(all(unix, test))]
 fn execute_inner(
     worker: &Path,
     source: &[u8],
@@ -177,9 +185,6 @@ fn execute_inner(
 /// The nonblocking pipe supervisor has not been implemented on non-Unix platforms.
 #[cfg(not(unix))]
 pub(crate) fn execute(_worker: &Path, source: &[u8], _timeout: Duration) -> ResultCode {
-    if source.len() > MAX_SOURCE {
-        ResultCode::Rejected
-    } else {
-        ResultCode::WorkerError
-    }
+    let _ = source;
+    ResultCode::Unavailable
 }
