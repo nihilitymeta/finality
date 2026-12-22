@@ -103,3 +103,22 @@ fn inherited_pipes_do_not_block_supervisor() {
     );
     assert!(start.elapsed() < Duration::from_secs(2));
 }
+
+#[cfg(unix)]
+#[test]
+fn observed_exit_is_rejected_if_supervisor_delayed_past_deadline() {
+    let mut observed_exit = false;
+    let result = player_worker::execute_with_hook(
+        worker(),
+        b"local x = 1",
+        Duration::from_millis(300),
+        |exited| {
+            if exited {
+                observed_exit = true;
+                std::thread::sleep(Duration::from_millis(350));
+            }
+        },
+    );
+    assert!(observed_exit, "test must exercise an already-reaped child");
+    assert_eq!(result, ResultCode::TimedOut);
+}
