@@ -1932,6 +1932,7 @@ name = "finality-lua"
 version = "0.1.0"
 dependencies = [
  "finality-nav",
+ "finality-shell",
  "flate2",
  "horizon-core",
  "horizon-mod-api",
