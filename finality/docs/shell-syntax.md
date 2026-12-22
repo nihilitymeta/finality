@@ -21,3 +21,9 @@ rolling back earlier side effects. No partial output is returned on failure.
 This is not streaming or concurrent shell execution, and it provides no timeout,
 cancellation, isolation, or resource limits inside the supplied capability. Callers
 must enforce those separately; a capability can allocate freely or fail to return.
+
+Control characters are rejected in words in all contexts, including quoted and
+backslash-escaped text. A tab is accepted only as unquoted whitespace separating
+syntax, not as a literal word character. Numeric file-descriptor prefixes such as
+`2>out` are rejected; quoted or escaped numeric words such as `'2'>out` are ordinary
+arguments followed by a redirection.

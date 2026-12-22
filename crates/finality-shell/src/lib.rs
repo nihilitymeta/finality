@@ -139,10 +139,12 @@ fn lex(input: &str) -> Result<Vec<Token>, ParseError> {
             }
             _ => {
                 let mut word = String::new();
+                let mut unquoted_unescaped = true;
                 while let Some(&(pos, ch)) = chars.peek() {
                     match ch {
                         ' ' | '\t' | '|' | '<' | '>' => break,
                         '\'' | '"' => {
+                            unquoted_unescaped = false;
                             chars.next();
                             let quote = ch;
                             let mut closed = false;
@@ -151,7 +153,7 @@ fn lex(input: &str) -> Result<Vec<Token>, ParseError> {
                                     closed = true;
                                     break;
                                 }
-                                if qc == '\n' || qc == '\r' || qc == '\0' {
+                                if qc.is_control() {
                                     return Err(error(qpos, "control character is not supported"));
                                 }
                                 if quote == '"' && (qc == '$' || qc == '`' || qc == '\\') {
@@ -164,11 +166,12 @@ fn lex(input: &str) -> Result<Vec<Token>, ParseError> {
                             }
                         }
                         '\\' => {
+                            unquoted_unescaped = false;
                             chars.next();
                             let Some((escaped_pos, escaped)) = chars.next() else {
                                 return Err(error(pos, "trailing escape"));
                             };
-                            if escaped == '\n' || escaped == '\r' || escaped == '\0' {
+                            if escaped.is_control() {
                                 return Err(error(
                                     escaped_pos,
                                     "control character is not supported",
@@ -188,7 +191,8 @@ fn lex(input: &str) -> Result<Vec<Token>, ParseError> {
                     }
                 }
                 // Reject shell file-descriptor prefixes instead of silently treating them as arguments.
-                if word.chars().all(|c| c.is_ascii_digit())
+                if unquoted_unescaped
+                    && word.chars().all(|c| c.is_ascii_digit())
                     && !word.is_empty()
                     && matches!(chars.peek(), Some((_, '<' | '>')))
                 {
@@ -234,6 +238,41 @@ mod tests {
             assert!(parse(input).is_err(), "accepted {input:?}");
         }
         assert_eq!(parse("é $").unwrap_err().offset, 3);
+    }
+
+    #[test]
+    fn numeric_fd_detection_respects_quoting_and_escaping() {
+        for input in [
+            "echo '2'>out",
+            "echo \"2\">out",
+            r"echo \2>out",
+            "echo 2''>out",
+        ] {
+            let parsed = parse(input).unwrap();
+            assert_eq!(parsed.commands[0].words, ["echo", "2"], "{input:?}");
+            assert_eq!(parsed.commands[0].redirections.len(), 1);
+        }
+        assert!(parse("echo 2>out").is_err());
+    }
+
+    #[test]
+    fn controls_rejected_in_every_word_context() {
+        for c in ['\t', '\n', '\r', '\0', '\u{7f}', '\u{85}'] {
+            for input in [
+                format!("echo '{c}'"),
+                format!("echo \"{c}\""),
+                format!("echo \\{c}"),
+            ] {
+                assert!(parse(&input).is_err(), "accepted {input:?}");
+            }
+            if c != '\t' {
+                assert!(parse(&format!("echo a{c}b")).is_err());
+            }
+        }
+        assert_eq!(
+            parse("echo\tword").unwrap().commands[0].words,
+            ["echo", "word"]
+        );
     }
 
     #[test]
