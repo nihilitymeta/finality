@@ -4,6 +4,29 @@ local CELL_W, CELL_H, BAR, PAD = 8, 16, 26, 8
 -- What each player has typed and seen, by UUID: everyone has a terminal of their own.
 local sessions = {}
 
+-- All input and displayed text is valid UTF-8. Limits are in bytes, without
+-- cutting through a code point. Invalid client text is ignored.
+local function prefix(text, limit)
+    if not utf8.len(text) then return "" end
+    if #text <= limit then return text end
+    local boundary = utf8.offset(text, 0, limit + 1)
+    return string.sub(text, 1, boundary - 1)
+end
+
+local function suffix(text, limit)
+    if #text <= limit then return text end
+    local start = #text - limit + 1
+    local boundary = utf8.offset(text, 0, start)
+    if boundary < start then boundary = utf8.offset(text, 2, boundary) end
+    return if boundary then string.sub(text, boundary) else ""
+end
+
+local function append_input(s, text)
+    if type(text) ~= "string" or not utf8.len(text) then return end
+    s.input = prefix(s.input .. string.gsub(text, "%c", " "), 256)
+end
+
+
 local function session(player)
 	local s = sessions[player.uuid]
 	if not s then
@@ -39,7 +62,7 @@ win:canvas(function(g)
 	local rows = math.max(1, (g.height - BAR - 2 * PAD) // CELL_H)
 	local function row(index, text, color)
 		local y = BAR + PAD + (index - 1) * CELL_H
-		g:text(PAD, y, string.sub(text, 1, columns), { color = color, font = "monospace", size = 13, advance = CELL_W })
+		g:text(PAD, y, prefix(text, columns), { color = color, font = "monospace", size = 13, advance = CELL_W })
 	end
 
 	local first = math.max(1, #lines - (rows - 1) + 1)
@@ -48,7 +71,7 @@ win:canvas(function(g)
 		used += 1
 		row(used, lines[i], "#b8f5c9")
 	end
-	local shown = string.sub(input, -math.max(1, columns - 3))
+	local shown = suffix(input, math.max(1, columns - 3))
 	row(used + 1, "> " .. shown, "#ffffff")
 	g:rect(PAD + (2 + #shown) * CELL_W, BAR + PAD + used * CELL_H, CELL_W, CELL_H, "#52d77b")
 end, {
@@ -58,13 +81,13 @@ end, {
 
 win:on("text", function(e)
 	local s = session(e.player)
-	s.input = string.sub(s.input .. string.gsub(e.text, "%c", " "), 1, 256)
+	append_input(s, e.text)
 	win:redraw(e.player)
 end)
 
 win:on("paste", function(e)
 	local s = session(e.player)
-	s.input = string.sub(s.input .. string.gsub(e.text, "%c", " "), 1, 256)
+	append_input(s, e.text)
 	win:redraw(e.player)
 end)
 
@@ -75,20 +98,26 @@ win:on("key", function(e)
 	local s = session(e.player)
 	local lines, input = s.lines, s.input
 	if e.key == "Backspace" then
-		s.input = string.sub(input, 1, -2)
+		local start = utf8.offset(input, -1)
+		s.input = if start then string.sub(input, 1, start - 1) else ""
 	elseif e.key == "Enter" then
+		-- Clear before calling the native bridge: an error must not trap input.
+		s.input = ""
 		table.insert(lines, "> " .. input)
 		if input == "clear" then
 			table.clear(lines)
 		elseif input == "exit" then
 			win:close(e.player)
 		elseif input ~= "" then
-			local reply = if horizon.dev_terminal_run then horizon.dev_terminal_run(input) else "dev-terminal feature disabled"
+			local ok, reply = pcall(function()
+				return if horizon.dev_terminal_run then horizon.dev_terminal_run(input) else "dev-terminal feature disabled"
+			end)
+			if not ok then reply = "terminal execution failed" end
 			for line in string.gmatch(reply, "[^\n]+") do
-				table.insert(lines, string.sub(line, 1, 512))
+				table.insert(lines, prefix(line, 512))
+				if #lines > 100 then table.remove(lines, 1) end
 			end
 		end
-		s.input = ""
 		while #lines > 100 do
 			table.remove(lines, 1)
 		end

@@ -219,6 +219,7 @@ fn developer_terminal_is_per_player_and_does_not_execute_input() {
     let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../finality/examples/terminal_dev");
     let rt = LuauRuntime::new(vec![ScriptPackage { mod_id: "finality_terminal_dev".into(), path: example }]).unwrap();
     let id = "finality_terminal_dev:terminal";
+    assert_eq!(rt.command_specs().iter().find(|c| c.usage == "terminaldev").unwrap().perm_level, 4);
     for name in ["ann", "bo"] { join(&rt, name); }
     rt.lua().load(r#"horizon.panel.open("finality_terminal_dev:terminal", "ann")"#).exec().unwrap();
     event(&rt, "ann", id, "canvas_resize", json!({ "width": 600, "height": 240 }));
@@ -243,7 +244,44 @@ fn developer_terminal_is_per_player_and_does_not_execute_input() {
     event(&rt, "ann", id, "canvas_text", json!({ "text": "cat /x" }));
     event(&rt, "ann", id, "canvas_key", json!({ "key": "Enter", "pressed": true }));
     assert!(format!("{:?}", sent(&rt, "ann")).contains("secret"));
+    // Backspace removes a whole codepoint, and byte-limit truncation never
+    // turns a valid UTF-8 paste into invalid input or stalls the callback.
+    event(&rt, "ann", id, "canvas_text", json!({ "text": "echo é" }));
+    event(&rt, "ann", id, "canvas_key", json!({ "key": "Backspace", "pressed": true }));
+    event(&rt, "ann", id, "canvas_text", json!({ "text": "works" }));
+    event(&rt, "ann", id, "canvas_key", json!({ "key": "Enter", "pressed": true }));
+    assert!(format!("{:?}", sent(&rt, "ann")).contains("works"));
+    let long = format!("echo {}é", "a".repeat(250));
+    event(&rt, "ann", id, "canvas_paste", json!({ "text": long }));
+    event(&rt, "ann", id, "canvas_key", json!({ "key": "Enter", "pressed": true }));
+    event(&rt, "ann", id, "canvas_text", json!({ "text": "echo recovered" }));
+    event(&rt, "ann", id, "canvas_key", json!({ "key": "Enter", "pressed": true }));
+    assert!(format!("{:?}", sent(&rt, "ann")).contains("recovered"));
     assert!(rt.lua().load(r#"horizon.dev_terminal_run("help")"#).exec().is_err());
     assert!(rt.tick_scheduler(Some(1)).is_empty());
     assert_eq!(rt.bridge().lock().unwrap().last_error, None);
+}
+
+#[test]
+#[cfg(feature = "dev-terminal")]
+fn developer_terminal_recovers_after_bridge_error() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../finality/examples/terminal_dev/scripts");
+    let dir = tempfile::tempdir().unwrap();
+    let script = fs::read_to_string(source.join("terminal.luau")).unwrap();
+    let script = script.replace("horizon.dev_terminal_run(input)", "error('injected failure')");
+    write(dir.path(), "scripts/terminal.luau", script);
+    write(dir.path(), "scripts/init.luau", fs::read(source.join("init.luau")).unwrap());
+    let rt = LuauRuntime::new(vec![ScriptPackage { mod_id: "finality_terminal_dev".into(), path: dir.path().into() }]).unwrap();
+    let id = "finality_terminal_dev:terminal";
+    join(&rt, "ann");
+    rt.lua().load(r#"horizon.panel.open("finality_terminal_dev:terminal", "ann")"#).exec().unwrap();
+    event(&rt, "ann", id, "canvas_resize", json!({"width": 600, "height": 240}));
+    event(&rt, "ann", id, "canvas_text", json!({"text": "first"}));
+    event(&rt, "ann", id, "canvas_key", json!({"key": "Enter", "pressed": true}));
+    event(&rt, "ann", id, "canvas_text", json!({"text": "second"}));
+    event(&rt, "ann", id, "canvas_key", json!({"key": "Enter", "pressed": true}));
+    let shown = format!("{:?}", sent(&rt, "ann"));
+    assert!(shown.contains("terminal execution failed"), "{shown}");
+    assert!(shown.contains("> second"), "{shown}");
+    assert!(!shown.contains("> firstsecond"), "{shown}");
 }

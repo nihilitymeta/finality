@@ -219,5 +219,7 @@ With the `dev-terminal` build feature, `horizon.dev_terminal_run(source)` is
 available solely to `finality_terminal_dev` while handling its authenticated
 terminal panel key event. It accepts no player identity; the server binds the
 sender. It executes only bounded native builtins over a per-player volatile VFS,
-not player scripts or host commands. Files are deleted on player leave or server
-restart, not persisted. See `finality/examples/terminal_dev/README.md`.
+not player scripts or host commands. The fixture requires permission level 4,
+has no rate limit, and is for trusted non-production servers only. Files are
+deleted on player leave or server stop, not persisted; pipeline side effects
+are not rolled back when a later stage fails. See `finality/examples/terminal_dev/README.md`.

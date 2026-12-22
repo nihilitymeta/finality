@@ -40,6 +40,25 @@ impl Commands for Builtins<'_> {
         err: &mut dyn Output,
     ) -> Result<i32, CommandError> {
         let args = &words[1..];
+        // Write list entries directly to the executor's sticky bounded sink; do not
+        // assemble an unbounded joined output before enforcing the stream limit.
+        if words[0] == "ls" && args.len() <= 1 {
+            let path = args.first().map_or("/", String::as_str);
+            return match self.0.list(path) {
+                Ok(names) => {
+                    for name in names {
+                        out.write(name.as_bytes()).map_err(|_| CommandError)?;
+                        out.write(b"\n").map_err(|_| CommandError)?;
+                    }
+                    Ok(0)
+                }
+                Err(e) => {
+                    err.write(format!("ls: {e:?}\n").as_bytes())
+                        .map_err(|_| CommandError)?;
+                    Ok(1)
+                }
+            };
+        }
         let result: Result<Vec<u8>, String> = match (words[0].as_str(), args) {
             ("help", []) => {
                 Ok(b"help echo cat ls write rm (absolute virtual paths only; volatile)\n".to_vec())
@@ -51,16 +70,6 @@ impl Commands for Builtins<'_> {
                 .read(path)
                 .map(<[u8]>::to_vec)
                 .map_err(|e| format!("cat: {e:?}\n")),
-            ("ls", []) => self
-                .0
-                .list("/")
-                .map(|v| format!("{}\n", v.join("\n")).into_bytes())
-                .map_err(|e| format!("ls: {e:?}\n")),
-            ("ls", [path]) => self
-                .0
-                .list(path)
-                .map(|v| format!("{}\n", v.join("\n")).into_bytes())
-                .map_err(|e| format!("ls: {e:?}\n")),
             ("write", [path]) => self
                 .0
                 .write(path, input)
@@ -102,5 +111,32 @@ mod tests {
         assert!(s.run("a", "cat /x").contains("NotFound"));
         assert!(Sessions::default().run("a", "cat /x").contains("NotFound"));
         assert!(s.run("a", &"x".repeat(9000)).contains("parse error"));
+    }
+    #[test]
+    fn session_admission_and_release() {
+        let mut s = Sessions::default();
+        for i in 0..MAX_SESSIONS {
+            assert!(s.run(&i.to_string(), "help").starts_with("help"));
+        }
+        assert_eq!(s.run("extra", "help"), "terminal session limit reached");
+        s.remove("0");
+        assert!(s.run("extra", "help").starts_with("help"));
+    }
+
+    #[test]
+    fn large_list_is_bounded_and_pipeline_side_effects_are_not_rolled_back() {
+        let mut s = Sessions::default();
+        let mut fs = Filesystem::new();
+        for i in 0..256 {
+            let path = format!("/{i:03}{}", "x".repeat(400));
+            fs.write(&path, b"").unwrap();
+        }
+        s.0.insert("a".into(), fs);
+        assert!(s.run("a", "ls").contains("OutputLimit"));
+        assert!(
+            s.run("b", "echo hello | write /x | cat /missing")
+                .contains("NotFound")
+        );
+        assert_eq!(s.run("b", "cat /x"), "hello\n");
     }
 }
