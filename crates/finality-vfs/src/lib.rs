@@ -379,3 +379,6 @@ mod tests {
         );
     }
 }
+
+/// World-scoped, capability-based persistence for whole VFS snapshots.
+pub mod volume;
