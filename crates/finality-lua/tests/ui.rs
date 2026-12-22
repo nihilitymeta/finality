@@ -212,3 +212,25 @@ fn an_empty_table_in_a_panel_is_an_empty_list() {
     assert_eq!(panel["elements"][1]["children"], json!([]));
     assert_eq!(panel["style"], json!({}));
 }
+
+#[test]
+fn developer_terminal_is_per_player_and_does_not_execute_input() {
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../finality/examples/terminal_dev");
+    let rt = LuauRuntime::new(vec![ScriptPackage { mod_id: "finality_terminal_dev".into(), path: example }]).unwrap();
+    let id = "finality_terminal_dev:terminal";
+    for name in ["ann", "bo"] { join(&rt, name); }
+    rt.lua().load(r#"horizon.panel.open("finality_terminal_dev:terminal", "ann")"#).exec().unwrap();
+    event(&rt, "ann", id, "canvas_resize", json!({ "width": 600, "height": 240 }));
+    sent(&rt, "ann");
+    event(&rt, "ann", id, "canvas_text", json!({ "text": "help" }));
+    event(&rt, "ann", id, "canvas_key", json!({ "key": "Enter", "pressed": true }));
+    let ops = sent(&rt, "ann");
+    assert!(of(&ops, "set_canvas").last().unwrap().to_string().contains("commands: help"));
+    event(&rt, "ann", id, "canvas_text", json!({ "text": "say unsafe" }));
+    event(&rt, "ann", id, "canvas_key", json!({ "key": "Enter", "pressed": true }));
+    let ops = sent(&rt, "ann");
+    assert!(of(&ops, "set_canvas").last().unwrap().to_string().contains("unknown command"));
+    assert!(rt.tick_scheduler(Some(1)).is_empty());
+    assert!(of(&sent(&rt, "bo"), "set_canvas").is_empty());
+    assert_eq!(rt.bridge().lock().unwrap().last_error, None);
+}
