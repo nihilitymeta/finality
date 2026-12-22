@@ -1,4 +1,7 @@
-//! A bounded syntax parser, not a shell or an executor. See `finality/docs/shell-syntax.md`.
+//! Bounded shell-like syntax and capability-injected execution.
+//! See `finality/docs/shell-syntax.md`.
+
+pub mod execute;
 
 use std::fmt;
 
