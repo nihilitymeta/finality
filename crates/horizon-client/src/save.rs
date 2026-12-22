@@ -90,6 +90,8 @@ pub use block_entity_cache::BlockEntityCache;
 #[cfg(test)]
 mod block_entity_cache_tests;
 #[cfg(test)]
+mod finality_vfs_block_entity_tests;
+#[cfg(test)]
 mod compression_bench;
 mod compression_pool;
 #[cfg(test)]

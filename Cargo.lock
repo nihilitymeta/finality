@@ -2841,6 +2841,7 @@ dependencies = [
  "crc32fast",
  "dunce",
  "finality-nav",
+ "finality-vfs",
  "flate2",
  "fs4",
  "getrandom 0.3.4",
