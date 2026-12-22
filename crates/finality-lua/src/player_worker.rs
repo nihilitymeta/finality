@@ -1,12 +1,6 @@
 //! Unwired worker supervisor. This is not a security sandbox.
 #![allow(dead_code)]
-use std::{
-    io::{Read, Write},
-    path::Path,
-    process::{Command, Stdio},
-    thread,
-    time::{Duration, Instant},
-};
+use std::{path::Path, time::Duration};
 
 const MAX_SOURCE: usize = 64 * 1024;
 #[derive(Debug, PartialEq, Eq)]
@@ -18,9 +12,16 @@ pub(crate) enum ResultCode {
     WorkerError,
 }
 
-/// Spawn one fresh worker, close its stdin, and always wait for it. The deadline covers
-/// IPC and execution after spawn. The worker path must be trusted, not player-controlled.
+/// The worker path must be trusted, not player-controlled.
+#[cfg(unix)]
 pub(crate) fn execute(worker: &Path, source: &[u8], timeout: Duration) -> ResultCode {
+    use std::{
+        io::{ErrorKind, Read, Write},
+        os::fd::AsRawFd,
+        process::{Command, Stdio},
+        thread,
+        time::Instant,
+    };
     if source.len() > MAX_SOURCE {
         return ResultCode::Rejected;
     }
@@ -30,9 +31,7 @@ pub(crate) fn execute(worker: &Path, source: &[u8], timeout: Duration) -> Result
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    // Linux only: apply before exec so startup and compilation are also covered.
-    // SAFETY: the child-side closure only calls async-signal-safe setrlimit and
-    // constructs an OS error on failure; it does not touch shared Rust state.
+    // SAFETY: the child-side closure only calls setrlimit, and touches no shared Rust state.
     #[cfg(target_os = "linux")]
     unsafe {
         use std::os::unix::process::CommandExt;
@@ -50,50 +49,98 @@ pub(crate) fn execute(worker: &Path, source: &[u8], timeout: Duration) -> Result
     let Ok(mut child) = command.spawn() else {
         return ResultCode::WorkerError;
     };
-    let mut stdin = child.stdin.take().expect("piped stdin");
+    let mut stdin = child.stdin.take();
     let mut stdout = child.stdout.take().expect("piped stdout");
-    let input = source.to_vec();
-    // Dedicated bounded buffers prevent a worker that stops reading/writing from blocking
-    // the supervising thread. Killing the worker closes the other ends of these pipes.
-    let writer = thread::spawn(move || stdin.write_all(&input));
-    let reader = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stdout
-            .by_ref()
-            .take(2)
-            .read_to_end(&mut bytes)
-            .map(|_| bytes)
-    });
-    let mut timed_out = false;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
+    // SAFETY: fcntl operates on live, owned descriptors, and does not retain pointers.
+    let nonblocking = |fd| unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        flags >= 0 && libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) >= 0
+    };
+    if !nonblocking(stdin.as_ref().expect("piped stdin").as_raw_fd())
+        || !nonblocking(stdout.as_raw_fd())
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return ResultCode::WorkerError;
+    }
+    let mut sent = 0;
+    let mut output = [0u8; 2];
+    let mut received = 0;
+    let mut io_error = false;
+    loop {
+        if let Some(pipe) = stdin.as_mut() {
+            if sent == source.len() {
+                stdin = None;
+            } else {
+                match pipe.write(&source[sent..]) {
+                    Ok(0) => io_error = true,
+                    Ok(n) => sent += n,
+                    Err(e)
+                        if e.kind() == ErrorKind::WouldBlock
+                            || e.kind() == ErrorKind::Interrupted => {}
+                    Err(_) => io_error = true,
+                }
+                if sent == source.len() {
+                    stdin = None;
+                }
+            }
+        }
+        if received < output.len() {
+            match stdout.read(&mut output[received..]) {
+                Ok(n) => received += n,
+                Err(e)
+                    if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => {}
+                Err(_) => io_error = true,
+            }
+        }
+        let status = match child.try_wait() {
+            Ok(status) => status,
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                break None;
+                return ResultCode::WorkerError;
             }
-            Ok(None) => {}
+        };
+        if let Some(status) = status {
+            // Recheck buffered output once after exit, without waiting for pipe EOF: a
+            // descendant may have inherited the pipe. Two bytes are enough to reject it.
+            if received < output.len() {
+                match stdout.read(&mut output[received..]) {
+                    Ok(n) => received += n,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                    Err(_) => io_error = true,
+                }
+            }
+            if !status.success() || io_error || sent != source.len() || received != 1 {
+                return ResultCode::WorkerError;
+            }
+            return match output[0] {
+                b'C' => ResultCode::Complete,
+                b'R' => ResultCode::Rejected,
+                b'F' => ResultCode::Failed,
+                _ => ResultCode::WorkerError,
+            };
+        }
+        if io_error || received == 2 {
+            let _ = child.kill();
+            let _ = child.wait();
+            return ResultCode::WorkerError;
         }
         if start.elapsed() >= timeout {
-            timed_out = true;
             let _ = child.kill();
-            break child.wait().ok();
+            let _ = child.wait();
+            return ResultCode::TimedOut;
         }
         thread::sleep(Duration::from_millis(2).min(timeout.saturating_sub(start.elapsed())));
-    };
-    let written = writer.join();
-    let response = reader.join();
-    if timed_out {
-        return ResultCode::TimedOut;
     }
-    if !status.is_some_and(|s| s.success()) || !matches!(written, Ok(Ok(()))) {
-        return ResultCode::WorkerError;
-    }
-    match response {
-        Ok(Ok(bytes)) if bytes == b"C" => ResultCode::Complete,
-        Ok(Ok(bytes)) if bytes == b"R" => ResultCode::Rejected,
-        Ok(Ok(bytes)) if bytes == b"F" => ResultCode::Failed,
-        _ => ResultCode::WorkerError,
+}
+
+/// The nonblocking pipe supervisor has not been implemented on non-Unix platforms.
+#[cfg(not(unix))]
+pub(crate) fn execute(_worker: &Path, source: &[u8], _timeout: Duration) -> ResultCode {
+    if source.len() > MAX_SOURCE {
+        ResultCode::Rejected
+    } else {
+        ResultCode::WorkerError
     }
 }

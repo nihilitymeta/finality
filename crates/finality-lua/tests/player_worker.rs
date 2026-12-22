@@ -5,6 +5,7 @@ use std::{path::Path, time::Duration};
 fn worker() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_player-worker"))
 }
+#[cfg(unix)]
 #[test]
 fn requests_and_fresh_processes() {
     let t = Duration::from_secs(10);
@@ -35,6 +36,7 @@ fn requests_and_fresh_processes() {
         ResultCode::Failed
     );
 }
+#[cfg(unix)]
 #[test]
 fn timeout_kills_and_reaps_then_restart() {
     // Zero deadline exercises termination regardless of the VM's cooperative limits.
@@ -64,27 +66,40 @@ fn missing_worker_is_error() {
 #[cfg(unix)]
 #[test]
 fn stalled_worker_is_killed_and_reaped() {
-    use std::{fs, os::unix::fs::PermissionsExt};
-    let dir = tempfile::tempdir().unwrap();
-    let script = dir.path().join("worker");
-    let pidfile = dir.path().join("pid");
-    fs::write(
-        &script,
-        format!(
-            "#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n",
-            pidfile.display()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    use std::fs;
+    // A checked-in fixture avoids ETXTBSY when a concurrent fork inherits a
+    // just-created script's writable file descriptor before that child execs.
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/stalled-worker.sh");
+    let pidfile = std::env::temp_dir().join(format!(
+        "finality-stalled-worker-{}.pid",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&pidfile);
     assert_eq!(
         execute(&script, &vec![b'a'; 65536], Duration::from_millis(300)),
         ResultCode::TimedOut
     );
-    let pid: u32 = fs::read_to_string(pidfile).unwrap().trim().parse().unwrap();
+    let pid: u32 = fs::read_to_string(&pidfile)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    fs::remove_file(pidfile).unwrap();
     // On Linux /proc disappears only after the child has been reaped.
     #[cfg(target_os = "linux")]
     assert!(!Path::new(&format!("/proc/{pid}")).exists());
     #[cfg(not(target_os = "linux"))]
     let _ = pid;
+}
+
+#[cfg(unix)]
+#[test]
+fn inherited_pipes_do_not_block_supervisor() {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inherited-pipes.sh");
+    let start = std::time::Instant::now();
+    assert_eq!(
+        execute(&script, b"", Duration::from_secs(1)),
+        ResultCode::Complete
+    );
+    assert!(start.elapsed() < Duration::from_secs(2));
 }
