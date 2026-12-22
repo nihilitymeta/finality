@@ -79,14 +79,21 @@ impl VolumeStore {
     /// Opens/creates the fixed store directory in a trusted world directory.
     /// The caller must ensure the world directory and its ownership are trusted.
     pub fn open(world: &Dir) -> Result<Self, Error> {
+        Self::open_with_sync(world, |world| world.open(".")?.sync_all())
+    }
+
+    fn open_with_sync(
+        world: &Dir,
+        sync_world: impl FnOnce(&Dir) -> io::Result<()>,
+    ) -> Result<Self, Error> {
         match world.create_dir("finality-volumes") {
-            Ok(()) => {
-                world.open(".")?.sync_all()?;
-            }
+            Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e.into()),
         }
         let dir = world.open_dir_nofollow("finality-volumes")?;
+        // Even an existing directory may be from a prior failed parent sync.
+        sync_world(world)?;
         let mut options = OpenOptions::new();
         options
             .read(true)
@@ -203,6 +210,25 @@ mod tests {
     fn world(path: &std::path::Path) -> Dir {
         Dir::open_ambient_dir(path, ambient_authority()).unwrap()
     }
+    #[test]
+    fn parent_sync_failure_is_retried_for_existing_store() {
+        let temp = tempfile::tempdir().unwrap();
+        let world = world(temp.path());
+        let result =
+            VolumeStore::open_with_sync(&world, |_| Err(io::Error::other("injected sync failure")));
+        assert!(matches!(result, Err(Error::Io(_))));
+        assert!(temp.path().join("finality-volumes").is_dir());
+        let mut called = false;
+        let store = VolumeStore::open_with_sync(&world, |world| {
+            called = true;
+            world.open(".")?.sync_all()
+        })
+        .unwrap();
+        assert!(called);
+        let id = store.create().unwrap();
+        assert_eq!(store.load(id).unwrap(), Filesystem::new());
+    }
+
     #[test]
     fn reopen_isolation_conflict_and_lock() {
         let a = tempfile::tempdir().unwrap();
