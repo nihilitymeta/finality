@@ -464,7 +464,14 @@ impl Hooks for FinalityLua {
         mod_api::Flow::Continue
     }
 
+    #[cfg(feature = "dev-computer-fixture")]
+    fn server_started(&self, host: &mut dyn ServerHost, _: &mut mod_api::ServerStartedEvent) {
+        dev_computer::start(host);
+    }
+
     fn server_stopped(&self, _: &mut dyn ServerHost, _: &mut mod_api::ServerStoppedEvent) {
+        #[cfg(feature = "dev-computer-fixture")]
+        dev_computer::stop();
         if let Ok(rt) = runtime() {
             let rt = rt.lock().unwrap();
             let mut b = rt.bridge().lock().unwrap();

@@ -1931,6 +1931,7 @@ dependencies = [
 name = "finality-lua"
 version = "0.1.0"
 dependencies = [
+ "cap-std",
  "finality-nav",
  "finality-shell",
  "finality-vfs",
