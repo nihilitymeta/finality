@@ -24,3 +24,6 @@ tempfile = "3"
 
 [lints]
 workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

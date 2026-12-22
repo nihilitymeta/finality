@@ -9,14 +9,14 @@ use std::sync::{
 
 /// Per-invocation cooperative limits, not process-wide resource guarantees.
 #[derive(Clone, Copy)]
-struct Limits {
-    source_bytes: usize,
-    heap_bytes: usize,
-    interrupts: usize,
+pub(crate) struct Limits {
+    pub(crate) source_bytes: usize,
+    pub(crate) heap_bytes: usize,
+    pub(crate) interrupts: usize,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Outcome {
+pub(crate) enum Outcome {
     Complete,
     Rejected,
     Cancelled,
@@ -25,7 +25,7 @@ enum Outcome {
 
 /// Runs once in a fresh state. No player input, output, host callbacks or capabilities.
 /// The caller must not use this to execute untrusted code in the game process.
-fn run(source: &[u8], limits: Limits, cancel: Arc<AtomicBool>) -> Outcome {
+pub(crate) fn run(source: &[u8], limits: Limits, cancel: Arc<AtomicBool>) -> Outcome {
     if source.len() > limits.source_bytes || limits.heap_bytes == 0 || limits.interrupts == 0 {
         return Outcome::Rejected;
     }
