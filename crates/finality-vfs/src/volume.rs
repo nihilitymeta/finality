@@ -78,6 +78,8 @@ pub struct VolumeStore {
     ownership_uncertain: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     ownership_fail_after_rename: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    ownership_init_failure: std::sync::atomic::AtomicU8,
 }
 impl VolumeStore {
     /// Opens/creates the fixed store directory in a trusted world directory.
@@ -112,6 +114,24 @@ impl VolumeStore {
         }
         lock.try_lock()
             .map_err(|e| io::Error::other(e.to_string()))?;
+        // A prior initialization may have failed after writing a complete but
+        // unsynced ledger. Sync its contents before syncing the directory.
+        let mut index_options = OpenOptions::new();
+        index_options.read(true).follow(FollowSymlinks::No);
+        match dir.open_with("owners-v1", &index_options) {
+            Ok(index) => {
+                if !index.metadata()?.is_file() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "ownership index is not a regular file",
+                    )
+                    .into());
+                }
+                index.sync_all()?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
         // Resolve any prior uncertain directory-entry commit before access.
         dir.open(".")?.sync_all()?;
         Ok(Self {
@@ -121,6 +141,8 @@ impl VolumeStore {
             ownership_uncertain: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             ownership_fail_after_rename: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            ownership_init_failure: std::sync::atomic::AtomicU8::new(0),
         })
     }
     /// Create an empty volume using exclusive creation; collisions never overwrite.

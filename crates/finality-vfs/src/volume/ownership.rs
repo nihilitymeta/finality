@@ -119,17 +119,49 @@ impl VolumeStore {
             .create_new(true)
             .follow(FollowSymlinks::No);
         let mut f = self.dir.open_with(INDEX, &options)?;
-        f.write_all(&encode(&[]))?;
-        f.sync_all()?;
-        match self.sync_dir() {
-            Err(Error::Io(e)) => {
+        // Once the name exists, *any* failure can leave an incomplete or
+        // unsynced ledger visible. Fence this instance until reopening.
+        let result = (|| -> io::Result<()> {
+            #[cfg(test)]
+            if self
+                .ownership_init_failure
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == 1
+            {
+                f.write_all(b"FVOWN")?;
+                return Err(io::Error::other("injected partial write"));
+            }
+            f.write_all(&encode(&[]))?;
+            #[cfg(test)]
+            if self
+                .ownership_init_failure
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == 2
+            {
+                return Err(io::Error::other("injected file sync failure"));
+            }
+            f.sync_all()?;
+            #[cfg(test)]
+            if self
+                .ownership_init_failure
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == 3
+            {
+                return Err(io::Error::other("injected directory sync failure"));
+            }
+            self.dir.open(".")?.sync_all()?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => Ok(()),
+            Err(e) => {
                 self.ownership_uncertain
                     .store(true, std::sync::atomic::Ordering::SeqCst);
                 Err(Error::CommitUncertain(e))
             }
-            result => result,
         }
     }
+
     fn ensure_ownership_certain(&self) -> Result<(), Error> {
         if self
             .ownership_uncertain
@@ -298,6 +330,28 @@ mod tests {
         OwnerKey::from_server_location(7, x, 64, 0)
     }
 
+    #[test]
+    fn initialization_failures_fence_and_reopen_requires_valid_synced_index() {
+        for stage in 1..=3 {
+            let dir = tempfile::tempdir().unwrap();
+            let s = store(dir.path());
+            let id = s.create().unwrap();
+            s.ownership_init_failure.store(stage, Ordering::SeqCst);
+            assert!(matches!(
+                s.initialize_ownership(),
+                Err(Error::CommitUncertain(_))
+            ));
+            assert!(s.bind_new_owner(id, key(1)).is_err());
+            assert!(s.initialize_ownership().is_err());
+            drop(s);
+            let s = store(dir.path());
+            if stage == 1 {
+                assert!(s.bind_new_owner(id, key(1)).is_err());
+            } else {
+                s.bind_new_owner(id, key(1)).unwrap();
+            }
+        }
+    }
     #[test]
     fn transfer_is_one_use_and_survives_reopen() {
         let dir = tempfile::tempdir().unwrap();
