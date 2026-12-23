@@ -198,6 +198,15 @@ impl VolumeStore {
             .writes
             .lock()
             .map_err(|_| io::Error::other("volume write lock poisoned"))?;
+        self.save_locked(id, expected, fs)
+    }
+    // Caller holds writes, also used by ownership-bound saves.
+    fn save_locked(
+        &self,
+        id: VolumeId,
+        expected: &Filesystem,
+        fs: &Filesystem,
+    ) -> Result<(), Error> {
         // Never silently replace a missing or corrupt volume with an empty one.
         if &self.load(id)? != expected {
             return Err(Error::Conflict);

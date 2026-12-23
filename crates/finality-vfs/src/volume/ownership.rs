@@ -9,10 +9,10 @@ use cap_std::fs::OpenOptions;
 use std::io::{self, Read, Write};
 
 const INDEX: &str = "owners-v1";
-const MAGIC: &[u8; 8] = b"FVOWN\0\0\x01";
+const MAGIC: &[u8; 8] = b"FVOWN\0\0\x02";
 const MAX_ENTRIES: usize = 4096;
-const RECORD: usize = 33;
-const MAX_BYTES: usize = 12 + MAX_ENTRIES * RECORD;
+const RECORD: usize = 49;
+const MAX_BYTES: usize = 20 + MAX_ENTRIES * RECORD;
 
 /// Opaque bounded placement identity supplied by trusted server code.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -28,6 +28,28 @@ impl OwnerKey {
         bytes[8..12].copy_from_slice(&y.to_le_bytes());
         bytes[12..].copy_from_slice(&z.to_le_bytes());
         Self(bytes)
+    }
+}
+/// Trusted placement handle. The generation is randomly generated on every
+/// bind or placement and must be stored only in trusted host-managed metadata.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OwnerHandle {
+    location: OwnerKey,
+    generation: [u8; 16],
+}
+impl OwnerHandle {
+    pub fn location(self) -> OwnerKey {
+        self.location
+    }
+    pub fn generation_bytes(self) -> [u8; 16] {
+        self.generation
+    }
+    /// The host must authenticate and validate this metadata itself.
+    pub fn from_trusted_metadata(location: OwnerKey, generation: [u8; 16]) -> Self {
+        Self {
+            location,
+            generation,
+        }
     }
 }
 /// Single-use server-generated transfer capability; do not accept arbitrary
@@ -46,7 +68,7 @@ impl TransferTicket {
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum State {
-    Placed(OwnerKey),
+    Placed(OwnerHandle),
     Detached(TransferTicket),
 }
 #[derive(Clone, Copy, Debug)]
@@ -60,6 +82,12 @@ fn invalid() -> Error {
         "invalid ownership index",
     ))
 }
+// Non-cryptographic FNV-1a detects accidental corruption, not tampering.
+fn checksum(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf29ce484222325u64, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
+    })
+}
 fn encode(entries: &[Entry]) -> Vec<u8> {
     let mut out = Vec::with_capacity(12 + entries.len() * RECORD);
     out.extend_from_slice(MAGIC);
@@ -67,36 +95,47 @@ fn encode(entries: &[Entry]) -> Vec<u8> {
     for e in entries {
         out.extend_from_slice(&e.id.0);
         match e.state {
-            State::Placed(key) => {
+            State::Placed(handle) => {
                 out.push(0);
-                out.extend_from_slice(&key.0);
+                out.extend_from_slice(&handle.location.0);
+                out.extend_from_slice(&handle.generation);
             }
             State::Detached(ticket) => {
                 out.push(1);
                 out.extend_from_slice(&ticket.0);
+                out.extend_from_slice(&[0; 16]);
             }
         }
     }
+    out.extend_from_slice(&checksum(&out).to_le_bytes());
     out
 }
 fn decode(bytes: &[u8]) -> Result<Vec<Entry>, Error> {
-    if bytes.len() < 12 || &bytes[..8] != MAGIC {
+    if bytes.len() < 20 || &bytes[..8] != MAGIC {
         return Err(invalid());
     }
     let count = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
-    if count > MAX_ENTRIES || bytes.len() != 12 + count * RECORD {
+    if count > MAX_ENTRIES || bytes.len() != 20 + count * RECORD {
+        return Err(invalid());
+    }
+    let end = bytes.len() - 8;
+    if checksum(&bytes[..end]) != u64::from_le_bytes(bytes[end..].try_into().unwrap()) {
         return Err(invalid());
     }
     let mut entries: Vec<Entry> = Vec::with_capacity(count);
-    for r in bytes[12..].chunks_exact(RECORD) {
+    for r in bytes[12..end].chunks_exact(RECORD) {
         let id = VolumeId(r[..16].try_into().unwrap());
-        let value = r[17..].try_into().unwrap();
+        let value = r[17..33].try_into().unwrap();
+        let generation = r[33..49].try_into().unwrap();
         let state = match r[16] {
-            0 => State::Placed(OwnerKey(value)),
-            1 => State::Detached(TransferTicket(value)),
+            0 => State::Placed(OwnerHandle {
+                location: OwnerKey(value),
+                generation,
+            }),
+            1 if generation == [0; 16] => State::Detached(TransferTicket(value)),
             _ => return Err(invalid()),
         };
-        if entries.iter().any(|e| e.id == id || e.state == state) {
+        if entries.iter().any(|e| e.id == id || e.state == state || matches!((e.state, state), (State::Placed(a), State::Placed(b)) if a.location == b.location)) {
             return Err(invalid());
         }
         entries.push(Entry { id, state });
@@ -226,9 +265,8 @@ impl VolumeStore {
         }
         result
     }
-    /// Bind a freshly-created, never previously assigned volume. The caller
-    /// must serialize this with world state and must not treat raw IDs as proof.
-    pub fn bind_new_owner(&self, id: VolumeId, owner: OwnerKey) -> Result<(), Error> {
+    /// Bind a freshly-created, never previously assigned volume.
+    pub fn bind_new_owner(&self, id: VolumeId, owner: OwnerKey) -> Result<OwnerHandle, Error> {
         let _g = self
             .writes
             .lock()
@@ -238,34 +276,110 @@ impl VolumeStore {
         if entries.len() == MAX_ENTRIES
             || entries
                 .iter()
-                .any(|e| e.id == id || e.state == State::Placed(owner))
+                .any(|e| e.id == id || matches!(e.state, State::Placed(h) if h.location == owner))
         {
             return Err(Error::Conflict);
         }
+        let handle = OwnerHandle {
+            location: owner,
+            generation: random_id()?.0,
+        };
         entries.push(Entry {
             id,
-            state: State::Placed(owner),
+            state: State::Placed(handle),
         });
-        self.commit_owners(&entries)
+        self.commit_owners(&entries)?;
+        Ok(handle)
     }
-    /// Check a trusted placement before giving it access to a volume.
-    pub fn check_owner(&self, id: VolumeId, owner: OwnerKey) -> Result<(), Error> {
+    /// Initialize the ledger only for a store that has never held a volume. A store with
+    /// volumes but no ledger is left alone and reported: it may have lost its ledger.
+    pub fn ensure_ownership(&self) -> Result<(), Error> {
+        match self.dir.symlink_metadata(INDEX) {
+            Ok(_) => self.read_owners().map(drop),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                for entry in self.dir.entries()? {
+                    if entry?.file_name().to_string_lossy().ends_with(".fvfs") {
+                        return Err(invalid());
+                    }
+                }
+                self.initialize_ownership()
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+    /// Detach whatever volume is bound at `location`, if any. For server removal hooks,
+    /// which know where a block was but cannot read its metadata.
+    pub fn detach_at(
+        &self,
+        location: OwnerKey,
+    ) -> Result<Option<(VolumeId, TransferTicket)>, Error> {
         let _g = self
             .writes
             .lock()
             .map_err(|_| io::Error::other("volume write lock poisoned"))?;
-        let entries = self.read_owners()?;
-        if !entries
+        let mut entries = self.read_owners()?;
+        let Some(entry) = entries
+            .iter_mut()
+            .find(|e| matches!(e.state, State::Placed(h) if h.location == location))
+        else {
+            return Ok(None);
+        };
+        let ticket = TransferTicket(random_id()?.0);
+        entry.state = State::Detached(ticket);
+        let id = entry.id;
+        self.commit_owners(&entries)?;
+        Ok(Some((id, ticket)))
+    }
+    fn verify_owner(&self, id: VolumeId, handle: OwnerHandle) -> Result<(), Error> {
+        if !self
+            .read_owners()?
             .iter()
-            .any(|e| e.id == id && e.state == State::Placed(owner))
+            .any(|e| e.id == id && e.state == State::Placed(handle))
         {
             return Err(Error::Conflict);
         }
+        Ok(())
+    }
+    /// Check only; access separately using raw APIs is not atomic with this check.
+    pub fn check_owner(&self, id: VolumeId, handle: OwnerHandle) -> Result<(), Error> {
+        let _g = self
+            .writes
+            .lock()
+            .map_err(|_| io::Error::other("volume write lock poisoned"))?;
+        self.verify_owner(id, handle)?;
         self.load(id)?;
         Ok(())
     }
+    /// Authorize and read while holding the same mutex used by transfers.
+    pub fn load_owned(
+        &self,
+        id: VolumeId,
+        handle: OwnerHandle,
+    ) -> Result<super::Filesystem, Error> {
+        let _g = self
+            .writes
+            .lock()
+            .map_err(|_| io::Error::other("volume write lock poisoned"))?;
+        self.verify_owner(id, handle)?;
+        self.load(id)
+    }
+    /// Authorize and save atomically with respect to ownership transitions.
+    pub fn save_owned(
+        &self,
+        id: VolumeId,
+        handle: OwnerHandle,
+        expected: &super::Filesystem,
+        fs: &super::Filesystem,
+    ) -> Result<(), Error> {
+        let _g = self
+            .writes
+            .lock()
+            .map_err(|_| io::Error::other("volume write lock poisoned"))?;
+        self.verify_owner(id, handle)?;
+        self.save_locked(id, expected, fs)
+    }
     /// Detach the current owner and issue one transfer ticket.
-    pub fn detach_owner(&self, id: VolumeId, owner: OwnerKey) -> Result<TransferTicket, Error> {
+    pub fn detach_owner(&self, id: VolumeId, owner: OwnerHandle) -> Result<TransferTicket, Error> {
         let _g = self
             .writes
             .lock()
@@ -292,28 +406,36 @@ impl VolumeStore {
         self.commit_owners(&entries)?;
         Ok(ticket)
     }
-    /// Consume a ticket once, associating the original volume with the new owner.
+    /// Consume a ticket once, and issue a new placement generation.
     pub fn place_owner(
         &self,
         id: VolumeId,
         ticket: TransferTicket,
         owner: OwnerKey,
-    ) -> Result<(), Error> {
+    ) -> Result<OwnerHandle, Error> {
         let _g = self
             .writes
             .lock()
             .map_err(|_| io::Error::other("volume write lock poisoned"))?;
         let mut entries = self.read_owners()?;
         self.load(id)?;
-        if entries.iter().any(|e| e.state == State::Placed(owner)) {
+        if entries
+            .iter()
+            .any(|e| matches!(e.state, State::Placed(h) if h.location == owner))
+        {
             return Err(Error::Conflict);
         }
         let entry = entries
             .iter_mut()
             .find(|e| e.id == id && e.state == State::Detached(ticket))
             .ok_or(Error::Conflict)?;
-        entry.state = State::Placed(owner);
-        self.commit_owners(&entries)
+        let handle = OwnerHandle {
+            location: owner,
+            generation: random_id()?.0,
+        };
+        entry.state = State::Placed(handle);
+        self.commit_owners(&entries)?;
+        Ok(handle)
     }
 }
 
@@ -360,19 +482,19 @@ mod tests {
         assert!(s.bind_new_owner(id, key(1)).is_err()); // missing index
         s.initialize_ownership().unwrap();
         assert!(s.initialize_ownership().is_err());
-        s.bind_new_owner(id, key(1)).unwrap();
+        let owner = s.bind_new_owner(id, key(1)).unwrap();
         assert!(s.bind_new_owner(id, key(2)).is_err());
         let other = s.create().unwrap();
         assert!(s.bind_new_owner(other, key(1)).is_err());
-        let ticket = s.detach_owner(id, key(1)).unwrap();
-        assert!(s.check_owner(id, key(1)).is_err());
+        let ticket = s.detach_owner(id, owner).unwrap();
+        assert!(s.check_owner(id, owner).is_err());
         drop(s);
         let s = store(dir.path());
-        s.place_owner(id, ticket, key(2)).unwrap();
+        let next_owner = s.place_owner(id, ticket, key(2)).unwrap();
         assert!(s.place_owner(id, ticket, key(3)).is_err());
-        assert!(s.check_owner(id, key(1)).is_err());
-        s.check_owner(id, key(2)).unwrap();
-        let next = s.detach_owner(id, key(2)).unwrap();
+        assert!(s.check_owner(id, owner).is_err());
+        s.check_owner(id, next_owner).unwrap();
+        let next = s.detach_owner(id, next_owner).unwrap();
         assert!(s.place_owner(id, ticket, key(3)).is_err());
         s.place_owner(id, next, key(1)).unwrap();
     }
@@ -382,8 +504,8 @@ mod tests {
         let s = store(dir.path());
         s.initialize_ownership().unwrap();
         let id = s.create().unwrap();
-        s.bind_new_owner(id, key(1)).unwrap();
-        let ticket = s.detach_owner(id, key(1)).unwrap();
+        let owner = s.bind_new_owner(id, key(1)).unwrap();
+        let ticket = s.detach_owner(id, owner).unwrap();
         std::thread::scope(|scope| {
             let a = scope.spawn(|| s.place_owner(id, ticket, key(2)).is_ok());
             let b = scope.spawn(|| s.place_owner(id, ticket, key(3)).is_ok());
@@ -396,17 +518,56 @@ mod tests {
         let s = store(dir.path());
         s.initialize_ownership().unwrap();
         let id = s.create().unwrap();
-        s.bind_new_owner(id, key(1)).unwrap();
+        let owner = s.bind_new_owner(id, key(1)).unwrap();
         s.ownership_fail_after_rename.store(true, Ordering::SeqCst);
         assert!(matches!(
-            s.detach_owner(id, key(1)),
+            s.detach_owner(id, owner),
             Err(Error::CommitUncertain(_))
         ));
-        assert!(s.check_owner(id, key(1)).is_err());
+        assert!(s.check_owner(id, owner).is_err());
         assert!(s.bind_new_owner(s.create().unwrap(), key(2)).is_err());
         drop(s);
         let s = store(dir.path());
-        assert!(s.check_owner(id, key(1)).is_err()); // detached ticket was not returned
+        assert!(s.check_owner(id, owner).is_err()); // detached ticket was not returned
+    }
+    #[test]
+    fn detach_by_location_and_guarded_access_follow_the_volume() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        s.ensure_ownership().unwrap();
+        s.ensure_ownership().unwrap();
+        let id = s.create().unwrap();
+        let first = s.bind_new_owner(id, key(1)).unwrap();
+        assert_eq!(s.detach_at(key(2)).unwrap(), None);
+        let empty = s.load_owned(id, first).unwrap();
+        let (found, ticket) = s.detach_at(key(1)).unwrap().unwrap();
+        assert_eq!(found, id);
+        assert!(s.load_owned(id, first).is_err());
+        // Same location again: the old generation stays dead.
+        let second = s.place_owner(id, ticket, key(1)).unwrap();
+        assert!(s.save_owned(id, first, &empty, &empty).is_err());
+        s.save_owned(id, second, &empty, &empty).unwrap();
+    }
+    #[test]
+    fn lost_ledger_is_not_recreated() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        s.create().unwrap();
+        assert!(s.ensure_ownership().is_err());
+        assert!(!dir.path().join("finality-volumes").join(INDEX).exists());
+    }
+    #[test]
+    fn a_flipped_bit_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        s.ensure_ownership().unwrap();
+        let id = s.create().unwrap();
+        let owner = s.bind_new_owner(id, key(1)).unwrap();
+        let path = dir.path().join("finality-volumes").join(INDEX);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[30] ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        assert!(s.check_owner(id, owner).is_err());
     }
     #[test]
     fn corruption_and_foreign_world_fail_closed() {
@@ -417,8 +578,8 @@ mod tests {
         let t = store(b.path());
         t.initialize_ownership().unwrap();
         let id = s.create().unwrap();
-        s.bind_new_owner(id, key(1)).unwrap();
-        let ticket = s.detach_owner(id, key(1)).unwrap();
+        let owner = s.bind_new_owner(id, key(1)).unwrap();
+        let ticket = s.detach_owner(id, owner).unwrap();
         assert!(t.place_owner(id, ticket, key(2)).is_err());
         std::fs::write(a.path().join("finality-volumes").join(INDEX), b"broken").unwrap();
         assert!(s.place_owner(id, ticket, key(2)).is_err());
