@@ -2,13 +2,13 @@
 //!
 //! Each instance is an independent namespace. Persistence is an explicitly
 //! versioned byte snapshot; the embedding application owns storage, access
-//! control, durability and concurrency. Directories are implicit and empty
-//! directories are not retained. Paths are absolute virtual paths, never host
+//! control, durability and concurrency. Writing a file creates its directories
+//! implicitly; those vanish with their last file, unlike ones made by `mkdir`. Paths are absolute virtual paths, never host
 //! paths. Failed operations leave the store unchanged.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Maximum number of files in one store.
+/// Maximum number of files and made directories in one store.
 pub const MAX_FILES: usize = 256;
 /// Maximum UTF-8 path length in bytes, including the leading slash.
 pub const MAX_PATH: usize = 512;
@@ -17,13 +17,17 @@ pub const MAX_FILE_BYTES: usize = 64 * 1024;
 /// Maximum combined file content bytes.
 pub const MAX_TOTAL_BYTES: usize = 1024 * 1024;
 /// Maximum encoded snapshot size, including metadata.
-pub const MAX_SNAPSHOT_BYTES: usize = 8 + MAX_FILES * (2 + MAX_PATH + 4) + MAX_TOTAL_BYTES;
+pub const MAX_SNAPSHOT_BYTES: usize = 10 + MAX_FILES * (2 + MAX_PATH + 4) + MAX_TOTAL_BYTES;
 const MAGIC: &[u8; 4] = b"FVFS";
+/// Version 1 has files only; version 2 appends made directories and is written only with some.
 const VERSION: u16 = 1;
+const VERSION_DIRS: u16 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     InvalidPath,
+    Exists,
+    NotEmpty,
     NotFound,
     IsDirectory,
     NotDirectory,
@@ -36,6 +40,7 @@ pub enum Error {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Filesystem {
     files: BTreeMap<String, Vec<u8>>,
+    dirs: BTreeSet<String>,
     total: usize,
 }
 
@@ -61,11 +66,54 @@ impl Filesystem {
     }
 
     fn directory(&self, path: &str) -> bool {
-        path == "/"
-            || self.files.keys().any(|p| {
-                p.strip_prefix(path)
-                    .is_some_and(|tail| tail.starts_with('/'))
-            })
+        path == "/" || self.dirs.contains(path) || self.occupied(path)
+    }
+
+    fn occupied(&self, dir: &str) -> bool {
+        self.files.keys().chain(&self.dirs).any(|p| {
+            p.strip_prefix(dir)
+                .is_some_and(|tail| tail.starts_with('/'))
+        })
+    }
+
+    /// Make a directory that stays when empty, in an existing directory.
+    pub fn mkdir(&mut self, path: &str) -> Result<(), Error> {
+        if !valid_path(path, false) {
+            return Err(Error::InvalidPath);
+        }
+        if self.has_file_ancestor(path) {
+            return Err(Error::NotDirectory);
+        }
+        if self.files.contains_key(path) || self.directory(path) {
+            return Err(Error::Exists);
+        }
+        let parent = &path[..path.rfind('/').unwrap_or(0)];
+        if !parent.is_empty() && !self.directory(parent) {
+            return Err(Error::NotFound);
+        }
+        if self.files.len() + self.dirs.len() >= MAX_FILES {
+            return Err(Error::LimitExceeded);
+        }
+        self.dirs.insert(path.to_owned());
+        Ok(())
+    }
+
+    /// Remove an empty directory.
+    pub fn rmdir(&mut self, path: &str) -> Result<(), Error> {
+        if !valid_path(path, false) {
+            return Err(Error::InvalidPath);
+        }
+        if self.files.contains_key(path) || self.has_file_ancestor(path) {
+            return Err(Error::NotDirectory);
+        }
+        if self.occupied(path) {
+            return Err(Error::NotEmpty);
+        }
+        if self.dirs.remove(path) {
+            Ok(())
+        } else {
+            Err(Error::NotFound)
+        }
     }
 
     fn has_file_ancestor(&self, path: &str) -> bool {
@@ -88,7 +136,7 @@ impl Filesystem {
         let old = self.files.get(path).map_or(0, Vec::len);
         if data.len() > MAX_FILE_BYTES
             || self.total - old + data.len() > MAX_TOTAL_BYTES
-            || (!self.files.contains_key(path) && self.files.len() >= MAX_FILES)
+            || (!self.files.contains_key(path) && self.files.len() + self.dirs.len() >= MAX_FILES)
         {
             return Err(Error::LimitExceeded);
         }
@@ -154,6 +202,7 @@ impl Filesystem {
         let names: BTreeSet<_> = self
             .files
             .keys()
+            .chain(&self.dirs)
             .filter_map(|p| p.strip_prefix(&prefix))
             .filter_map(|p| p.split('/').next())
             .map(str::to_owned)
@@ -161,18 +210,30 @@ impl Filesystem {
         Ok(names.into_iter().collect())
     }
 
-    /// Encode a deterministic version 1 snapshot for the host to persist.
+    /// Encode a deterministic snapshot for the host to persist.
     #[must_use]
     pub fn snapshot(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(MAGIC);
-        out.extend_from_slice(&VERSION.to_le_bytes());
+        let version = if self.dirs.is_empty() {
+            VERSION
+        } else {
+            VERSION_DIRS
+        };
+        out.extend_from_slice(&version.to_le_bytes());
         out.extend_from_slice(&(self.files.len() as u16).to_le_bytes());
         for (path, data) in &self.files {
             out.extend_from_slice(&(path.len() as u16).to_le_bytes());
             out.extend_from_slice(path.as_bytes());
             out.extend_from_slice(&(data.len() as u32).to_le_bytes());
             out.extend_from_slice(data);
+        }
+        if !self.dirs.is_empty() {
+            out.extend_from_slice(&(self.dirs.len() as u16).to_le_bytes());
+            for path in &self.dirs {
+                out.extend_from_slice(&(path.len() as u16).to_le_bytes());
+                out.extend_from_slice(path.as_bytes());
+            }
         }
         out
     }
@@ -198,7 +259,8 @@ impl Filesystem {
         if take(&mut input, 4)? != MAGIC {
             return Err(Error::InvalidSnapshot);
         }
-        if u16le(&mut input)? != VERSION {
+        let version = u16le(&mut input)?;
+        if version != VERSION && version != VERSION_DIRS {
             return Err(Error::UnsupportedVersion);
         }
         let count = usize::from(u16le(&mut input)?);
@@ -229,6 +291,22 @@ impl Filesystem {
                     Error::InvalidSnapshot
                 }
             })?;
+        }
+        if version == VERSION_DIRS {
+            // Sorted, so a parent comes before its children.
+            for _ in 0..u16le(&mut input)? {
+                let n = usize::from(u16le(&mut input)?);
+                let path = std::str::from_utf8(take(&mut input, n)?)
+                    .map_err(|_| Error::InvalidSnapshot)?;
+                if !valid_path(path, false)
+                    || fs.has_file_ancestor(path)
+                    || fs.files.contains_key(path)
+                    || fs.files.len() + fs.dirs.len() >= MAX_FILES
+                    || !fs.dirs.insert(path.to_owned())
+                {
+                    return Err(Error::InvalidSnapshot);
+                }
+            }
         }
         if !input.is_empty() {
             return Err(Error::InvalidSnapshot);
@@ -273,6 +351,31 @@ mod tests {
         assert_eq!(fs.read("/a/b/c"), Err(Error::NotDirectory));
         assert_eq!(fs.remove("/a/b/c"), Err(Error::NotDirectory));
         assert_eq!(fs.list("/a/b/c"), Err(Error::NotDirectory));
+    }
+
+    #[test]
+    fn made_directories_persist_and_old_snapshots_still_load() {
+        let mut fs = Filesystem::new();
+        fs.write("/a/f", b"x").unwrap();
+        assert_eq!(fs.snapshot()[4], 1);
+        assert_eq!(fs.mkdir("/a"), Err(Error::Exists));
+        assert_eq!(fs.mkdir("/a/f/x"), Err(Error::NotDirectory));
+        assert_eq!(fs.mkdir("/no/x"), Err(Error::NotFound));
+        fs.mkdir("/d").unwrap();
+        fs.mkdir("/d/e").unwrap();
+        let bytes = fs.snapshot();
+        let mut fs = Filesystem::from_snapshot(&bytes).unwrap();
+        assert_eq!(fs.snapshot(), bytes);
+        assert_eq!(fs.list("/d").unwrap(), ["e"]);
+        assert_eq!(fs.read("/d/e"), Err(Error::IsDirectory));
+        assert_eq!(fs.write("/d", b""), Err(Error::IsDirectory));
+        assert_eq!(fs.rmdir("/d"), Err(Error::NotEmpty));
+        fs.rmdir("/d/e").unwrap();
+        fs.rmdir("/d").unwrap();
+        assert_eq!(fs.rmdir("/d"), Err(Error::NotFound));
+        for n in 8..bytes.len() {
+            assert!(Filesystem::from_snapshot(&bytes[..n]).is_err());
+        }
     }
 
     #[test]
@@ -361,7 +464,7 @@ mod tests {
         bad.push(0);
         assert_eq!(Filesystem::from_snapshot(&bad), Err(Error::InvalidSnapshot));
         let mut bad = good.clone();
-        bad[4] = 2;
+        bad[4] = 3;
         assert_eq!(
             Filesystem::from_snapshot(&bad),
             Err(Error::UnsupportedVersion)

@@ -1,9 +1,10 @@
 -- A resizable terminal: more columns and rows appear as the window grows.
 local CELL_W, CELL_H, BAR, PAD = 8, 16, 26, 8
 
--- Two windows with the same shell: one over temporary memory (/terminaldev), one over the
--- volume of the computer block the player right-clicked.
-local function terminal(id: string, title: string)
+-- Two windows: a small test shell over temporary memory (/terminaldev), and the screen of the
+-- computer block the player right-clicked. The server keeps that screen; it arrives as text, and
+-- its last line is the prompt.
+local function terminal(id: string, title: string, computer: boolean)
 
 -- What each player has typed and seen, by UUID: everyone has a terminal of their own.
 local sessions = {}
@@ -34,7 +35,7 @@ end
 local function session(player)
 	local s = sessions[player.uuid]
 	if not s then
-		s = { lines = { title, 'Type "help" and press Enter.', "" }, input = "" }
+		s = { lines = { title, 'Type "help" and press Enter.', "" }, input = "", prompt = "> ", history = {}, at = 0 }
 		sessions[player.uuid] = s
 	end
 	return s
@@ -69,15 +70,26 @@ win:canvas(function(g)
 		g:text(PAD, y, prefix(text, columns), { color = color, font = "monospace", size = 13, advance = CELL_W })
 	end
 
-	local first = math.max(1, #lines - (rows - 1) + 1)
-	local used = 0
-	for i = first, #lines do
-		used += 1
-		row(used, lines[i], "#b8f5c9")
+	-- Long lines continue on the next row.
+	local shown = {}
+	local function wrap(text)
+		repeat
+			local part = prefix(text, columns)
+			if part == "" and text ~= "" then break end
+			table.insert(shown, part)
+			text = string.sub(text, #part + 1)
+		until text == ""
 	end
-	local shown = suffix(input, math.max(1, columns - 3))
-	row(used + 1, "> " .. shown, "#ffffff")
-	g:rect(PAD + (2 + #shown) * CELL_W, BAR + PAD + used * CELL_H, CELL_W, CELL_H, "#52d77b")
+	for i = math.max(1, #lines - rows), #lines do
+		wrap(lines[i])
+	end
+	wrap(s.prompt .. input)
+	local first = math.max(1, #shown - rows + 1)
+	for i = first, #shown do
+		row(i - first + 1, shown[i], if i == #shown then "#ffffff" else "#b8f5c9")
+	end
+	local used = #shown - first
+	g:rect(PAD + (utf8.len(shown[#shown]) or 0) * CELL_W, BAR + PAD + used * CELL_H, CELL_W, CELL_H, "#52d77b")
 end, {
 	keyboard = true,
 	drag_zones = { { 0, 0, -30, BAR } }, -- the title bar, short of the close button
@@ -104,22 +116,32 @@ win:on("key", function(e)
 	if e.key == "Backspace" then
 		local start = utf8.offset(input, -1)
 		s.input = if start then string.sub(input, 1, start - 1) else ""
+	elseif e.key == "Up" or e.key == "Down" then
+		s.at = math.clamp(s.at + (if e.key == "Up" then 1 else -1), 0, #s.history)
+		s.input = if s.at == 0 then "" else s.history[#s.history - s.at + 1]
+	elseif e.key == "C" and e.ctrl and computer then
+		s.input = ""
+		pcall(horizon.dev_terminal_run, "\3")
 	elseif e.key == "Enter" then
 		-- Clear before calling the native bridge: an error must not trap input.
 		s.input = ""
-		table.insert(lines, "> " .. input)
-		if input == "clear" then
-			table.clear(lines)
-		elseif input == "exit" then
+		s.at = 0
+		if input ~= "" and s.history[#s.history] ~= input then
+			table.insert(s.history, input)
+			if #s.history > 50 then table.remove(s.history, 1) end
+		end
+		if not computer then table.insert(lines, "> " .. input) end
+		if input == "exit" then
 			win:close(e.player)
-		elseif input ~= "" then
+		elseif input == "clear" and not computer then
+			table.clear(lines)
+		elseif input ~= "" or computer then
 			local ok, reply = pcall(function()
 				return if horizon.dev_terminal_run then horizon.dev_terminal_run(input) else "dev-terminal feature disabled"
 			end)
 			if not ok then reply = "terminal execution failed" end
 			for line in string.gmatch(reply, "[^\n]+") do
 				table.insert(lines, prefix(line, 512))
-				if #lines > 100 then table.remove(lines, 1) end
 			end
 		end
 		while #lines > 100 do
@@ -137,17 +159,24 @@ win:on("click", function(e)
 	end
 end)
 
-local function reset(player)
-	sessions[player.uuid] = nil
-	win:open(player)
+-- Show a computer's screen, for whoever has its window open.
+local function show(player, screen)
+	local s = session(player)
+	s.lines = string.split(screen, "\n")
+	s.prompt = table.remove(s.lines) or ""
 	win:redraw(player)
 end
 
-return win, reset
+return win, function(player, screen)
+	sessions[player.uuid] = nil
+	win:open(player)
+	show(player, screen)
+end, show
 end
 
-local memory = terminal("finality_terminal_dev:terminal", "developer shell (temporary files)")
-local _, show_computer = terminal("finality_terminal_dev:computer", "computer shell")
-horizon.on("computer_use", show_computer)
+local memory = terminal("finality_terminal_dev:terminal", "developer shell (temporary files)", false)
+local _, open_computer, show_computer = terminal("finality_terminal_dev:computer", "computer", true)
+horizon.on("computer_use", open_computer)
+horizon.on("computer_screen", show_computer)
 
 return memory

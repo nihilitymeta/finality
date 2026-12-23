@@ -305,9 +305,9 @@ fn complete_target(targets: &[(String, Vec<String>)], prefix: &str) -> Vec<(usiz
 #[derive(Default)]
 pub struct FinalityLua;
 
-/// A player right-clicked a developer computer: let the terminal mod show its window.
+/// Tell the terminal mod that a player opened a developer computer, or that its screen changed.
 #[cfg(feature = "dev-computer-fixture")]
-fn computer_opened(host: &mut dyn ServerHost, uuid: &str) {
+fn computer_event(host: &mut dyn ServerHost, event: &str, uuid: &str, screen: &str) {
     let (Ok(rt), Ok(id)) = (runtime(), uuid::Uuid::parse_str(uuid)) else {
         return;
     };
@@ -318,7 +318,7 @@ fn computer_opened(host: &mut dyn ServerHost, uuid: &str) {
     let actions = {
         let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
         match runtime::player_to_lua(rt.lua(), &snap) {
-            Ok(player) => rt.dispatch_event("computer_use", None, player),
+            Ok(player) => rt.dispatch_event(event, None, (player, screen.to_owned())),
             Err(_) => Vec::new(),
         }
     };
@@ -431,6 +431,10 @@ impl Hooks for FinalityLua {
         }
         flush_actions(host, actions);
         flush_dirty_states(host, &rt);
+        #[cfg(feature = "dev-computer-fixture")]
+        for (uuid, screen) in dev_computer::poll() {
+            computer_event(host, "computer_screen", &uuid, &screen);
+        }
         ui_net::flush(host, &rt);
     }
 

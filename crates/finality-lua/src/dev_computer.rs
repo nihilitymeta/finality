@@ -1,6 +1,8 @@
 //! Opt-in developer computer block: a writable world volume that follows the block's item.
 //! The server's ownership ledger is the authority; block and item data only refer to it.
 use cap_std::{ambient_authority, fs::Dir};
+use finality_ash::Computers;
+use finality_vfs::Filesystem;
 use finality_vfs::volume::ownership::{OwnerHandle, OwnerKey, TransferTicket};
 use finality_vfs::volume::{Error, VolumeId, VolumeStore};
 use horizon_core::nbt::{Compound, Tag};
@@ -13,6 +15,7 @@ use mod_api::{
 use std::{
     collections::{HashMap, HashSet},
     sync::{Mutex, MutexGuard, OnceLock},
+    time::Duration,
 };
 
 const BLOCK: &str = "finality_lua:dev_computer";
@@ -21,6 +24,12 @@ const VOLUME_KEY: &str = "finality_volume";
 const TICKET_KEY: &str = "finality_ticket";
 /// Blocks booted per world open; later ones stay idle.
 const MAX_BOOTS: usize = 256;
+/// Computers running a shell at once.
+const MAX_MACHINES: usize = 16;
+/// Typed lines a computer may have waiting.
+const MAX_PENDING: usize = 8;
+/// Bytes of output a screen remembers.
+const MAX_SCREEN: usize = 16 * 1024;
 
 /// `<volume id>:<placement generation>`, both 32 hex digits.
 static VOLUME: AttachmentType<String> = AttachmentType {
@@ -51,7 +60,22 @@ struct Session {
     dimension: String,
     pos: [i32; 3],
 }
+/// A running computer: its shell lives on the `finality_ash` thread, its screen here.
+struct Machine {
+    number: u64,
+    owner: OwnerHandle,
+    /// The disk as last saved, which every save must still find.
+    saved: Filesystem,
+    screen: String,
+    /// Commands sent and not yet answered.
+    pending: usize,
+    changed: bool,
+}
 struct World {
+    machines: HashMap<VolumeId, Machine>,
+    /// Started with the first computer used.
+    shells: Option<Computers>,
+    next_number: u64,
     sessions: HashMap<String, Session>,
     store: VolumeStore,
     booted: HashSet<(u32, [i32; 3])>,
@@ -73,18 +97,187 @@ pub(crate) fn start(host: &dyn ServerHost) {
         Ok(store)
     })();
     match result {
-        Ok(store) => {
-            *world() = Some(World {
-                sessions: HashMap::new(),
-                store,
-                booted: HashSet::new(),
-            })
-        }
+        Ok(store) => *world() = Some(World::new(store)),
         Err(e) => log::warn!("[dev computer] disabled: {e}"),
     }
 }
 pub(crate) fn stop() {
-    *world() = None;
+    if let Some(mut world) = world().take() {
+        // Let commands already typed finish and save.
+        for id in world.machines.keys().copied().collect::<Vec<_>>() {
+            world.finish(id);
+        }
+    }
+}
+
+impl World {
+    fn new(store: VolumeStore) -> Self {
+        Self {
+            machines: HashMap::new(),
+            shells: None,
+            next_number: 0,
+            sessions: HashMap::new(),
+            store,
+            booted: HashSet::new(),
+        }
+    }
+
+    /// Turn the computer on unless it already runs.
+    fn power_on(&mut self, id: VolumeId, owner: OwnerHandle) -> Result<(), String> {
+        if self.machines.get(&id).is_some_and(|m| m.owner == owner) {
+            return Ok(());
+        }
+        let disk = self
+            .store
+            .load_owned(id, owner)
+            .map_err(|e| e.to_string())?;
+        if self.machines.len() >= MAX_MACHINES {
+            let sessions = &self.sessions;
+            let unused = self
+                .machines
+                .iter()
+                .find(|(id, m)| m.pending == 0 && !sessions.values().any(|s| s.id == **id))
+                .map(|(id, _)| *id);
+            self.power_off(unused.ok_or("too many computers are in use")?);
+        }
+        let shells = match &self.shells {
+            Some(shells) => shells,
+            None => self
+                .shells
+                .insert(Computers::start().map_err(|e| e.to_string())?),
+        };
+        self.next_number += 1;
+        shells.open(self.next_number, disk.clone());
+        self.machines.insert(
+            id,
+            Machine {
+                number: self.next_number,
+                owner,
+                saved: disk,
+                screen: String::new(),
+                pending: 1,
+                changed: true,
+            },
+        );
+        Ok(())
+    }
+
+    fn power_off(&mut self, id: VolumeId) {
+        if let (Some(machine), Some(shells)) = (self.machines.remove(&id), &self.shells) {
+            shells.close(machine.number);
+        }
+    }
+
+    /// Wait for the commands this computer still runs, so that nothing typed is lost.
+    fn finish(&mut self, id: VolumeId) {
+        while self.machines.get(&id).is_some_and(|m| m.pending > 0) {
+            if !self.receive(Duration::from_secs(2)) {
+                log::warn!("[dev computer] volume {id}: a command did not finish");
+                return;
+            }
+        }
+    }
+
+    /// Take one answer from the shells: show its output and save the disk.
+    fn receive(&mut self, wait: Duration) -> bool {
+        let Some(shells) = &self.shells else {
+            return false;
+        };
+        let event = match shells.next(wait) {
+            Ok(Some(event)) => event,
+            Ok(None) => return false,
+            Err(()) => {
+                log::error!("[dev computer] the shell thread stopped; computers were turned off");
+                self.shells = None;
+                self.machines.clear();
+                return false;
+            }
+        };
+        // None: turned off in the meantime.
+        if let Some((id, machine)) = self
+            .machines
+            .iter_mut()
+            .find(|(_, m)| m.number == event.computer)
+        {
+            machine.pending -= 1;
+            machine.show(&event.output);
+            if let Some(disk) = event.disk {
+                match self
+                    .store
+                    .save_owned(*id, machine.owner, &machine.saved, &disk)
+                {
+                    Ok(()) => machine.saved = disk,
+                    Err(e) => {
+                        machine.show(&format!("\n[files not saved: {e}]\n"));
+                        if let Ok(disk) = self.store.load_owned(*id, machine.owner) {
+                            machine.saved = disk;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// One line, or Ctrl+C, typed at a computer.
+    fn type_line(&mut self, id: VolumeId, line: &str) -> Result<(), String> {
+        let off = "computer is off: right-click it again";
+        let (Some(machine), Some(shells)) = (self.machines.get_mut(&id), &self.shells) else {
+            return Err(off.into());
+        };
+        if machine.pending >= MAX_PENDING {
+            return Err("busy".into());
+        }
+        match line {
+            "\u{3}" => {
+                machine.show("^C\n");
+                shells.interrupt(machine.number);
+            }
+            "clear" => {
+                let prompt = machine.screen.rfind('\n').map_or(0, |i| i + 1);
+                machine.screen.drain(..prompt);
+                machine.changed = true;
+                return Ok(());
+            }
+            _ => {
+                let line: String = line.chars().filter(|c| !c.is_control()).collect();
+                machine.show(&format!("{line}\n"));
+                shells.line(machine.number, line);
+            }
+        }
+        machine.pending += 1;
+        Ok(())
+    }
+}
+impl Machine {
+    fn show(&mut self, text: &str) {
+        self.screen.push_str(text);
+        if self.screen.len() > MAX_SCREEN {
+            let mut cut = self.screen.len() - MAX_SCREEN;
+            while !self.screen.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.screen.drain(..cut);
+        }
+        self.changed = true;
+    }
+}
+
+/// Collect what the computers did since the last tick: the new screen of each player watching.
+pub(crate) fn poll() -> Vec<(String, String)> {
+    let mut guard = world();
+    let Some(world) = guard.as_mut() else {
+        return Vec::new();
+    };
+    while world.receive(Duration::ZERO) {}
+    let mut screens = Vec::new();
+    for (id, machine) in &mut world.machines {
+        if std::mem::take(&mut machine.changed) {
+            let watching = world.sessions.iter().filter(|(_, s)| s.id == *id);
+            screens.extend(watching.map(|(uuid, _)| (uuid.clone(), machine.screen.clone())));
+        }
+    }
+    screens
 }
 
 /// Vanilla dimensions only: the ledger needs a stable number for each.
@@ -196,7 +389,7 @@ fn open(host: &mut dyn ServerHost, player: u128, pos: [i32; 3]) -> Result<(), St
         .and_then(parse_reference)
         .ok_or("no volume reference")?;
     let owner = OwnerHandle::from_trusted_metadata(at, generation);
-    let uuid = {
+    let (uuid, screen) = {
         let player = host.player(player).ok_or("player unavailable")?;
         let uuid = crate::world_api::snapshot_player(host, player).uuid;
         let mut guard = world();
@@ -205,6 +398,7 @@ fn open(host: &mut dyn ServerHost, player: u128, pos: [i32; 3]) -> Result<(), St
             .store
             .check_owner(id, owner)
             .map_err(|e| e.to_string())?;
+        world.power_on(id, owner)?;
         world.sessions.insert(
             uuid.clone(),
             Session {
@@ -214,9 +408,10 @@ fn open(host: &mut dyn ServerHost, player: u128, pos: [i32; 3]) -> Result<(), St
                 pos,
             },
         );
-        uuid
+        let screen = world.machines.get(&id).map(|m| m.screen.clone());
+        (uuid, screen.unwrap_or_default())
     };
-    crate::computer_opened(host, &uuid);
+    crate::computer_event(host, "computer_use", &uuid, &screen);
     Ok(())
 }
 
@@ -226,13 +421,14 @@ pub(crate) fn leave(uuid: &str) {
     }
 }
 
-/// Run a shell line on the computer `uuid` opened, if they are still beside it.
+/// Type a line into the computer `uuid` opened, if they are still beside it. Returns a
+/// refusal, or nothing: output reaches the screen through `poll`.
 pub(crate) fn run(uuid: &str, dimension: &str, position: [f64; 3], source: &str) -> String {
-    let guard = world();
-    let Some((world, session)) = guard
-        .as_ref()
-        .and_then(|world| Some((world, world.sessions.get(uuid)?)))
-    else {
+    let mut guard = world();
+    let Some(world) = guard.as_mut() else {
+        return "computer storage unavailable".into();
+    };
+    let Some(session) = world.sessions.get(uuid) else {
         return "no computer: right-click one".into();
     };
     let near = session.dimension == dimension
@@ -245,22 +441,11 @@ pub(crate) fn run(uuid: &str, dimension: &str, position: [f64; 3], source: &str)
     if !near {
         return "too far from the computer".into();
     }
-    execute(&world.store, session.id, session.owner, source)
-}
-
-/// One shell line against the owned volume, saved if it changed anything.
-fn execute(store: &VolumeStore, id: VolumeId, owner: OwnerHandle, source: &str) -> String {
-    let Ok(before) = store.load_owned(id, owner) else {
+    let (id, owner) = (session.id, session.owner);
+    if world.store.check_owner(id, owner).is_err() {
         return "computer unavailable: right-click it again".into();
-    };
-    let mut after = before.clone();
-    let mut reply = crate::dev_terminal::run_shell(&mut after, source);
-    if after != before
-        && let Err(e) = store.save_owned(id, owner, &before, &after)
-    {
-        reply = format!("not saved: {e}");
     }
-    reply
+    world.type_line(id, source).err().unwrap_or_default()
 }
 
 /// Detach the volume of the computer at `pos` and make the item that carries it. A blank
@@ -272,6 +457,14 @@ fn release(dimension: &str, pos: [i32; 3]) -> Option<ItemStack> {
         let mut guard = world();
         let world = guard.as_mut()?;
         world.booted.remove(&(number, pos));
+        let here = world
+            .machines
+            .iter()
+            .find(|(_, m)| m.owner.location() == at);
+        if let Some((&id, _)) = here {
+            world.finish(id);
+            world.power_off(id);
+        }
         world.store.detach_at(at)
     };
     let mut stack = ItemStack::of(item);
@@ -483,18 +676,48 @@ mod tests {
     }
 
     #[test]
-    fn shell_files_persist_in_the_volume_and_die_with_the_handle() {
+    fn a_computers_shell_saves_to_its_volume() {
+        if !finality_ash::available() {
+            return;
+        }
         let tmp = tempfile::tempdir().unwrap();
-        let store = open_store(tmp.path());
+        let mut world = World::new(open_store(tmp.path()));
         let here = location("minecraft:overworld", [1, 2, 3]).unwrap().1;
-        let (id, owner) = place(&store, here, None).unwrap();
-        assert_eq!(execute(&store, id, owner, "echo hi | write /note"), "");
-        drop(store);
-        let store = open_store(tmp.path());
-        assert_eq!(execute(&store, id, owner, "cat /note"), "hi\n");
-        store.detach_at(here).unwrap();
-        assert!(execute(&store, id, owner, "cat /note").contains("unavailable"));
-        assert!(run("nobody", "minecraft:overworld", [0.0; 3], "ls").contains("right-click"));
+        let (id, owner) = place(&world.store, here, None).unwrap();
+        assert!(world.type_line(id, "ls").is_err());
+        world.power_on(id, owner).unwrap();
+        world.type_line(id, "mkdir /d; echo hi > /d/note").unwrap();
+        world.type_line(id, "x=5; cat /d/note").unwrap();
+        world.finish(id);
+        world.type_line(id, "echo $x").unwrap();
+        world.finish(id);
+        // The echo of a line typed ahead comes before the first prompt.
+        let screen = &world.machines[&id].screen;
+        assert!(
+            screen.contains("hi\n") && screen.ends_with("$ echo $x\n5\n$ "),
+            "{screen}"
+        );
+        for _ in 0..MAX_PENDING {
+            world.type_line(id, ":").unwrap();
+        }
+        assert_eq!(world.type_line(id, ":"), Err("busy".into()));
+        world.finish(id);
+        world.type_line(id, "echo end").unwrap();
+        world.finish(id);
+        world.type_line(id, "clear").unwrap();
+        assert_eq!(world.machines[&id].screen, "$ ");
+        // Off and on: files stay, variables do not.
+        world.power_off(id);
+        world.power_on(id, owner).unwrap();
+        world.type_line(id, "cat /d/note; echo [$x]").unwrap();
+        world.finish(id);
+        assert!(world.machines[&id].screen.contains("hi\n[]\n"));
+        // Once the block is gone, the shell can no longer save.
+        world.store.detach_at(here).unwrap();
+        world.type_line(id, "echo late > /late").unwrap();
+        world.finish(id);
+        assert!(world.machines[&id].screen.contains("not saved"));
+        assert!(world.store.load(id).unwrap().read("/late").is_err());
     }
 
     #[test]

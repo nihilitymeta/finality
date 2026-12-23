@@ -1928,10 +1928,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "finality-ash"
+version = "0.1.0"
+dependencies = [
+ "finality-vfs",
+ "wasmtime",
+]
+
+[[package]]
 name = "finality-lua"
 version = "0.1.0"
 dependencies = [
  "cap-std",
+ "finality-ash",
  "finality-nav",
  "finality-shell",
  "finality-vfs",

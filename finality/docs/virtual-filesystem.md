@@ -25,3 +25,5 @@ names should take care to distinguish or flag confusables. Noncanonical input
 paths (such as repeated separators, `.` or `..`) are rejected rather than
 normalized. Snapshot entries need not be sorted on input; encoding produces a
 canonical sorted order.
+
+`mkdir` makes a directory that stays when empty and `rmdir` removes one. Snapshots containing such directories use format version 2; version 1 is still read, and still written when there are none.
