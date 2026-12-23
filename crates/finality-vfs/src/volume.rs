@@ -1,5 +1,6 @@
 //! Persistent volume primitives. See `finality/docs/vfs-volumes.md` for the
 //! lifecycle and durability contract; this module does not integrate a block entity.
+pub mod ownership;
 use crate::{Filesystem, MAX_SNAPSHOT_BYTES};
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions};
@@ -74,6 +75,9 @@ pub struct VolumeStore {
     dir: Dir,
     _lock: std::fs::File,
     writes: std::sync::Mutex<()>,
+    ownership_uncertain: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    ownership_fail_after_rename: std::sync::atomic::AtomicBool,
 }
 impl VolumeStore {
     /// Opens/creates the fixed store directory in a trusted world directory.
@@ -108,10 +112,15 @@ impl VolumeStore {
         }
         lock.try_lock()
             .map_err(|e| io::Error::other(e.to_string()))?;
+        // Resolve any prior uncertain directory-entry commit before access.
+        dir.open(".")?.sync_all()?;
         Ok(Self {
             dir,
             _lock: lock,
             writes: std::sync::Mutex::new(()),
+            ownership_uncertain: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            ownership_fail_after_rename: std::sync::atomic::AtomicBool::new(false),
         })
     }
     /// Create an empty volume using exclusive creation; collisions never overwrite.
