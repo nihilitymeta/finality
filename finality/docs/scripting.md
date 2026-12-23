@@ -223,3 +223,7 @@ not player scripts or host commands. The fixture requires permission level 4,
 has no rate limit, and is for trusted non-production servers only. Files are
 deleted on player leave or server stop, not persisted; pipeline side effects
 are not rolled back when a later stage fails. See `finality/examples/terminal_dev/README.md`.
+
+With `dev-computer-fixture`, the server raises `computer_use(player)` when a player right-clicks a
+developer computer. `horizon.dev_terminal_run` called from a key event of the
+`finality_terminal_dev:computer` window then runs on that block's volume.

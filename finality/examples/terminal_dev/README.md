@@ -28,3 +28,7 @@ and are **not atomic**: writes or removals in earlier stages are not rolled back
 if a later stage fails or output exceeds its limit.
 This developer-only bridge is available only to the named fixture while handling
 its panel key event; trusted server mods are not a security boundary.
+
+In builds with `dev-computer-fixture`, this mod also provides the window that opens when a player
+right-clicks a [developer computer](../computer_fixture/README.md). That window is not limited to
+operators, and its files live in the block's volume.

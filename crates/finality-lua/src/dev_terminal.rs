@@ -12,22 +12,27 @@ impl Sessions {
         self.0.remove(uuid);
     }
     pub fn run(&mut self, uuid: &str, source: &str) -> String {
-        let pipeline = match finality_shell::parse(source) {
-            Ok(p) => p,
-            Err(e) => return format!("parse error: {e}"),
-        };
         if !self.0.contains_key(uuid) && self.0.len() >= MAX_SESSIONS {
             return "terminal session limit reached".into();
         }
         let fs = self.0.entry(uuid.to_owned()).or_default();
-        match execute::execute(&pipeline, b"", &mut Builtins(fs)) {
-            Ok(result) => {
-                let mut text = String::from_utf8_lossy(&result.stdout).into_owned();
-                text.push_str(&String::from_utf8_lossy(&result.stderr));
-                text
-            }
-            Err(e) => format!("shell error: {e:?}"),
+        run_shell(fs, source)
+    }
+}
+
+/// Run one line of the developer shell against a filesystem.
+pub(crate) fn run_shell(fs: &mut Filesystem, source: &str) -> String {
+    let pipeline = match finality_shell::parse(source) {
+        Ok(p) => p,
+        Err(e) => return format!("parse error: {e}"),
+    };
+    match execute::execute(&pipeline, b"", &mut Builtins(fs)) {
+        Ok(result) => {
+            let mut text = String::from_utf8_lossy(&result.stdout).into_owned();
+            text.push_str(&String::from_utf8_lossy(&result.stderr));
+            text
         }
+        Err(e) => format!("shell error: {e:?}"),
     }
 }
 struct Builtins<'a>(&'a mut Filesystem);
@@ -61,7 +66,7 @@ impl Commands for Builtins<'_> {
         }
         let result: Result<Vec<u8>, String> = match (words[0].as_str(), args) {
             ("help", []) => {
-                Ok(b"help echo cat ls write rm (absolute virtual paths only; volatile)\n".to_vec())
+                Ok(b"help echo cat ls write rm (absolute virtual paths only)\n".to_vec())
             }
             ("echo", args) => Ok(format!("{}\n", args.join(" ")).into_bytes()),
             ("cat", []) => Ok(input.to_vec()),

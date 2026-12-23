@@ -305,6 +305,27 @@ fn complete_target(targets: &[(String, Vec<String>)], prefix: &str) -> Vec<(usiz
 #[derive(Default)]
 pub struct FinalityLua;
 
+/// A player right-clicked a developer computer: let the terminal mod show its window.
+#[cfg(feature = "dev-computer-fixture")]
+fn computer_opened(host: &mut dyn ServerHost, uuid: &str) {
+    let (Ok(rt), Ok(id)) = (runtime(), uuid::Uuid::parse_str(uuid)) else {
+        return;
+    };
+    let Some(player) = host.player(id.as_u128()) else {
+        return;
+    };
+    let snap = world_api::snapshot_player(host, player);
+    let actions = {
+        let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+        match runtime::player_to_lua(rt.lua(), &snap) {
+            Ok(player) => rt.dispatch_event("computer_use", None, player),
+            Err(_) => Vec::new(),
+        }
+    };
+    flush_actions(host, actions);
+    ui_net::flush(host, &rt);
+}
+
 #[mod_api::horizon_mod]
 impl Hooks for FinalityLua {
     fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
@@ -443,6 +464,8 @@ impl Hooks for FinalityLua {
                 b.ui.leave(&snap.uuid);
                 #[cfg(feature = "dev-terminal")]
                 b.dev_terminal.remove(&snap.uuid);
+                #[cfg(feature = "dev-computer-fixture")]
+                dev_computer::leave(&snap.uuid);
             }
             match runtime::player_to_lua(rt.lua(), &snap) {
                 Ok(player) => rt.dispatch_event("player_leave", None, player),

@@ -7,11 +7,11 @@ use horizon_core::nbt::{Compound, Tag};
 use mod_api::{
     AttachmentCodec, AttachmentError, AttachmentType, BlockDropsEvent, BlockEntityPart,
     BlockEntityPartState, BlockEntityTickEvent, BlockEntityTicksEvent, BlockPart, BlocksEvent,
-    Host, ItemDrop, ItemKey, ItemPart, ItemStack, LevelDimension, LevelHost, OnBlockPlacedByEvent,
-    Registrar, ServerHost,
+    Host, InteractionResult, ItemDrop, ItemKey, ItemPart, ItemStack, LevelDimension, LevelHost,
+    OnBlockPlacedByEvent, OnDestroyedByPlayerEvent, Registrar, ServerHost, UseWithoutItemEvent,
 };
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{Mutex, MutexGuard, OnceLock},
 };
 
@@ -44,7 +44,15 @@ static VOLUME: AttachmentType<String> = AttachmentType {
     copy_on_death: false,
     sync: false,
 };
+/// The computer a player last right-clicked. The handle dies when the block's volume moves.
+struct Session {
+    id: VolumeId,
+    owner: OwnerHandle,
+    dimension: String,
+    pos: [i32; 3],
+}
 struct World {
+    sessions: HashMap<String, Session>,
     store: VolumeStore,
     booted: HashSet<(u32, [i32; 3])>,
 }
@@ -67,6 +75,7 @@ pub(crate) fn start(host: &dyn ServerHost) {
     match result {
         Ok(store) => {
             *world() = Some(World {
+                sessions: HashMap::new(),
                 store,
                 booted: HashSet::new(),
             })
@@ -173,9 +182,151 @@ fn boot(store: &VolumeStore, id: VolumeId, owner: OwnerHandle) -> Result<u32, St
     Ok(boots)
 }
 
+/// Remember which computer this player is using and ask the terminal mod to show it.
+fn open(host: &mut dyn ServerHost, player: u128, pos: [i32; 3]) -> Result<(), String> {
+    let dimension = host.dimension().to_owned();
+    let (_, at) = location(&dimension, pos).ok_or("unsupported dimension")?;
+    let level = host.level(&dimension).ok_or("level unavailable")?;
+    let entity = host
+        .block_entity_identity(level, pos)
+        .ok_or("block entity unavailable")?;
+    let reference = Computer::state_existing(host, entity).map_err(|e| e.to_string())?;
+    let (id, generation) = reference
+        .as_deref()
+        .and_then(parse_reference)
+        .ok_or("no volume reference")?;
+    let owner = OwnerHandle::from_trusted_metadata(at, generation);
+    let uuid = {
+        let player = host.player(player).ok_or("player unavailable")?;
+        let uuid = crate::world_api::snapshot_player(host, player).uuid;
+        let mut guard = world();
+        let world = guard.as_mut().ok_or("computer storage unavailable")?;
+        world
+            .store
+            .check_owner(id, owner)
+            .map_err(|e| e.to_string())?;
+        world.sessions.insert(
+            uuid.clone(),
+            Session {
+                id,
+                owner,
+                dimension,
+                pos,
+            },
+        );
+        uuid
+    };
+    crate::computer_opened(host, &uuid);
+    Ok(())
+}
+
+pub(crate) fn leave(uuid: &str) {
+    if let Some(world) = world().as_mut() {
+        world.sessions.remove(uuid);
+    }
+}
+
+/// Run a shell line on the computer `uuid` opened, if they are still beside it.
+pub(crate) fn run(uuid: &str, dimension: &str, position: [f64; 3], source: &str) -> String {
+    let guard = world();
+    let Some((world, session)) = guard
+        .as_ref()
+        .and_then(|world| Some((world, world.sessions.get(uuid)?)))
+    else {
+        return "no computer: right-click one".into();
+    };
+    let near = session.dimension == dimension
+        && position
+            .iter()
+            .zip(session.pos)
+            .map(|(p, b)| (p - f64::from(b) - 0.5).powi(2))
+            .sum::<f64>()
+            <= 64.0;
+    if !near {
+        return "too far from the computer".into();
+    }
+    execute(&world.store, session.id, session.owner, source)
+}
+
+/// One shell line against the owned volume, saved if it changed anything.
+fn execute(store: &VolumeStore, id: VolumeId, owner: OwnerHandle, source: &str) -> String {
+    let Ok(before) = store.load_owned(id, owner) else {
+        return "computer unavailable: right-click it again".into();
+    };
+    let mut after = before.clone();
+    let mut reply = crate::dev_terminal::run_shell(&mut after, source);
+    if after != before
+        && let Err(e) = store.save_owned(id, owner, &before, &after)
+    {
+        reply = format!("not saved: {e}");
+    }
+    reply
+}
+
+/// Detach the volume of the computer at `pos` and make the item that carries it. A blank
+/// computer item if nothing was bound; none if the volume cannot be released.
+fn release(dimension: &str, pos: [i32; 3]) -> Option<ItemStack> {
+    let (number, at) = location(dimension, pos)?;
+    let item = *ITEM.get()?;
+    let detached = {
+        let mut guard = world();
+        let world = guard.as_mut()?;
+        world.booted.remove(&(number, pos));
+        world.store.detach_at(at)
+    };
+    let mut stack = ItemStack::of(item);
+    match detached {
+        Ok(Some((id, ticket))) => {
+            if let Err(e) = stack.apply_components(&carry(id, ticket)) {
+                log::warn!("[dev computer] volume {id} orphaned, item data refused: {e}");
+                return None;
+            }
+        }
+        Ok(None) => {}
+        Err(e) => {
+            log::warn!("[dev computer] {pos:?}: cannot release volume: {e}");
+            return None;
+        }
+    }
+    Some(stack)
+}
+
 struct Computer;
 #[mod_api::horizon_part]
-impl BlockPart for Computer {}
+impl BlockPart for Computer {
+    fn use_without_item(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut UseWithoutItemEvent<'_>,
+    ) -> Option<InteractionResult> {
+        let pos = event.click.pos;
+        if let Err(e) = open(host, event.click.player, pos) {
+            log::warn!("[dev computer] {pos:?}: cannot open: {e}");
+        }
+        Some(InteractionResult::Success)
+    }
+
+    /// Creative breaking drops no loot, so drop the computer here or its files are lost.
+    fn on_destroyed_by_player(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut OnDestroyedByPlayerEvent<'_>,
+    ) -> Option<bool> {
+        let creative = host
+            .player(event.player)
+            .and_then(|player| player.has_infinite_materials(host));
+        if creative == Some(true)
+            && let Some(level) = host.level(host.dimension())
+            && let Some(stack) = release(host.dimension(), event.pos)
+        {
+            let [x, y, z] = event.pos.map(|v| f64::from(v) + 0.5);
+            if let Err(e) = level.spawn_item(host, x, y, z, stack, 10) {
+                log::warn!("[dev computer] {:?}: item not dropped: {e:?}", event.pos);
+            }
+        }
+        None
+    }
+}
 #[mod_api::horizon_part]
 impl ItemPart for Computer {
     fn on_block_placed_by(&self, host: &mut dyn ServerHost, event: &mut OnBlockPlacedByEvent<'_>) {
@@ -274,29 +425,9 @@ pub(crate) fn drops(level: &dyn LevelHost, event: &mut BlockDropsEvent<'_>) {
         _ => return,
     };
     let pos = [event.pos.x, event.pos.y, event.pos.z];
-    let (Some((number, at)), Some(&item)) = (location(dimension, pos), ITEM.get()) else {
+    let Some(stack) = release(dimension, pos) else {
         return;
     };
-    let detached = {
-        let mut guard = world();
-        let Some(world) = guard.as_mut() else { return };
-        world.booted.remove(&(number, pos));
-        world.store.detach_at(at)
-    };
-    let mut stack = ItemStack::of(item);
-    match detached {
-        Ok(Some((id, ticket))) => {
-            if let Err(e) = stack.apply_components(&carry(id, ticket)) {
-                log::warn!("[dev computer] volume {id} orphaned, item data refused: {e}");
-                return;
-            }
-        }
-        Ok(None) => {}
-        Err(e) => {
-            log::warn!("[dev computer] {pos:?}: cannot release volume: {e}");
-            return;
-        }
-    }
     let [x, y, z] = pos.map(|v| f64::from(v) + 0.5);
     event.drops.clear();
     event
@@ -323,7 +454,7 @@ pub(crate) fn blocks(event: &mut BlocksEvent<'_>) {
 mod tests {
     use super::*;
 
-    fn open(path: &std::path::Path) -> VolumeStore {
+    fn open_store(path: &std::path::Path) -> VolumeStore {
         let dir = Dir::open_ambient_dir(path, ambient_authority()).unwrap();
         let store = VolumeStore::open(&dir).unwrap();
         store.ensure_ownership().unwrap();
@@ -333,7 +464,7 @@ mod tests {
     #[test]
     fn volume_follows_the_item_and_copies_are_refused() {
         let tmp = tempfile::tempdir().unwrap();
-        let store = open(tmp.path());
+        let store = open_store(tmp.path());
         let here = location("minecraft:overworld", [1, 2, 3]).unwrap().1;
         let there = location("minecraft:the_nether", [1, 2, 3]).unwrap().1;
         let (id, first) = place(&store, here, None).unwrap();
@@ -342,7 +473,7 @@ mod tests {
         let item = carry(id, ticket);
         let item = carried(item.get(&CUSTOM_DATA.into())).unwrap().unwrap();
         drop(store);
-        let store = open(tmp.path());
+        let store = open_store(tmp.path());
         let (same, second) = place(&store, there, Some(item)).unwrap();
         assert_eq!(same, id);
         assert_eq!(boot(&store, id, second), Ok(2));
@@ -352,9 +483,24 @@ mod tests {
     }
 
     #[test]
+    fn shell_files_persist_in_the_volume_and_die_with_the_handle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = open_store(tmp.path());
+        let here = location("minecraft:overworld", [1, 2, 3]).unwrap().1;
+        let (id, owner) = place(&store, here, None).unwrap();
+        assert_eq!(execute(&store, id, owner, "echo hi | write /note"), "");
+        drop(store);
+        let store = open_store(tmp.path());
+        assert_eq!(execute(&store, id, owner, "cat /note"), "hi\n");
+        store.detach_at(here).unwrap();
+        assert!(execute(&store, id, owner, "cat /note").contains("unavailable"));
+        assert!(run("nobody", "minecraft:overworld", [0.0; 3], "ls").contains("right-click"));
+    }
+
+    #[test]
     fn replacing_without_a_drop_gives_a_new_volume() {
         let tmp = tempfile::tempdir().unwrap();
-        let store = open(tmp.path());
+        let store = open_store(tmp.path());
         let here = location("minecraft:overworld", [0, 0, 0]).unwrap().1;
         let (old, first) = place(&store, here, None).unwrap();
         let (new, _) = place(&store, here, None).unwrap();

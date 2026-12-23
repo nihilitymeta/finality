@@ -1,6 +1,10 @@
 -- A resizable terminal: more columns and rows appear as the window grows.
 local CELL_W, CELL_H, BAR, PAD = 8, 16, 26, 8
 
+-- Two windows with the same shell: one over temporary memory (/terminaldev), one over the
+-- volume of the computer block the player right-clicked.
+local function terminal(id: string, title: string)
+
 -- What each player has typed and seen, by UUID: everyone has a terminal of their own.
 local sessions = {}
 
@@ -30,7 +34,7 @@ end
 local function session(player)
 	local s = sessions[player.uuid]
 	if not s then
-		s = { lines = { "Developer shell (volatile VFS)", 'Type "help" and press Enter.', "" }, input = "" }
+		s = { lines = { title, 'Type "help" and press Enter.', "" }, input = "" }
 		sessions[player.uuid] = s
 	end
 	return s
@@ -41,7 +45,7 @@ horizon.on("player_leave", function(player)
 end)
 
 local win = horizon.ui.window({
-	id = "finality_terminal_dev:terminal",
+	id = id,
 	open = false,
 	pos = { 60, 60 },
 	size = { 440, 280 },
@@ -54,7 +58,7 @@ local win = horizon.ui.window({
 win:canvas(function(g)
 	local s = session(g.player)
 	local lines, input = s.lines, s.input
-	g:text(12, 5, "developer shell (volatile VFS)", { color = "#52d77b", size = 13 })
+	g:text(12, 5, title, { color = "#52d77b", size = 13 })
 	g:text(g.width - 18, 3, "×", { color = "#52d77b", size = 17 })
 	g:line(0, BAR, g.width, BAR, "#1f4d2e")
 
@@ -133,4 +137,17 @@ win:on("click", function(e)
 	end
 end)
 
-return win
+local function reset(player)
+	sessions[player.uuid] = nil
+	win:open(player)
+	win:redraw(player)
+end
+
+return win, reset
+end
+
+local memory = terminal("finality_terminal_dev:terminal", "developer shell (temporary files)")
+local _, show_computer = terminal("finality_terminal_dev:computer", "computer shell")
+horizon.on("computer_use", show_computer)
+
+return memory

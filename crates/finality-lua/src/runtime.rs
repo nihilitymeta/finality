@@ -86,6 +86,17 @@ impl Default for CallContext {
     }
 }
 
+/// Who is typing into which developer terminal window, taken from the server's snapshot.
+#[cfg(feature = "dev-terminal")]
+#[derive(Clone)]
+pub(crate) struct TerminalActor {
+    pub uuid: String,
+    pub dimension: String,
+    pub position: [f64; 3],
+    /// The window of the computer block, not the in-memory one.
+    pub computer: bool,
+}
+
 /// Shared state bridged between Rust host calls and Luau closures.
 #[derive(Default)]
 pub struct SharedBridge {
@@ -111,7 +122,7 @@ pub struct SharedBridge {
     #[cfg(feature = "dev-terminal")]
     pub(crate) dev_terminal: crate::dev_terminal::Sessions,
     #[cfg(feature = "dev-terminal")]
-    pub(crate) terminal_actor: Option<String>,
+    pub(crate) terminal_actor: Option<TerminalActor>,
     /// Entity IDs whose `EntityAiState` changed in memory and need committing to NBT.
     pub dirty_states: HashSet<u32>,
 }
@@ -478,7 +489,13 @@ impl LuauRuntime {
                 let actor = b.terminal_actor.clone().ok_or_else(|| mlua::Error::runtime("terminal action required"))?;
                 let bytes = source.as_bytes();
                 let source = std::str::from_utf8(&bytes).map_err(|_| mlua::Error::runtime("invalid UTF-8"))?;
-                Ok(b.dev_terminal.run(&actor, source))
+                #[cfg(feature = "dev-computer-fixture")]
+                if actor.computer {
+                    drop(b);
+                    return Ok(crate::dev_computer::run(&actor.uuid, &actor.dimension, actor.position, source));
+                }
+                if actor.computer { return Err(mlua::Error::runtime("no computer support")); }
+                Ok(b.dev_terminal.run(&actor.uuid, source))
             })?)?;
         }
 
@@ -1002,13 +1019,22 @@ impl LuauRuntime {
             b.call_context.feedback.clear();
         }
         #[cfg(feature = "dev-terminal")]
-        let terminal_uuid = player.uuid.clone();
+        let mut terminal = TerminalActor {
+            uuid: player.uuid.clone(),
+            dimension: player.dimension.clone(),
+            position: player.position,
+            computer: false,
+        };
         let arg = crate::state::json_to_lua_value(&self.lua, &action);
         if let (Ok(Value::Table(arg)), Ok(player)) = (arg, player_to_lua(&self.lua, player)) {
             let _ = arg.set("player", player);
             #[cfg(feature = "dev-terminal")]
-            if panel_id == "finality_terminal_dev:terminal" && kind == "canvas_key" {
-                self.bridge.lock().unwrap().terminal_actor = Some(terminal_uuid);
+            {
+                terminal.computer = panel_id == "finality_terminal_dev:computer";
+                let typed = terminal.computer || panel_id == "finality_terminal_dev:terminal";
+                if kind == "canvas_key" && typed {
+                    self.bridge.lock().unwrap().terminal_actor = Some(terminal);
+                }
             }
             self.dispatch_panel_action(panel_id, arg);
             #[cfg(feature = "dev-terminal")]

@@ -81,6 +81,13 @@ pub struct VolumeStore {
     #[cfg(test)]
     ownership_init_failure: std::sync::atomic::AtomicU8,
 }
+// Unlock explicitly: a child forked by another thread shares the lock until it execs.
+impl Drop for VolumeStore {
+    fn drop(&mut self) {
+        let _ = self._lock.unlock();
+    }
+}
+
 impl VolumeStore {
     /// Opens/creates the fixed store directory in a trusted world directory.
     /// The caller must ensure the world directory and its ownership are trusted.

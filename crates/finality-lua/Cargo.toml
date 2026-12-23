@@ -10,7 +10,7 @@ description = "Sandboxed Luau scripting runtime for Finality (mod-bundled script
 [features]
 dev-shell-parser = ["dep:finality-shell"]
 dev-terminal = ["dep:finality-shell", "dep:finality-vfs"]
-dev-computer-fixture = ["dep:finality-vfs", "dep:cap-std"]
+dev-computer-fixture = ["dev-terminal", "dep:cap-std"]
 
 [dependencies]
 cap-std = { version = "3.4.6", optional = true }
