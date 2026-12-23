@@ -1,0 +1,14 @@
+[package]
+name = "finality-ash-spike"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "LGPL-3.0-or-later"
+description = "Feasibility spike: dash, the Debian Almquist shell, as WebAssembly processes over the virtual filesystem"
+
+[workspace]
+
+[dependencies]
+finality-vfs = { path = "../../../crates/finality-vfs" }
+# Same major version and backend as horizon-mod-wasm.
+wasmtime = { version = "50", default-features = false, features = ["anyhow", "cranelift", "runtime", "std", "parallel-compilation"] }
