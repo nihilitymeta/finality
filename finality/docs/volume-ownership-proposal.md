@@ -1,5 +1,7 @@
 # Persistent volume ownership: proposal, not implemented
 
+> **Historical investigation.** The developer fixture now integrates a simpler design: a ledger looked up by block location. Current behavior and limits: [`computer_fixture/README.md`](../examples/computer_fixture/README.md).
+
 The existing `VolumeStore` is a locator and snapshot store, not an ownership
 service. Its public `load` and `save` accept an ID without an owner. No computer
 block integration exists. Do not expose writable volume access on the strength

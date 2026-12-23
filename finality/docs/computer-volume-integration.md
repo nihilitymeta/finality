@@ -1,5 +1,7 @@
 # Computer volume integration: first slice
 
+> **Historical investigation.** The developer fixture now integrates a simpler design: a ledger looked up by block location. Current behavior and limits: [`computer_fixture/README.md`](../examples/computer_fixture/README.md).
+
 This is a design and investigation, **not an implemented computer**. The
 `finality-vfs` crate has a separate world-scoped volume store for bounded snapshots,
 but it is not connected to a block entity or game lifecycle. The offline computer

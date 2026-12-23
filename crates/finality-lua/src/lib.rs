@@ -339,6 +339,16 @@ impl Hooks for FinalityLua {
     }
 
     #[cfg(feature = "dev-computer-fixture")]
+    fn block_drops(
+        &self,
+        level: &dyn mod_api::LevelHost,
+        event: &mut mod_api::BlockDropsEvent<'_>,
+    ) -> mod_api::Flow {
+        dev_computer::drops(level, event);
+        mod_api::Flow::Continue
+    }
+
+    #[cfg(feature = "dev-computer-fixture")]
     fn blocks(&self, _: &RegistrationContext, event: &mut mod_api::BlocksEvent<'_>) {
         dev_computer::blocks(event);
     }
