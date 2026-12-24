@@ -2,6 +2,8 @@
 //! unless they ask for single keys, as Vim does.
 use std::collections::VecDeque;
 use std::num::NonZeroU16;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthChar;
 use vt100::{Color, Parser};
 
@@ -19,6 +21,13 @@ const LINE_CHARS: usize = 4096;
 /// Lines of a paste entered at once, and how much may be left for later.
 const AT_ONCE: usize = 16;
 const TYPED_BYTES: usize = 32 * 1024;
+/// Bytes drawn before looking at the clock, and how long one write may draw. A few bytes can mean
+/// thousands of characters.
+const DRAWN_AT_ONCE: usize = 16;
+const DRAW_TIME: Duration = Duration::from_millis(1);
+/// Differently coloured pieces shown of a screen. Beyond them it loses its colours: each is work
+/// for the server and the player.
+const PIECES: usize = 2000;
 /// A program printing faster than the screen is shown waits.
 const UNSEEN_BYTES: usize = 32 * 1024;
 pub const MIN_SIZE: (u16, u16) = (4, 20);
@@ -134,29 +143,41 @@ impl Terminal {
     /// Bytes accepted; none if the screen is behind.
     pub fn write(&mut self, data: &[u8]) -> usize {
         let n = data.len().min(UNSEEN_BYTES.saturating_sub(self.unseen));
-        if n > 0 {
-            self.unseen += n;
-            self.print(&data[..n]);
+        if n == 0 {
+            return 0;
         }
+        let n = self.draw(&data[..n], Some(Instant::now() + DRAW_TIME));
+        self.unseen += n;
         n
     }
     /// Print even if the screen is behind.
     pub fn print(&mut self, data: &[u8]) {
+        self.draw(data, None);
+    }
+    /// Draws until it is `late`, and says how much.
+    fn draw(&mut self, data: &[u8], late: Option<Instant>) -> usize {
         let typing = !self.line.is_empty() && self.mode & ECHOES != 0;
         if typing {
             let (row, col) = (self.start.0 + 1, self.start.1 + 1);
             self.show(format!("\x1b[{row};{col}H\x1b[J").as_bytes());
         }
-        if self.mode & NEWLINES == 0 {
-            self.show(data);
-        } else {
-            for part in data.split_inclusive(|&b| b == b'\n') {
-                if let Some(part) = part.strip_suffix(b"\n") {
-                    self.show(part);
-                    self.show(b"\r\n");
-                } else {
-                    self.show(part);
+        let mut drawn = 0;
+        for some in data.chunks(DRAWN_AT_ONCE) {
+            if self.mode & NEWLINES == 0 {
+                self.show(some);
+            } else {
+                for part in some.split_inclusive(|&b| b == b'\n') {
+                    if let Some(part) = part.strip_suffix(b"\n") {
+                        self.show(part);
+                        self.show(b"\r\n");
+                    } else {
+                        self.show(part);
+                    }
                 }
+            }
+            drawn += some.len();
+            if late.is_some_and(|late| Instant::now() >= late) {
+                break;
             }
         }
         // The line being typed moves below what was printed.
@@ -164,9 +185,17 @@ impl Terminal {
             self.start = self.position();
             self.draw_line();
         }
+        drawn
     }
     fn show(&mut self, data: &[u8]) {
-        self.parser.process(data);
+        let parser = AssertUnwindSafe(|| self.parser.process(data));
+        if catch_unwind(parser).is_err() {
+            // vt100 0.18.1 fails on some wide characters at the edge. Only the screen is lost.
+            let (rows, cols) = self.parser.screen().size();
+            self.parser = Parser::new(rows, cols, SCROLLBACK);
+            self.parser
+                .process(b"[the screen broke down and was emptied]\r\n");
+        }
         self.changes += 1;
     }
     /// Bytes of input a read may take now: a whole line, or anything if single keys are wanted.
@@ -616,7 +645,9 @@ impl Terminal {
                 (row, col.min(cols - 1))
             }),
         };
+        let mut pieces = 0;
         for row in 0..rows {
+            let plain = pieces > PIECES;
             let mut spans: Vec<Span> = Vec::new();
             for col in 0..cols {
                 let Some(cell) = screen.cell(row, col) else {
@@ -631,6 +662,9 @@ impl Terminal {
                     let front = background.unwrap_or([11, 15, 12]);
                     background = Some(color.unwrap_or([184, 245, 201]));
                     color = Some(front);
+                }
+                if plain {
+                    (color, background) = (None, None);
                 }
                 let text = if cell.has_contents() {
                     cell.contents()
@@ -671,6 +705,7 @@ impl Terminal {
                     break;
                 }
             }
+            pieces += spans.len();
             out.rows.push(spans);
         }
         out

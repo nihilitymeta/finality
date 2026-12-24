@@ -409,7 +409,9 @@ impl Hooks for FinalityLua {
                 let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
                 let b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
                 let windows = b.registry.computers.values().map(|c| &c.window);
-                windows.flat_map(|w| b.ui.viewers(w)).map(|(uuid, _)| uuid).collect()
+                let viewers = windows.map(|w| (w, b.ui.viewers(w)));
+                let pairs = viewers.flat_map(|(w, v)| v.into_iter().map(move |(uuid, _)| (uuid, w.clone())));
+                pairs.collect()
             };
             computer::poll(&players, &windows)
         };
@@ -438,6 +440,9 @@ impl Hooks for FinalityLua {
                             log::warn!("[finality_lua] hot-reload: {err}");
                         }
                         commands_changed = report.commands_changed;
+                        if !report.reloaded.is_empty() {
+                            computer::show_again();
+                        }
                     }
                     Err(err) => log::warn!("[finality_lua] hot-reload skipped: {err}"),
                 }
@@ -562,8 +567,7 @@ impl Hooks for FinalityLua {
         host: &mut dyn ServerHost,
         event: &mut RunModCommandEvent<'_>,
     ) -> mod_api::Flow {
-        if computer::in_use() && event.command.literals.first().is_some_and(|l| l == "recover") {
-            computer::recovery::run(host, event.command);
+        if computer::recovery::run(host, event.command) {
             return mod_api::Flow::Cancel;
         }
         if event.command.literals == ["scripts", "reload"] {
@@ -577,6 +581,7 @@ impl Hooks for FinalityLua {
                 ..Default::default()
             });
             if !report.reloaded.is_empty() {
+                computer::show_again();
                 let text = format!("Reloaded scripts: {}", report.reloaded.join(", "));
                 let _ = host.commands().feedback(Text::literal(text));
             }

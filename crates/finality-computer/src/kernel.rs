@@ -33,6 +33,9 @@ pub const SIGPIPE: i32 = 13;
 pub const SIGWINCH: i32 = 28;
 
 const PIPE_BYTES: usize = 64 * 1024;
+/// All pipes together. Beyond it each still takes a little, so that nothing waits forever.
+const PIPES_BYTES: usize = 1 << 20;
+const PIPE_MIN: usize = 4096;
 const MAX_FDS: usize = 64;
 const MAX_TABLE: usize = 4096;
 /// Bytes of deleted files kept for programs that have them open.
@@ -126,6 +129,7 @@ pub struct Kernel {
     pub output: Vec<u8>,
     pub table: BTreeMap<i32, Entry>,
     nodes: Vec<Weak<Locked<Node>>>,
+    pipes: Vec<Weak<Locked<Pipe>>>,
     /// Processes ended by others, with the signal.
     pub killed: BTreeMap<i32, i32>,
     /// The login shell is still dash, not a program it was replaced with.
@@ -153,6 +157,7 @@ impl Kernel {
             output: Vec::new(),
             table: BTreeMap::new(),
             nodes: Vec::new(),
+            pipes: Vec::new(),
             killed: BTreeMap::new(),
             login: true,
             started: Instant::now(),
@@ -341,11 +346,19 @@ impl Kernel {
                 open.offset = end;
             }
             Desc::PipeWrite(pipe) => {
+                let held: usize = self
+                    .pipes
+                    .iter()
+                    .filter_map(Weak::upgrade)
+                    .map(|p| p.borrow().data.len())
+                    .sum();
                 let mut pipe = pipe.borrow();
                 if pipe.reader.strong_count() == 0 {
                     return Some(-EPIPE);
                 }
-                let n = data.len().min(PIPE_BYTES - pipe.data.len());
+                let room = PIPES_BYTES.saturating_sub(held);
+                let limit = (pipe.data.len() + room).clamp(PIPE_MIN, PIPE_BYTES);
+                let n = data.len().min(limit.saturating_sub(pipe.data.len()));
                 if n == 0 && !data.is_empty() {
                     return None;
                 }
@@ -537,6 +550,8 @@ impl Kernel {
             return Err(EMFILE);
         }
         let pipe = Arc::new(Locked::new(Pipe::default()));
+        self.pipes.retain(|p| p.strong_count() > 0);
+        self.pipes.push(Arc::downgrade(&pipe));
         let reader = Arc::new(Desc::PipeRead(pipe.clone()));
         let writer = Arc::new(Desc::PipeWrite(pipe.clone()));
         pipe.borrow().reader = Arc::downgrade(&reader);

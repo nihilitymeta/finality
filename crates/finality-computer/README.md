@@ -63,7 +63,11 @@ This is not the Luau of mods: no `horizon`, no game access.
 
 Per process 8 MiB of memory and 64 open files; per computer 24 processes, 32 MiB of process memory
 and the disk's quotas (1 MiB, 64 KiB per file, 256 files); 1 GiB of process memory for all computers
-of a server. The host's own bookkeeping comes on top of these.
+of a server. The host's own bookkeeping comes on top of these: up to 1 MiB in pipes (and 4 KiB for each
+pipe), 1 MiB of saved call stacks per program, and about 4 MiB of screen and scrollback per computer.
+
+- One write draws for at most about 1 ms before others have a turn, however much its escape sequences ask for.
+- A screen of more than 2000 differently coloured pieces loses the colours of its lower rows.
 
 - Ctrl+C ends the current command and spares background jobs (`command &`). A program may handle
   Ctrl+C itself, as Vim does; Ctrl+Alt+C ends it regardless. `kill -9 -1` ends everything but the

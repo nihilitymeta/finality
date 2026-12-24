@@ -33,7 +33,29 @@ pub(crate) fn commands() -> impl Iterator<Item = Command> {
     let usages = usages.into_iter().filter(|_| in_use());
     usages.map(|usage| Command::op(usage, LEVEL))
 }
-pub(crate) fn run(host: &mut dyn ServerHost, command: &CommandInvocation) {
+/// False if the command is not ours. Other mods may have a `/recover` too, and the lowest level of
+/// commands with the same words decides who may run them, so the level is checked again.
+pub(crate) fn run(host: &mut dyn ServerHost, command: &CommandInvocation) -> bool {
+    let words: Vec<&str> = command.literals.iter().map(String::as_str).collect();
+    let known = |names: &[&str]| {
+        command
+            .arguments
+            .iter()
+            .all(|a| names.contains(&a.name.as_str()))
+    };
+    let ours = match words[..] {
+        ["recover"] => known(&["id"]),
+        ["recover", "list"] => known(&["page"]),
+        _ => false,
+    };
+    if !ours || !in_use() {
+        return false;
+    }
+    let who = host.players().acting_player();
+    if who.is_some_and(|p| p.permission_level(host).unwrap_or(0) < LEVEL) {
+        let _ = host.commands().failure(Text::literal("Only for operators"));
+        return true;
+    }
     let result = match command.argument("id") {
         Some(CommandArgumentValue::String(id)) => give(host, command.player(), id),
         _ => {
@@ -48,6 +70,7 @@ pub(crate) fn run(host: &mut dyn ServerHost, command: &CommandInvocation) {
         Ok(text) => host.commands().feedback(Text::literal(text)),
         Err(text) => host.commands().failure(Text::literal(text)),
     };
+    true
 }
 fn with_world<T>(act: impl FnOnce(&World) -> Result<T, String>) -> Result<T, String> {
     act(world().as_ref().ok_or("computer storage unavailable")?)

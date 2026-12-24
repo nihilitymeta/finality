@@ -470,11 +470,11 @@ impl LuauRuntime {
         h.set(
             "computer",
             lua.create_function(move |_, (block, options): (String, Table)| {
-                let mut b = b_computer.lock().unwrap();
-                let unit = b.call_context.mod_id.clone();
+                // Not locked while reading: the table may run code of its own.
+                let unit = b_computer.lock().unwrap().call_context.mod_id.clone();
                 let def = crate::computer::Definition::read(&unit, &block, &options)
                     .map_err(mlua::Error::runtime)?;
-                b.registry.computers.insert(block, def);
+                b_computer.lock().unwrap().registry.computers.insert(block, def);
                 Ok(())
             })?,
         )?;
@@ -969,7 +969,7 @@ impl LuauRuntime {
         };
         if let Some(layout) = layout {
             let value = action.get("value").unwrap_or(&serde_json::Value::Null);
-            crate::computer::act(player, &layout, kind, value);
+            crate::computer::act(player, panel_id, &layout, kind, value);
             if matches!(kind, "canvas_key" | "canvas_text" | "canvas_paste" | "canvas_scroll") {
                 return;
             }

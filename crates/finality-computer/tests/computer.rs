@@ -704,3 +704,74 @@ fn vim_keeps_the_old_file_until_the_new_one_is_written() {
     assert!(s.settle().ends_with("[shell restarted]\n$ "));
     assert!(s.0.at_rest());
 }
+
+/// Megabytes this process holds.
+fn resident() -> usize {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let line = status.lines().find(|l| l.starts_with("VmRSS"));
+    let kib = line.and_then(|l| l.split_whitespace().nth(1)?.parse::<usize>().ok());
+    kib.unwrap_or(0) / 1024
+}
+
+#[test]
+fn an_endless_escape_sequence_is_not_kept() {
+    programs_or_skip!();
+    let mut s = Session::new();
+    s.for_a_while(Duration::from_secs(1));
+    let before = resident();
+    s.0.feed("printf '\\033]0;'; luau -e 'local s = string.rep(\"x\", 32768) while true do write(s) end'\n");
+    s.for_a_while(Duration::from_secs(5));
+    assert!(resident() < before + 60, "{before} {}", resident());
+}
+
+#[test]
+fn drawing_much_with_few_bytes_takes_turns() {
+    programs_or_skip!();
+    for heavy in ["x\\27[65535b", "\\27[99S", "\\27[2J"] {
+        let mut s = Session::new();
+        s.0.resize(100, 250);
+        s.0.feed(&format!(
+            "luau -e 'local s = string.rep(\"{heavy}\", 3000) while true do write(s) end'\n"
+        ));
+        s.for_a_while(Duration::from_millis(500));
+        let mut longest = Duration::ZERO;
+        for _ in 0..200 {
+            let start = Instant::now();
+            s.0.run(Duration::from_millis(2));
+            s.0.output();
+            longest = longest.max(start.elapsed());
+        }
+        println!("{heavy}: {longest:?}");
+        assert!(longest < Duration::from_millis(100), "{heavy}: {longest:?}");
+    }
+}
+
+#[test]
+fn a_broken_screen_does_not_end_the_computer() {
+    programs_or_skip!();
+    let mut s = Session::new();
+    s.sh("x=kept");
+    s.sh("printf '\\033[24;80H\\342\\235\\244\\357\\270\\217\\033[23;80Hx'");
+    assert_eq!(s.sh("echo $x"), "kept\n");
+}
+
+#[test]
+fn a_colourful_screen_loses_its_colours() {
+    programs_or_skip!();
+    let mut s = Session::new();
+    s.0.resize(100, 250);
+    s.sh("luau -e 'for i = 1, 24000 do write(`\\27[38;5;{i % 200 + 20}mx`) end'");
+    let screen = s.0.screen().0;
+    let pieces: usize = screen.rows.iter().map(Vec::len).sum();
+    assert!((1900..2500).contains(&pieces), "{pieces}");
+}
+
+#[test]
+fn full_pipes_share_a_limit_and_still_flow() {
+    programs_or_skip!();
+    let mut s = Session::new();
+    s.sh("luau -e 'fs.write(\"/big\", string.rep(\"0123456789abcde\\n\", 4000))'");
+    // Readers that sleep first: far more waits in pipes than may be kept.
+    s.sh("for i in 1 2 3 4 5 6 7 8; do cat /big /big | { sleep 1; wc -c; } > /n$i & done; wait");
+    assert_eq!(s.sh("cat /n* | sort -u"), "128000\n");
+}

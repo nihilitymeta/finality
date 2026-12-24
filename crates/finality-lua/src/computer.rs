@@ -31,6 +31,9 @@ const REACH: f64 = 8.0;
 /// What one player's client may send in a tick; the rest is dropped.
 const INPUTS_PER_TICK: usize = 200;
 const TEXT_BYTES: usize = 256;
+/// Pieces of screens shown per tick on average, for all players together: scripts draw them, at
+/// about 6 µs each. An ordinary screen has fewer than 100.
+const PIECES_PER_TICK: usize = 1000;
 const PASTE_BYTES: usize = 16 * 1024;
 
 /// What a script said about a block.
@@ -108,6 +111,8 @@ struct Session {
     name: String,
     /// The computer's block.
     block: String,
+    /// The window it is used through.
+    window: String,
     id: VolumeId,
     dimension: String,
     pos: [i32; 3],
@@ -118,8 +123,10 @@ struct Session {
 struct Machine {
     number: u64,
     owner: OwnerHandle,
-    screen: Value,
+    screen: Screen,
     changed: bool,
+    /// The tick it was last shown in.
+    shown: u64,
     /// Programs run or sleep, so it must not be turned off to make room.
     working: bool,
     /// It broke down or could not start; the screen says why.
@@ -132,10 +139,13 @@ struct World {
     next_number: u64,
     /// By player.
     sessions: HashMap<String, Session>,
-    /// Rows and columns that fit in each player's window.
-    sizes: HashMap<String, (u16, u16)>,
+    /// Rows and columns that fit, by player and window.
+    sizes: HashMap<(String, String), (u16, u16)>,
     /// Players whose computer is gone, and its block.
     closing: Vec<(String, String)>,
+    tick: u64,
+    /// Pieces shown beyond what was due.
+    ahead: usize,
     store: Arc<VolumeStore>,
 }
 static WORLD: Mutex<Option<World>> = Mutex::new(None);
@@ -178,6 +188,8 @@ impl World {
             sessions: HashMap::new(),
             sizes: HashMap::new(),
             closing: Vec::new(),
+            tick: 0,
+            ahead: 0,
             store: Arc::new(store),
         }
     }
@@ -222,8 +234,9 @@ impl World {
         let machine = Machine {
             number: self.next_number,
             owner,
-            screen: Value::Null,
+            screen: Screen::default(),
             changed: true,
+            shown: 0,
             working: true,
             off: false,
         };
@@ -269,11 +282,59 @@ impl World {
                 machine.working = event.working;
                 machine.off |= event.off;
                 if let Some(screen) = event.screen {
-                    machine.screen = picture(&screen);
+                    machine.screen = screen;
                     machine.changed = true;
                 }
             }
         }
+    }
+
+    fn poll(
+        &mut self,
+        players: &[PlayerSnapshot],
+        windows: &HashSet<(String, String)>,
+    ) -> Vec<(String, String, Update)> {
+        let closing = &mut self.closing;
+        self.sessions.retain(|uuid, session| {
+            session.inputs = INPUTS_PER_TICK;
+            let player = players.iter().find(|p| p.uuid == *uuid);
+            let Some(player) =
+                player.filter(|_| windows.contains(&(uuid.clone(), session.window.clone())))
+            else {
+                return false;
+            };
+            let near = session.reaches(&player.dimension, player.position);
+            if !near {
+                closing.push((uuid.clone(), session.block.clone()));
+            }
+            near
+        });
+        self.receive();
+        let mut updates: Vec<_> = self
+            .closing
+            .drain(..)
+            .map(|(u, block)| (u, block, Update::Close))
+            .collect();
+        self.tick += 1;
+        self.ahead = self.ahead.saturating_sub(PIECES_PER_TICK);
+        // Who waited longest comes first.
+        let shown = |s: &Session| self.machines.get(&s.id).map(|m| m.shown);
+        let mut turns: Vec<_> = self.sessions.iter().collect();
+        turns.sort_by_key(|(_, s)| shown(s));
+        for (uuid, session) in turns {
+            if self.ahead >= PIECES_PER_TICK {
+                break;
+            }
+            if let Some(machine) = self.machines.get_mut(&session.id)
+                && std::mem::take(&mut machine.changed)
+            {
+                machine.shown = self.tick;
+                self.ahead += machine.screen.rows.iter().map(Vec::len).sum::<usize>();
+                let screen = Update::Screen(picture(&machine.screen));
+                updates.push((uuid.clone(), session.block.clone(), screen));
+            }
+        }
+        updates
     }
 
     /// Let a player use the computer, unless someone else does. Answers with its screen.
@@ -289,21 +350,34 @@ impl World {
             return Err(format!("{} is using this computer", session.name));
         }
         self.power_on(id, owner)?;
+        let size = (uuid.to_owned(), session.window.clone());
         if let (Some(&(rows, cols)), Some(m), Some(shells)) =
-            (self.sizes.get(uuid), self.machines.get(&id), &self.shells)
+            (self.sizes.get(&size), self.machines.get(&id), &self.shells)
         {
             shells.resize(m.number, rows, cols);
         }
         session.inputs = INPUTS_PER_TICK;
-        self.sessions.insert(uuid.into(), session);
-        self.closing.retain(|(u, _)| u != uuid);
-        let screen = self.machines.get(&id).map(|m| m.screen.clone());
+        let (block, window) = (session.block.clone(), session.window.clone());
+        let before = self.sessions.insert(uuid.into(), session);
+        self.closing.retain(|(u, b)| u != uuid || *b != block);
+        // One computer at a time: the other's window goes.
+        if let Some(before) = before.filter(|b| b.window != window) {
+            self.closing.push((uuid.into(), before.block));
+        }
+        let screen = self.machines.get(&id).map(|m| picture(&m.screen));
         Ok(screen.unwrap_or_default())
     }
 
     /// Something a player's client says happened in the computer's window. Nothing in it is
     /// trusted; what does not fit is dropped.
-    fn act(&mut self, player: &PlayerSnapshot, layout: &Layout, kind: &str, value: &Value) {
+    fn act(
+        &mut self,
+        player: &PlayerSnapshot,
+        window: &str,
+        layout: &Layout,
+        kind: &str,
+        value: &Value,
+    ) {
         let real = |name: &str| {
             let n = value.get(name).and_then(Value::as_f64);
             n.filter(|n| n.is_finite()).unwrap_or(0.0)
@@ -314,12 +388,16 @@ impl World {
             let cols = (real("width") - left - right) / layout.cell[0];
             let rows = (real("height") - top - bottom) / layout.cell[1];
             let size = (rows as u16, cols as u16);
-            self.sizes.insert(player.uuid.clone(), size);
+            let whose = (player.uuid.clone(), window.to_owned());
+            self.sizes.insert(whose, size);
         }
         let Some(session) = self.sessions.get_mut(&player.uuid) else {
             return;
         };
-        if session.inputs == 0 || !session.reaches(&player.dimension, player.position) {
+        if session.window != window
+            || session.inputs == 0
+            || !session.reaches(&player.dimension, player.position)
+        {
             return;
         }
         session.inputs -= 1;
@@ -350,7 +428,7 @@ impl World {
             "canvas_scroll" if real("dy") != 0.0 => {
                 shells.scroll(number, if real("dy") > 0.0 { 3 } else { -3 })
             }
-            "canvas_resize" => match self.sizes.get(&player.uuid) {
+            "canvas_resize" => match self.sizes.get(&(player.uuid.clone(), window.to_owned())) {
                 Some(&(rows, cols)) => shells.resize(number, rows, cols),
                 None => true,
             },
@@ -406,43 +484,15 @@ pub(crate) enum Update {
     Close,
 }
 /// Once a tick: who stopped using their computer, and what the others see now. `windows` are the
-/// players with a computer's window open. Answers with the player, the block and the news.
+/// players and the windows of computers they have open. Answers with the player, the block and the news.
 pub(crate) fn poll(
     players: &[PlayerSnapshot],
-    windows: &HashSet<String>,
+    windows: &HashSet<(String, String)>,
 ) -> Vec<(String, String, Update)> {
     let mut guard = world();
-    let Some(world) = guard.as_mut() else {
-        return Vec::new();
-    };
-    let closing = &mut world.closing;
-    world.sessions.retain(|uuid, session| {
-        session.inputs = INPUTS_PER_TICK;
-        let player = players.iter().find(|p| p.uuid == *uuid);
-        let Some(player) = player.filter(|_| windows.contains(uuid)) else {
-            return false;
-        };
-        let near = session.reaches(&player.dimension, player.position);
-        if !near {
-            closing.push((uuid.clone(), session.block.clone()));
-        }
-        near
-    });
-    world.receive();
-    let mut updates: Vec<_> = world
-        .closing
-        .drain(..)
-        .map(|(u, block)| (u, block, Update::Close))
-        .collect();
-    for (uuid, session) in &world.sessions {
-        if let Some(machine) = world.machines.get_mut(&session.id)
-            && std::mem::take(&mut machine.changed)
-        {
-            let screen = Update::Screen(machine.screen.clone());
-            updates.push((uuid.clone(), session.block.clone(), screen));
-        }
-    }
-    updates
+    guard
+        .as_mut()
+        .map_or_else(Vec::new, |w| w.poll(players, windows))
 }
 impl Session {
     fn reaches(&self, dimension: &str, position: [f64; 3]) -> bool {
@@ -508,6 +558,14 @@ fn open(host: &mut dyn ServerHost, player: u128, pos: [i32; 3], block: &str) -> 
     let at = location(&dimension, pos).ok_or("computers do not work in this dimension")?;
     let player = host.player(player).ok_or("player unavailable")?;
     let player = crate::world_api::snapshot_player(host, player);
+    let window = {
+        let rt = crate::runtime()?;
+        let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+        let b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
+        let computer = b.registry.computers.get(block);
+        computer.map(|c| c.window.clone())
+    };
+    let window = window.ok_or("the mod of this computer does not run")?;
     let screen = {
         let mut guard = world();
         let world = guard.as_mut().ok_or("computer storage unavailable")?;
@@ -519,6 +577,7 @@ fn open(host: &mut dyn ServerHost, player: u128, pos: [i32; 3], block: &str) -> 
         let session = Session {
             name: player.name,
             block: block.into(),
+            window,
             id,
             dimension,
             pos,
@@ -532,12 +591,25 @@ fn open(host: &mut dyn ServerHost, player: u128, pos: [i32; 3], block: &str) -> 
 pub(crate) fn leave(uuid: &str) {
     if let Some(world) = world().as_mut() {
         world.sessions.remove(uuid);
-        world.sizes.remove(uuid);
+        world.sizes.retain(|(who, _), _| who != uuid);
     }
 }
-pub(crate) fn act(player: &PlayerSnapshot, layout: &Layout, kind: &str, value: &Value) {
+pub(crate) fn act(
+    player: &PlayerSnapshot,
+    window: &str,
+    layout: &Layout,
+    kind: &str,
+    value: &Value,
+) {
     if let Some(world) = world().as_mut() {
-        world.act(player, layout, kind, value);
+        world.act(player, window, layout, kind, value);
+    }
+}
+
+/// Scripts were reloaded and forgot the screens.
+pub(crate) fn show_again() {
+    if let Some(world) = world().as_mut() {
+        world.machines.values_mut().for_each(|m| m.changed = true);
     }
 }
 
@@ -574,6 +646,14 @@ fn release(dimension: &str, pos: [i32; 3], item: ItemKey) -> Option<ItemStack> {
 struct Computer(&'static Kind);
 #[mod_api::horizon_part]
 impl BlockPart for Computer {
+    /// A piston would move the block away from its disk.
+    fn piston_push_reaction(
+        &self,
+        _: &mut mod_api::PistonPushReactionEvent,
+    ) -> Option<mod_api::PushReaction> {
+        Some(mod_api::PushReaction::Immoveable)
+    }
+
     fn use_without_item(
         &self,
         host: &mut dyn ServerHost,
@@ -619,23 +699,25 @@ impl ItemPart for Computer {
         let placed = (|| {
             let at = location(host.dimension(), event.pos)
                 .ok_or("computers do not work in this dimension")?;
-            let carried = carried.map_err(|()| "the item's data is damaged")?;
+            let carried = carried.map_err(|()| "the item's data is damaged".to_owned());
             let mut guard = world();
             let world = guard.as_mut().ok_or("computer storage unavailable")?;
             // Left from a block that vanished without a drop.
             if let Some((id, _)) = world.at(at) {
                 world.power_off(id);
             }
-            let taken = world.store.take_place(at, carried);
-            let (id, _, orphan) = taken.map_err(|e| match e {
+            // Also if the new disk is refused: this block must not get at the old one.
+            let orphan = world.store.detach_at(at).map_err(|e| e.to_string())?;
+            if let Some((orphan, _)) = orphan {
+                log::warn!("[computer] orphaned volume {orphan}: its block vanished");
+            }
+            let taken = world.store.take_place(at, carried?);
+            let (id, ..) = taken.map_err(|e| match e {
                 finality_vfs::volume::Error::Conflict => {
                     "this is a copy: its disk is in use elsewhere".to_owned()
                 }
                 e => e.to_string(),
             })?;
-            if let Some(orphan) = orphan {
-                log::warn!("[computer] orphaned volume {orphan}: its block vanished");
-            }
             Ok::<_, String>(id)
         })();
         let Err(e) = placed else { return };
@@ -738,6 +820,7 @@ mod tests {
         Session {
             name: name.into(),
             block: "test:computer".into(),
+            window: "w".into(),
             id,
             dimension: "minecraft:overworld".into(),
             pos: HERE,
@@ -761,12 +844,10 @@ mod tests {
     }
     const NEAR: [f64; 3] = [2.0, 2.0, 3.0];
     fn text(world: &World, id: VolumeId) -> String {
-        let rows = world.machines[&id].screen["rows"].as_array().cloned();
-        let row = |row: &Value| {
-            let spans = row.as_array().into_iter().flatten();
-            spans.filter_map(|s| s["text"].as_str()).collect::<String>()
-        };
-        let rows: Vec<String> = rows.unwrap_or_default().iter().map(row).collect();
+        let rows = world.machines[&id].screen.rows.iter();
+        let rows: Vec<String> = rows
+            .map(|r| r.iter().map(|s| s.text.as_str()).collect())
+            .collect();
         rows.join("\n")
     }
     /// Wait until the screen contains `want`.
@@ -782,9 +863,9 @@ mod tests {
     }
     fn typed(world: &mut World, uuid: &str, line: &str) {
         let text = json!({ "text": line });
-        world.act(&player(uuid, NEAR), &LAYOUT, "canvas_text", &text);
+        world.act(&player(uuid, NEAR), "w", &LAYOUT, "canvas_text", &text);
         let enter = json!({ "key": "Enter", "pressed": true });
-        world.act(&player(uuid, NEAR), &LAYOUT, "canvas_key", &enter);
+        world.act(&player(uuid, NEAR), "w", &LAYOUT, "canvas_key", &enter);
     }
 
     #[test]
@@ -834,6 +915,7 @@ mod tests {
         let far = json!({ "text": "echo from afar" });
         world.act(
             &player("ann", [30.0, 2.0, 3.0]),
+            "w",
             &LAYOUT,
             "canvas_text",
             &far,
@@ -854,11 +936,12 @@ mod tests {
                 "canvas_scroll",
                 "x",
             ] {
-                world.act(&player("ann", NEAR), &LAYOUT, kind, &value);
+                world.act(&player("ann", NEAR), "w", &LAYOUT, kind, &value);
             }
         }
         world.act(
             &player("ann", NEAR),
+            "w",
             &LAYOUT,
             "canvas_resize",
             &json!({ "width": 656, "height": 442 }),
@@ -868,12 +951,76 @@ mod tests {
         assert!(!text(&world, id).contains("from bo") && !text(&world, id).contains("afar"));
         // No more than its share per tick.
         for _ in 0..INPUTS_PER_TICK {
-            world.act(&player("ann", NEAR), &LAYOUT, "x", &json!(null));
+            world.act(&player("ann", NEAR), "w", &LAYOUT, "x", &json!(null));
         }
         typed(&mut world, "ann", "echo too much");
         std::thread::sleep(std::time::Duration::from_millis(100));
         world.receive();
         assert!(!text(&world, id).contains("too much"));
+    }
+
+    #[test]
+    fn a_player_uses_one_computer_through_its_own_window() {
+        if !finality_computer::available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let mut world = new_world(tmp.path());
+        let (a, owner_a, _) = world.store.take_place(overworld(HERE), None).unwrap();
+        let (b, owner_b, _) = world.store.take_place(overworld([2, 2, 3]), None).unwrap();
+        world.enter("ann", session(a, "Ann"), owner_a).unwrap();
+        let mut other = session(b, "Ann");
+        (other.block, other.window) = ("test:other".into(), "v".into());
+        world.enter("ann", other, owner_b).unwrap();
+        assert_eq!(world.closing, [("ann".into(), "test:computer".into())]);
+        see(&mut world, b, "$");
+        // The first window is still open for a moment.
+        typed(&mut world, "ann", "echo astray");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        world.receive();
+        assert!(!text(&world, b).contains("astray"));
+        world.enter("bo", session(a, "Bo"), owner_a).unwrap();
+    }
+
+    #[test]
+    fn colourful_screens_take_turns() {
+        if !finality_computer::available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let mut world = new_world(tmp.path());
+        let mut windows = HashSet::new();
+        let mut players = Vec::new();
+        for n in 0..4 {
+            let at = overworld([n, 2, 3]);
+            let (id, owner, _) = world.store.take_place(at, None).unwrap();
+            let name = format!("p{n}");
+            world.enter(&name, session(id, &name), owner).unwrap();
+            see(&mut world, id, "$");
+            windows.insert((name.clone(), "w".to_owned()));
+            players.push(player(&name, NEAR));
+        }
+        let piece = finality_computer::Span {
+            at: 0,
+            width: 1,
+            text: "x".into(),
+            color: None,
+            background: None,
+        };
+        let mut seen = HashMap::new();
+        for _ in 0..40 {
+            for machine in world.machines.values_mut() {
+                machine.screen.rows = vec![vec![piece.clone(); 2000]];
+                machine.changed = true;
+            }
+            for (who, _, update) in world.poll(&players, &windows) {
+                assert!(matches!(update, Update::Screen(_)));
+                *seen.entry(who).or_insert(0) += 1;
+            }
+        }
+        let total: i32 = seen.values().sum();
+        assert!((18..=22).contains(&total) && seen.len() == 4, "{seen:?}");
+        assert!(seen.values().all(|n| (4..=6).contains(n)), "{seen:?}");
     }
 
     #[test]

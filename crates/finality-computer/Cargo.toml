@@ -11,7 +11,8 @@ description = "In-game computers: a shell and its programs as sandboxed WebAssem
 finality-vfs = { path = "../finality-vfs" }
 getrandom = "0.4"
 unicode-width = "0.2"
-vt100 = "0.18"
+# Without `std` it cuts endless escape sequences short instead of keeping them.
+vt100 = { version = "0.18", default-features = false }
 # Same major version and backend as horizon-mod-wasm.
 wasmtime = { version = "50", default-features = false, features = ["anyhow", "async", "cranelift", "runtime", "std", "parallel-compilation"] }
 

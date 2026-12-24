@@ -35,7 +35,7 @@ horizon.on("computer_close", function(player) ... end, "my_mod:computer")       
 from 0. Keys, text, pastes and scrolling in the window go straight to the computer; scripts do not see them.
 
 A mod can only declare its own blocks, and a new one needs a restart. The engine opens the computer on right-click,
-moves its disk with the item, and drops that item instead of the block's loot.
+moves its disk with the item, and drops that item instead of the block's loot. Pistons cannot move computers.
 
 ## Player scripts and safety
 
@@ -44,8 +44,11 @@ random numbers, and nothing else: no files, processes or network of the server, 
 scripts. The Luau in a computer is a separate one, compiled into the sandbox. Limits on memory, processes, disk and
 processor time are in the [crate's README](../../crates/finality-computer/README.md#limits).
 
+Only the server's operators decide which programs exist: players bring scripts, never WebAssembly.
+
 What remains: bugs in Wasmtime itself or in the calls we give programs (`src/process.rs`, `src/kernel.rs`), and time
-limits that are accounting rather than hard guarantees.
+limits that are accounting rather than hard guarantees. Placing, opening or breaking a computer can also wait for
+another computer's disk to be written, normally a few milliseconds.
 
 One player at a time: others are told who is using it until that player closes the window or goes
 more than 8 blocks away. Programs keep running without anyone at the computer, also in the

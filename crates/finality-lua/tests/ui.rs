@@ -245,6 +245,8 @@ fn a_computer_must_be_a_block_of_the_mod_itself() {
         local win = horizon.ui.window({ id = "demo:w", open = false })
         local fine = { window = win, cell = { 8, 16 }, inset = { 0, 0, 0, 0 } }
         horizon.computer("demo:pc", fine)
+        -- Reading the options may call back.
+        horizon.computer("demo:pd", setmetatable({}, { __index = function(_, k) horizon.ticks() return fine[k] end }))
         for block, options in {
             ["minecraft:stone"] = fine, ["other:pc"] = fine, ["pc"] = fine, ["demo:"] = fine,
             ["demo:a"] = {}, ["demo:b"] = { window = win, cell = { 0, 0 / 0 }, inset = { 0, 0, 0, 0 } },

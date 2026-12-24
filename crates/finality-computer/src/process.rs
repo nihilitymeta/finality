@@ -12,16 +12,17 @@ use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
+use std::time::Instant;
 use wasmtime::*;
 
 /// Instructions before the next process has its turn: about a third of a millisecond.
 const SLICE: u64 = 1_000_000;
 /// Room for an unwound call stack, in each process's own memory.
 const STACK_BYTES: i32 = 128 * 1024;
-/// Saved call stacks, for `longjmp`.
 /// Where the C stack ends: `stack-size` in build-programs.sh.
 const C_STACK_BYTES: i32 = 128 * 1024;
-const JUMP_BYTES: usize = 2 << 20;
+/// A process's saved call stacks, for `longjmp`. Forks share those they inherit.
+const JUMP_BYTES: usize = 1 << 20;
 /// Work for a process on the host, in units of roughly a microsecond, before others have a turn.
 const HOST_WORK: u32 = 1000;
 /// What a call that copies files counts as.
@@ -235,7 +236,11 @@ fn blocking(c: &mut Ctx, action: Action) -> Result<i32> {
             return Ok(-EINTR);
         }
         let m = memory(c)?;
-        if let Some(reply) = poll(&kernel, pid, action, m.data_mut(&mut *c))? {
+        let start = Instant::now();
+        let reply = poll(&kernel, pid, action, m.data_mut(&mut *c))?;
+        // Drawing can take far longer than its bytes suggest.
+        c.data_mut().work += start.elapsed().as_micros().min(u128::from(HOST_WORK)) as u32;
+        if let Some(reply) = reply {
             return Ok(reply);
         }
     }
@@ -585,7 +590,7 @@ pub struct Host {
 /// An unwound call stack: its bytes and the C stack pointer.
 #[derive(Clone)]
 struct Saved {
-    frames: Vec<u8>,
+    frames: Arc<[u8]>,
     sp: i32,
 }
 pub struct Wasm {
@@ -689,7 +694,7 @@ impl Wasm {
         let end = end.map_or(0, i32::from_le_bytes) as u32 as usize;
         let frames = data.get(at + 8..end);
         Ok(Saved {
-            frames: frames.ok_or_else(|| format_err!("damaged stack"))?.to_vec(),
+            frames: frames.ok_or_else(|| format_err!("damaged stack"))?.into(),
             sp: sp.get(&mut self.store).i32().unwrap_or(0),
         })
     }
