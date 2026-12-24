@@ -72,6 +72,15 @@ fn filename(id: VolumeId) -> String {
     format!("{id}.fvfs")
 }
 
+/// Makes new and renamed names in a directory durable. Windows cannot do that for a directory and
+/// needs no call for it: NTFS keeps names in its journal.
+fn sync_directory(dir: &Dir) -> io::Result<()> {
+    if cfg!(windows) {
+        return Ok(());
+    }
+    dir.open(".")?.sync_all()
+}
+
 /// A store inside a trusted world directory, held by an OS directory capability.
 pub struct VolumeStore {
     dir: Dir,
@@ -94,7 +103,7 @@ impl VolumeStore {
     /// Opens/creates the fixed store directory in a trusted world directory.
     /// The caller must ensure the world directory and its ownership are trusted.
     pub fn open(world: &Dir) -> Result<Self, Error> {
-        Self::open_with_sync(world, |world| world.open(".")?.sync_all())
+        Self::open_with_sync(world, sync_directory)
     }
 
     fn open_with_sync(
@@ -142,7 +151,7 @@ impl VolumeStore {
             Err(e) => return Err(e.into()),
         }
         // Resolve any prior uncertain directory-entry commit before access.
-        dir.open(".")?.sync_all()?;
+        sync_directory(&dir)?;
         Ok(Self {
             dir,
             _lock: lock,
@@ -179,7 +188,7 @@ impl VolumeStore {
         Ok(())
     }
     fn sync_dir(&self) -> Result<(), Error> {
-        self.dir.open(".")?.sync_all()?;
+        sync_directory(&self.dir)?;
         Ok(())
     }
     /// When a volume was last saved, and whether it holds anything. Does not read it.
@@ -279,7 +288,7 @@ mod tests {
         let mut called = false;
         let store = VolumeStore::open_with_sync(&world, |world| {
             called = true;
-            world.open(".")?.sync_all()
+            sync_directory(world)
         })
         .unwrap();
         assert!(called);

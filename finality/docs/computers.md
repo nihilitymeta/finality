@@ -10,8 +10,9 @@ its own as one with `horizon.computer`. Without such a mod nothing of this runs,
 | Blocks, items, players, `/recover` and the script API | `crates/finality-lua/src/computer.rs` |
 | Example mod | [`finality/examples/computer`](../examples/computer/README.md) |
 
-The programs are not in the repository. Run `crates/finality-computer/build-programs.sh` (Linux) before building the
-game; otherwise computers only say that their programs are missing. The release workflows do not do this yet.
+The programs are not in the repository. Released builds have them (`finality-programs.yml`). If you build the game
+yourself, run `crates/finality-computer/build-programs.sh` (Linux) first; otherwise computers only say that their
+programs are missing.
 
 ## Adding one to a mod
 

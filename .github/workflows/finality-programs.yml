@@ -1,0 +1,44 @@
+name: finality computer programs
+# Finality-owned (not an upstream file). Builds the in-game computers' shell, tools, Luau and Vim
+# (crates/finality-computer/build-programs.sh), which the game builds of finality-linux.yml and finality-windows.yml
+# embed. The result is WebAssembly, the same for every system, and is kept until its sources change.
+on:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  programs:
+    name: computer programs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: built
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .local/computer/out
+          key: finality-programs-${{ hashFiles('crates/finality-computer/build-programs.sh', 'crates/finality-computer/programs/**', 'crates/finality-computer/sys/**') }}
+      - name: Build
+        if: steps.built.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential autoconf automake libncurses-dev git curl
+          for i in 1 2 3; do crates/finality-computer/build-programs.sh && exit 0; sleep $((i * 20)); done
+          exit 1
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.built.outputs.cache-hit != 'true'
+        with:
+          path: .local/computer/out
+          key: ${{ steps.built.outputs.cache-primary-key }}
+      - name: Complete and unchanged
+        run: cd .local/computer/out && sha256sum -c manifest
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          # Not finality-*: the jobs that collect release files skip it.
+          name: computer-programs
+          path: .local/computer/out/*
+          if-no-files-found: error
+          retention-days: 3

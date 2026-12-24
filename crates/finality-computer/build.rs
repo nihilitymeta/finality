@@ -17,12 +17,18 @@ fn main() {
     let manifest = from.join("manifest");
     println!("cargo::rerun-if-changed={}", manifest.display());
     let listed = fs::read_to_string(&manifest).unwrap_or_default();
+    println!("cargo::rerun-if-env-changed=FINALITY_REQUIRE_PROGRAMS");
     let read = |name: &&str| {
         let listed = listed.lines().any(|l| l.ends_with(&format!("  {name}")));
         fs::read(from.join(name)).ok().filter(|_| listed)
     };
     let files: Option<Vec<_>> = FILES.iter().map(read).collect();
     if files.is_none() {
+        assert!(
+            env::var_os("FINALITY_REQUIRE_PROGRAMS").is_none(),
+            "no complete set of computer programs in {}",
+            from.display()
+        );
         println!(
             "cargo::warning=no computer programs: run crates/finality-computer/build-programs.sh"
         );

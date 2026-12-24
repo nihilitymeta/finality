@@ -13,7 +13,7 @@ Policy: **no workflow runs unless the owner asks for one.** Every workflow in `.
 - Upstream's scheduled and push-triggered automation (release launcher, Mojang republish, parity runs, runner watch, issue/PR housekeeping) failed or idled here and only produced failure emails.
 - **Newly added upstream workflows start enabled.** After each sync, disable any new workflow file: `gh api -X PUT repos/nihilitymeta/finality/actions/workflows/<id>/disable` (ids from `gh api repos/nihilitymeta/finality/actions/workflows`).
 - **To do a run when asked:** enable that one workflow (`.../enable`), run it (`gh workflow run` or the Actions tab; a disabled workflow cannot be dispatched), then disable it again.
-- **Finality's own workflows are the exception:** `finality-*.yml` (`finality-windows.yml`, `finality-linux.yml`) are owned by this repo, stay enabled, and run only by hand (`workflow_dispatch`); see [`docs/installing.md`](docs/installing.md).
+- **Finality's own workflows are the exception:** `finality-*.yml` (`finality-windows.yml`, `finality-linux.yml`) are owned by this repo, stay enabled, and run only by hand (`workflow_dispatch`; both call `finality-programs.yml`); see [`docs/installing.md`](docs/installing.md).
 - **Dependabot Updates** is a dynamic workflow driven by `.github/dependabot.yml` (monthly, `github-actions` ecosystem). It cannot be disabled through the workflows API; turn it off in the repo's Settings, Advanced Security, Dependabot version updates.
 
 ## Modified upstream files

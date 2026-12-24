@@ -203,7 +203,7 @@ impl VolumeStore {
             {
                 return Err(io::Error::other("injected directory sync failure"));
             }
-            self.dir.open(".")?.sync_all()?;
+            super::sync_directory(&self.dir)?;
             Ok(())
         })();
         match result {
