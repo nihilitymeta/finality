@@ -33,6 +33,18 @@ pub enum Turn {
     Idle(Option<u64>),
 }
 
+/// How many bytes at the end are a character's beginning only.
+fn unfinished(bytes: &[u8]) -> usize {
+    let tail = bytes.iter().rev().take(3);
+    let lead = tail.enumerate().find(|(_, b)| **b & 0xC0 != 0x80);
+    match lead {
+        Some((n, 0xC0..=0xDF)) if n < 1 => n + 1,
+        Some((n, 0xE0..=0xEF)) if n < 2 => n + 1,
+        Some((n, 0xF0..=0xF7)) => n + 1,
+        _ => 0,
+    }
+}
+
 /// One computer: a login shell and whatever it started. Belongs to one thread.
 pub struct Computer {
     host: Host,
@@ -43,6 +55,8 @@ pub struct Computer {
     root: i32,
     /// Counts steps since an unanswered Ctrl+C.
     ignoring: Option<u32>,
+    /// The shell could not start; tried again when someone types.
+    halted: bool,
 }
 
 /// The calls programs may make, prepared once per thread.
@@ -64,6 +78,7 @@ impl Computer {
             last: 1,
             root: 0,
             ignoring: None,
+            halted: false,
         };
         computer.boot()?;
         Ok(computer)
@@ -119,6 +134,7 @@ impl Computer {
 
     /// What a player does at the keyboard.
     pub fn input(&mut self, input: Input) {
+        self.halted = false;
         let signal = self.host.kernel.borrow().terminal.handle(input);
         if let Some(signal) = signal {
             self.interrupt(signal == Signal::Kill);
@@ -126,6 +142,7 @@ impl Computer {
     }
     /// Text a program reads as if typed, without the line editor. False if too much is waiting.
     pub fn feed(&mut self, text: &str) -> bool {
+        self.halted = false;
         self.host.kernel.borrow().terminal.feed(text)
     }
     pub fn resize(&mut self, rows: u16, cols: u16) {
@@ -157,9 +174,10 @@ impl Computer {
     pub fn interrupt(&mut self, force: bool) {
         let mut k = self.host.kernel.borrow();
         k.terminal.flush_input();
+        let login = k.login;
         let mut ended = Vec::new();
         for (&pid, entry) in k.table.iter_mut().filter(|(_, e)| e.status.is_none()) {
-            let root = pid == self.root;
+            let root = pid == self.root && login;
             match entry.on_interrupt {
                 Handling::Ignore => {}
                 Handling::Default if !root => ended.push(pid),
@@ -181,7 +199,9 @@ impl Computer {
     pub fn output(&mut self) -> String {
         let mut k = self.host.kernel.borrow();
         k.terminal.seen();
-        let bytes = std::mem::take(&mut k.output);
+        let mut bytes = std::mem::take(&mut k.output);
+        // The rest of a character may follow.
+        k.output = bytes.split_off(bytes.len() - unfinished(&bytes));
         String::from_utf8_lossy(&bytes).into_owned()
     }
     /// The disk, and a number that changes whenever it does.
@@ -192,17 +212,18 @@ impl Computer {
     pub fn changes(&self) -> u64 {
         self.host.kernel.borrow().changes
     }
-    /// Only the login shell is left, waiting for a line.
+    /// Only the login shell is left, waiting for a command. Its `read` asks for single bytes.
     pub fn at_rest(&self) -> bool {
         let k = self.host.kernel.borrow();
         let prompt = |p: &Process| match p {
-            Process::Ready(p) => matches!(p.waiting, Some(process::Action::Read(..))),
+            Process::Ready(p) => matches!(p.waiting, Some(process::Action::Read(_, _, 2..))),
             _ => false,
         };
         k.login
             && self.processes.len() == 1
             && self.processes.values().all(prompt)
             && !k.terminal.ready()
+            && !k.terminal.typing()
     }
     /// Live processes and the memory they hold, in bytes.
     pub fn usage(&self) -> (usize, usize) {
@@ -215,9 +236,15 @@ impl Computer {
     /// Give the processes slices in turn until `limit` has passed or all wait.
     pub fn run(&mut self, limit: Duration) -> Turn {
         let start = Instant::now();
+        if self.halted || !self.processes.contains_key(&self.root) && !self.restart() {
+            return Turn::Idle(None);
+        }
         // Processes in a row that had nothing to do.
         let mut waiting = 0;
         while waiting < self.processes.len() {
+            if self.host.kernel.borrow().terminal.type_on() {
+                waiting = 0;
+            }
             // The next one after the last, and round again.
             let next = self.processes.range(self.last + 1..).next();
             let next = next.or_else(|| self.processes.iter().next());
@@ -284,6 +311,7 @@ impl Computer {
             k.print("\n[shell restarted]\n");
         }
         if let Err(e) = self.boot() {
+            self.halted = true;
             self.host
                 .kernel
                 .borrow()

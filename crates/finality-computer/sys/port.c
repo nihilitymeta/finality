@@ -75,7 +75,10 @@ static const char *at(int dir, const char *path, char *out) {
     size_t n = 0;
     char *save;
     for (char *p = strtok_r(in, "/", &save); p; p = strtok_r(0, "/", &save)) {
-        if (!strcmp(p, ".")) continue;
+        if (!strcmp(p, ".")) {
+            if (n && !directory(out)) return 0;
+            continue;
+        }
         if (!strcmp(p, "..")) {
             /* What is left again must be there. */
             if (n && !directory(out)) return 0;
@@ -110,7 +113,13 @@ int openat(int dir, const char *p, int f, ...) {
 int open(const char *p, int f, ...) { return openat(AT_FDCWD, p, f); }
 int creat(const char *p, mode_t m) { return openat(AT_FDCWD, p, O_WRONLY | O_CREAT | O_TRUNC); }
 int close(int fd) { return ret(h_close(fd)); }
+#ifdef DASH
+int reading;
+#endif
 ssize_t read(int fd, void *b, size_t n) {
+#ifdef DASH
+    if (reading && n > 1) n = 1; /* how the host tells */
+#endif
     int r = intr(h_read(fd, b, (int)n));
 #ifdef DASH
     /* dash retries an interrupted read with interrupts deferred, and so would never act on Ctrl+C.

@@ -14,8 +14,11 @@ const COOKED: i32 = LINES | ECHOES | SIGNALS | NEWLINES;
 
 const SCROLLBACK: usize = 500;
 const HISTORY: usize = 200;
-const INPUT_BYTES: usize = 16 * 1024;
+const INPUT_BYTES: usize = 32 * 1024;
 const LINE_CHARS: usize = 4096;
+/// Lines of a paste entered at once, and how much may be left for later.
+const AT_ONCE: usize = 16;
+const TYPED_BYTES: usize = 32 * 1024;
 /// A program printing faster than the screen is shown waits.
 const UNSEEN_BYTES: usize = 32 * 1024;
 pub const MIN_SIZE: (u16, u16) = (4, 20);
@@ -78,6 +81,10 @@ pub struct Terminal {
     owner: Option<i32>,
     input: VecDeque<u8>,
     eof: bool,
+    /// Lines and keys for the line editor, while programs are behind.
+    typed: VecDeque<Input>,
+    /// The line did not fit and will not be entered.
+    too_long: bool,
     line: Vec<char>,
     /// Place in `line`.
     cursor: usize,
@@ -109,6 +116,8 @@ impl Terminal {
             owner: None,
             input: VecDeque::new(),
             eof: false,
+            typed: VecDeque::new(),
+            too_long: false,
             line: Vec::new(),
             cursor: 0,
             start: (0, 0),
@@ -133,6 +142,11 @@ impl Terminal {
     }
     /// Print even if the screen is behind.
     pub fn print(&mut self, data: &[u8]) {
+        let typing = !self.line.is_empty() && self.mode & ECHOES != 0;
+        if typing {
+            let (row, col) = (self.start.0 + 1, self.start.1 + 1);
+            self.show(format!("\x1b[{row};{col}H\x1b[J").as_bytes());
+        }
         if self.mode & NEWLINES == 0 {
             self.show(data);
         } else {
@@ -146,7 +160,7 @@ impl Terminal {
             }
         }
         // The line being typed moves below what was printed.
-        if !self.line.is_empty() && self.mode & ECHOES != 0 {
+        if typing {
             self.start = self.position();
             self.draw_line();
         }
@@ -191,6 +205,10 @@ impl Terminal {
             let typed: String = self.line.drain(..).collect();
             self.input.extend(typed.bytes());
             self.cursor = 0;
+            for input in std::mem::take(&mut self.typed) {
+                let bytes = self.encode(input);
+                self.input.extend(bytes);
+            }
         }
         self.mode = mode & COOKED;
         self.owner = Some(pid);
@@ -232,6 +250,8 @@ impl Terminal {
     pub fn flush_input(&mut self) {
         self.input.clear();
         self.line.clear();
+        self.typed.clear();
+        self.too_long = false;
         (self.cursor, self.back, self.eof) = (0, 0, false);
     }
     /// True if the size changed.
@@ -289,9 +309,49 @@ impl Terminal {
                 self.input.extend(bytes);
             }
         } else {
-            self.edit(input);
+            self.enqueue(input);
+            self.type_on();
         }
         None
+    }
+    fn enqueue(&mut self, input: Input) {
+        let size = |i: &Input| match i {
+            Input::Text(t) | Input::Paste(t) => t.len(),
+            Input::Key { .. } => 8,
+        };
+        let waiting: usize = self.typed.iter().map(size).sum();
+        if waiting + size(&input) > TYPED_BYTES {
+            self.print(b"\n[too much input waiting: the last was dropped]\n");
+            return;
+        }
+        match input {
+            Input::Text(text) | Input::Paste(text) => {
+                let text = text.replace("\r\n", "\n");
+                let lines = text.split_inclusive(['\n', '\r']);
+                self.typed.extend(lines.map(|l| Input::Text(l.into())));
+            }
+            key => self.typed.push_back(key),
+        }
+    }
+    /// Keys wait for the line editor.
+    pub fn typing(&self) -> bool {
+        !self.typed.is_empty()
+    }
+    /// Enter some of what waits, if programs keep up. True if there was something.
+    pub fn type_on(&mut self) -> bool {
+        let mut any = false;
+        for _ in 0..AT_ONCE {
+            // Room for the longest line.
+            if self.input.len() + 4 * LINE_CHARS >= INPUT_BYTES {
+                break;
+            }
+            let Some(input) = self.typed.pop_front() else {
+                break;
+            };
+            self.edit(input);
+            any = true;
+        }
+        any
     }
     /// The bytes a terminal sends for a key.
     fn encode(&self, input: Input) -> Vec<u8> {
@@ -372,13 +432,11 @@ impl Terminal {
     fn edit(&mut self, input: Input) {
         let (name, ctrl) = match input {
             Input::Text(text) | Input::Paste(text) => {
-                let mut rest = text.replace("\r\n", "\n");
-                while let Some(end) = rest.find(['\n', '\r']) {
-                    self.insert(&rest[..end]);
+                let line = text.trim_end_matches(['\n', '\r']);
+                self.insert(line);
+                if line.len() < text.len() {
                     self.enter();
-                    rest.drain(..=end);
                 }
-                self.insert(&rest);
                 return;
             }
             Input::Key { name, ctrl, .. } => (name, ctrl),
@@ -406,7 +464,9 @@ impl Terminal {
                 // Keep the prompt.
                 self.begin_line();
                 let row = self.start.0;
-                self.show(format!("\x1b[{}S\x1b[1;1H", row).as_bytes());
+                if row > 0 {
+                    self.show(format!("\x1b[{row}S").as_bytes());
+                }
                 self.start.0 = 0;
                 self.draw_line();
             }
@@ -437,12 +497,12 @@ impl Terminal {
     }
     fn insert(&mut self, text: &str) {
         let text = text.replace('\t', "  ");
-        let room = LINE_CHARS - self.line.len();
-        let new: Vec<char> = text
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(room)
-            .collect();
+        let new: Vec<char> = text.chars().filter(|c| !c.is_control()).collect();
+        if new.len() > LINE_CHARS - self.line.len() {
+            // Half a line could mean something else entirely.
+            self.too_long = true;
+            return;
+        }
         if new.is_empty() {
             return;
         }
@@ -485,6 +545,10 @@ impl Terminal {
         (self.cursor, self.back) = (0, 0);
         if self.mode & ECHOES != 0 {
             self.show(b"\r\n");
+        }
+        if std::mem::take(&mut self.too_long) {
+            self.show(b"[line too long: ignored]\r\n");
+            return;
         }
         if !line.trim().is_empty() && self.history.last() != Some(&line) {
             self.history.push(line.clone());
@@ -795,7 +859,7 @@ mod tests {
         typed(&mut t, "abc");
         t.write(b"\nnews\n");
         typed(&mut t, "d");
-        assert_eq!(text(&t), ["$ abc", "news", "abcd"]);
+        assert_eq!(text(&t), ["$", "news", "abcd"]);
     }
 
     #[test]

@@ -56,12 +56,16 @@ sed -E '/HAVE_(FACCESSAT|F_DUPFD|GETPWNAM|GETRLIMIT|KILLPG|MEMFD_CREATE|SIGSETMA
 printf '#define JOBS 0\n#define HAVE_WAIT3 1\n#define HAVE_FACCESSAT 1\n#define HAVE_KILLPG 1\n#define HAVE_F_DUPFD_CLOEXEC 1\n#define USE_TEE 0\n#define USE_MEMFD_CREATE 0\n' >> config.h
 [ "$(git -C dash rev-parse HEAD)" = "$DASH_COMMIT" ] || { echo "$WORK/dash is not at $DASH_COMMIT: remove it and run this again" >&2; exit 1; }
 cd dash/src
-# Our one change: Ctrl+C spares background jobs. dash expects job control to see to that.
+# Two changes. Ctrl+C spares background jobs. dash expects job control to see to that.
 sed -i 's/if (!oldlvl \&\& iflag) {/if (!oldlvl \&\& iflag \&\& mode != FORK_BG) {/' jobs.c
 grep -q 'iflag && mode != FORK_BG' jobs.c
+# And the computer can tell a prompt from the `read` command, which is a program at work.
+sed -i 's/^\tpushstdin();$/\tpushstdin(); reading = isatty(0);/; s/^\tpopfile();$/\tpopfile(); reading = 0;/' miscbltin.c
+sed -i 's/^\t\tn = parsecmd(inter);/\t\treading = 0; n = parsecmd(inter);/' main.c
+grep -q 'reading = isatty' miscbltin.c; grep -q 'reading = 0; n = parsecmd' main.c
 port dash -DDASH
 src=$(ls alias.c arith_yacc.c arith_yylex.c builtins.c cd.c error.c eval.c exec.c expand.c histedit.c init.c input.c jobs.c mail.c main.c memalloc.c miscbltin.c mystring.c nodes.c options.c output.c parser.c redir.c show.c syntax.c system.c trap.c var.c bltin/printf.c bltin/test.c bltin/times.c)
-$CC -std=gnu11 -DSHELL -DBSD=1 -I"$WORK" -I. -include "$WORK/config.h" \
+$CC -std=gnu11 -DSHELL -DBSD=1 -I"$WORK" -I. -include "$WORK/config.h" -include "$here/programs/dash-port.h" \
     $src "$here/programs/dash-signames.c" "$here/programs/dash-extra.c" "$WORK/port-dash.o" \
     $LINK -Wl,--export=intpending -o "$WORK/dash.raw.wasm"
 finish dash

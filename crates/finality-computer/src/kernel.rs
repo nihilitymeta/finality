@@ -20,6 +20,7 @@ pub const EISDIR: i32 = 31;
 pub const EMFILE: i32 = 33;
 pub const ENOENT: i32 = 44;
 pub const ENOEXEC: i32 = 45;
+pub const ENOSPC: i32 = 51;
 pub const ENOTDIR: i32 = 54;
 pub const ENOTEMPTY: i32 = 55;
 pub const EPIPE: i32 = 64;
@@ -49,11 +50,15 @@ impl<T> Locked<T> {
     }
 }
 
-pub struct Open {
+/// A file that programs have open, one for all of them.
+struct Node {
     /// Follows the file when it is renamed.
     path: String,
     /// The contents, once the file was deleted or replaced.
     gone: Option<Vec<u8>>,
+}
+pub struct Open {
+    node: Arc<Locked<Node>>,
     offset: usize,
     flags: i32,
 }
@@ -74,7 +79,7 @@ pub struct Pipe {
 pub enum Desc {
     Terminal,
     Null,
-    /// A file or directory, by path: files have no identity of their own.
+    /// A file or directory.
     File(Locked<Open>),
     PipeRead(Arc<Locked<Pipe>>),
     PipeWrite(Arc<Locked<Pipe>>),
@@ -120,6 +125,7 @@ pub struct Kernel {
     /// What programs printed since it was last taken.
     pub output: Vec<u8>,
     pub table: BTreeMap<i32, Entry>,
+    nodes: Vec<Weak<Locked<Node>>>,
     /// Processes ended by others, with the signal.
     pub killed: BTreeMap<i32, i32>,
     /// The login shell is still dash, not a program it was replaced with.
@@ -128,13 +134,25 @@ pub struct Kernel {
 }
 
 impl Kernel {
-    pub fn new(fs: Filesystem) -> Self {
+    pub fn new(mut fs: Filesystem) -> Self {
+        // Files from before these directories became the computer's own.
+        let mut changes = 0;
+        for own in ["/usr", "/bin", "/dev"] {
+            let names = fs.list("/").unwrap_or_default();
+            let taken = |path: &str| names.iter().any(|n| *n == path[1..]);
+            let mut to = (0..100).map(|n| format!("{own}.old{n}"));
+            let to = to.find(|to| !taken(to));
+            if taken(own) && to.is_some_and(|to| fs.rename(own, &to).is_ok()) {
+                changes += 1;
+            }
+        }
         Self {
             fs,
-            changes: 0,
+            changes,
             terminal: Terminal::new(),
             output: Vec::new(),
             table: BTreeMap::new(),
+            nodes: Vec::new(),
             killed: BTreeMap::new(),
             login: true,
             started: Instant::now(),
@@ -180,53 +198,55 @@ impl Kernel {
             None => self.fs.read(path).map_err(errno),
         }
     }
-    fn data<'a>(&'a self, open: &'a Open) -> Result<&'a [u8], i32> {
-        match &open.gone {
+    fn data<'a>(&'a self, node: &'a Node) -> Result<&'a [u8], i32> {
+        match &node.gone {
             Some(data) => Ok(data),
-            None => self.contents(&open.path),
+            None => self.contents(&node.path),
         }
     }
-    fn store(&mut self, open: &mut Open, data: Vec<u8>) -> i32 {
+    fn store(&mut self, node: &Locked<Node>, data: Vec<u8>) -> i32 {
         if data.len() > finality_vfs::MAX_FILE_BYTES {
             return -EFBIG;
         }
-        if open.gone.is_some() {
-            open.gone = Some(data);
+        let gone = node.borrow().gone.as_ref().map(Vec::len);
+        if let Some(old) = gone {
+            if self.kept() - old + data.len() > MAX_GONE {
+                return -ENOSPC;
+            }
+            node.borrow().gone = Some(data);
             return 0;
         }
-        let result = self.fs.write(&open.path, &data);
+        let path = node.borrow().path.clone();
+        let result = self.fs.write(&path, &data);
         self.changed(result)
     }
-    /// Every open file once, however many descriptors share it.
-    fn open_files(&self) -> Vec<Arc<Desc>> {
-        let all = self.table.values().flat_map(|e| e.fds.values());
-        let mut files: Vec<Arc<Desc>> = all
-            .filter(|fd| matches!(*fd.desc, Desc::File(_)))
-            .map(|fd| fd.desc.clone())
-            .collect();
-        files.sort_by_key(|d| Arc::as_ptr(d).addr());
-        files.dedup_by(|a, b| Arc::ptr_eq(a, b));
-        files
+    fn nodes(&self) -> impl Iterator<Item = Arc<Locked<Node>>> {
+        self.nodes.iter().filter_map(Weak::upgrade)
     }
-    /// The file at `path` is about to go: programs that have it open keep its contents.
-    fn detach(&self, path: &str) {
-        let files = self.open_files();
-        let opens = || {
-            files.iter().filter_map(|d| match &**d {
-                Desc::File(open) => Some(open.borrow()),
-                _ => None,
-            })
-        };
-        let mut kept: usize = opens().filter_map(|o| o.gone.as_ref().map(Vec::len)).sum();
-        for mut open in opens().filter(|o| o.gone.is_none() && o.path == path) {
-            let data = self.contents(path).unwrap_or_default();
-            kept += data.len();
-            open.gone = Some(if kept <= MAX_GONE {
-                data.to_vec()
-            } else {
-                Vec::new()
-            });
+    /// The open file at `path`.
+    fn node(&self, path: &str) -> Option<Arc<Locked<Node>>> {
+        self.nodes().find(|n| {
+            let n = n.borrow();
+            n.gone.is_none() && n.path == path
+        })
+    }
+    /// Bytes of deleted files that are still open.
+    fn kept(&self) -> usize {
+        let sizes = self
+            .nodes()
+            .map(|n| n.borrow().gone.as_ref().map_or(0, Vec::len));
+        sizes.sum()
+    }
+    /// The file at `path` is about to go: programs that have it open keep its contents. Fails,
+    /// changing nothing, if that is too much.
+    fn detach(&self, path: &str) -> Result<(), i32> {
+        if let (Some(node), Ok(data)) = (self.node(path), self.contents(path)) {
+            if self.kept() + data.len() > MAX_GONE {
+                return Err(ENOSPC);
+            }
+            node.borrow().gone = Some(data.to_vec());
         }
+        Ok(())
     }
     /// The start of a script, to look for `#!`.
     pub fn script(&self, path: &str) -> Result<&[u8], i32> {
@@ -257,7 +277,7 @@ impl Kernel {
                 if !open.reads() {
                     return Some(-EBADF);
                 }
-                let n = match self.data(&open) {
+                let n = match self.data(&open.node.borrow()) {
                     Ok(data) => {
                         let rest = data.get(open.offset..).unwrap_or(&[]);
                         let n = rest.len().min(max);
@@ -301,7 +321,7 @@ impl Kernel {
                 if !open.writes() {
                     return Some(-EBADF);
                 }
-                let mut file = match self.data(&open) {
+                let mut file = match self.data(&open.node.borrow()) {
                     Ok(file) => file.to_vec(),
                     Err(e) => return Some(-e),
                 };
@@ -314,7 +334,7 @@ impl Kernel {
                 }
                 file.resize(file.len().max(end), 0);
                 file[open.offset..end].copy_from_slice(data);
-                let result = self.store(&mut open, file);
+                let result = self.store(&open.node, file);
                 if result < 0 {
                     return Some(result);
                 }
@@ -371,9 +391,10 @@ impl Kernel {
         match &*self.desc(pid, fd).ok_or(EBADF)? {
             Desc::File(open) => {
                 let open = open.borrow();
-                match &open.gone {
+                let node = open.node.borrow();
+                match &node.gone {
                     Some(data) => Ok((0o100755, data.len() as i32)),
-                    None => self.stat(&open.path),
+                    None => self.stat(&node.path),
                 }
             }
             Desc::Terminal => Ok((0o020620, 0)),
@@ -450,9 +471,15 @@ impl Kernel {
                         return result;
                     }
                 }
+                let node = self.node(path).unwrap_or_else(|| {
+                    let path = path.into();
+                    let node = Arc::new(Locked::new(Node { path, gone: None }));
+                    self.nodes.retain(|n| n.strong_count() > 0);
+                    self.nodes.push(Arc::downgrade(&node));
+                    node
+                });
                 Desc::File(Locked::new(Open {
-                    path: path.into(),
-                    gone: None,
+                    node,
                     offset: 0,
                     flags,
                 }))
@@ -530,7 +557,7 @@ impl Kernel {
         let base = match whence {
             0 => 0,
             1 => open.offset,
-            2 => self.data(&open).map_or(0, <[u8]>::len),
+            2 => self.data(&open.node.borrow()).map_or(0, <[u8]>::len),
             _ => return -EINVAL,
         };
         match i32::try_from(base).ok().and_then(|b| b.checked_add(offset)) {
@@ -548,25 +575,29 @@ impl Kernel {
         let (Desc::File(open), Ok(len)) = (&*desc, usize::try_from(len)) else {
             return -EINVAL;
         };
-        let mut open = open.borrow();
+        let open = open.borrow();
         if !open.writes() {
             return -EINVAL;
         }
         if len > finality_vfs::MAX_FILE_BYTES {
             return -EFBIG;
         }
-        let mut data = match self.data(&open) {
+        let mut data = match self.data(&open.node.borrow()) {
             Ok(data) => data.to_vec(),
             Err(e) => return -e,
         };
         data.resize(len, 0);
-        self.store(&mut open, data)
+        self.store(&open.node, data)
     }
     pub fn path_of(&self, pid: i32, fd: i32) -> Result<String, i32> {
-        match &*self.desc(pid, fd).ok_or(EBADF)? {
-            Desc::File(open) if open.borrow().gone.is_none() => Ok(open.borrow().path.clone()),
-            _ => Err(ENOTDIR),
+        if let Desc::File(open) = &*self.desc(pid, fd).ok_or(EBADF)? {
+            let open = open.borrow();
+            let node = open.node.borrow();
+            if node.gone.is_none() {
+                return Ok(node.path.clone());
+            }
         }
+        Err(ENOTDIR)
     }
     pub fn mkdir(&mut self, path: &str) -> i32 {
         if self.stat(path).is_ok() {
@@ -585,7 +616,9 @@ impl Kernel {
         let result = if directory {
             self.fs.rmdir(path)
         } else {
-            self.detach(path);
+            if let Err(e) = self.detach(path) {
+                return -e;
+            }
             self.fs.remove(path)
         };
         self.changed(result)
@@ -604,18 +637,16 @@ impl Kernel {
         let mut next = self.fs.clone();
         let result = next.rename(from, to);
         if result.is_ok() {
-            self.detach(to);
+            if let Err(e) = self.detach(to) {
+                return -e;
+            }
             self.fs = next;
-            for desc in self.open_files() {
-                if let Desc::File(open) = &*desc {
-                    let mut open = open.borrow();
-                    let rest = open.path.strip_prefix(from);
-                    let rest = rest.filter(|r| r.is_empty() || r.starts_with('/'));
-                    if open.gone.is_none()
-                        && let Some(rest) = rest
-                    {
-                        open.path = format!("{to}{rest}");
-                    }
+            for node in self.nodes() {
+                let mut node = node.borrow();
+                let rest = node.path.strip_prefix(from);
+                let rest = rest.filter(|r| r.is_empty() || r.starts_with('/'));
+                if let Some(rest) = rest.filter(|_| node.gone.is_none()) {
+                    node.path = format!("{to}{rest}");
                 }
             }
         }
@@ -782,5 +813,35 @@ mod tests {
         assert_eq!(out, b"new");
         assert_eq!(k.rename("/nope", "/e"), -ENOENT);
         assert_eq!(k.rename("/e", "/usr/x"), -EACCES);
+    }
+
+    #[test]
+    fn everyone_sees_the_same_deleted_file() {
+        let mut k = kernel(1);
+        let w = k.open(1, "/note", 0x401);
+        assert_eq!(k.unlink("/note", false), 0);
+        assert_eq!(k.write(1, w, b" new"), Some(4));
+        let mut out = Vec::new();
+        k.read(1, 0, 20, &mut out);
+        assert_eq!(out, b"kept new");
+        // Only so much is kept, and nothing is lost quietly.
+        let big = vec![1; finality_vfs::MAX_FILE_BYTES];
+        let last = (0..20).find(|_| {
+            k.fs.write("/big", &big).unwrap();
+            assert!(k.open(1, "/big", 0) > 0);
+            k.unlink("/big", false) != 0
+        });
+        assert_eq!(last, Some(15));
+        assert_eq!(k.fs.read("/big"), Ok(&big[..]));
+    }
+
+    #[test]
+    fn files_in_the_way_of_the_system_are_moved() {
+        let mut fs = Filesystem::new();
+        fs.mkdir("/usr").unwrap();
+        fs.write("/usr/note", b"mine").unwrap();
+        let k = Kernel::new(fs);
+        assert_eq!(k.fs.read("/usr.old0/note"), Ok(&b"mine"[..]));
+        assert_eq!(k.changes, 1);
     }
 }

@@ -1,6 +1,8 @@
 " /usr/share/vim/vimrc of the computer. Your own settings go in ~/.vimrc.
 set nocompatible backspace=indent,eol,start ruler showcmd wildmenu incsearch hlsearch
-set noswapfile nobackup nowritebackup viminfo= history=200 nomodeline
+" The old file stays until the new one is complete: files and disks have limits.
+set writebackup backupcopy=no backupdir=.
+set noswapfile nobackup viminfo= history=200 nomodeline
 set ttimeout ttimeoutlen=30 lazyredraw display=truncate scrolloff=1 mouse=
 set expandtab shiftwidth=2 softtabstop=2 autoindent
 set t_RV= t_u7= t_RF= t_RB= background=dark shortmess+=I

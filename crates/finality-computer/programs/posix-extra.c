@@ -118,7 +118,8 @@ FILE *popen(const char *cmd, const char *mode) {
     }
     close(p[!out]);
     pipes[i].pid = pid;
-    return pipes[i].f = fdopen(p[out], mode);
+    if (!(pipes[i].f = fdopen(p[out], mode))) { close(p[out]); waitpid(pid, 0, 0); }
+    return pipes[i].f;
 }
 int pclose(FILE *f) {
     int s = -1;

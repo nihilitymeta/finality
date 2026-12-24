@@ -2,9 +2,11 @@
 //! between its computers, and no computer gets more than its share of time.
 use crate::{Computer, Input, Screen, Turn, prepare, programs};
 use finality_vfs::Filesystem;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
+use std::sync::mpsc::{
+    Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError, channel, sync_channel,
+};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -27,6 +29,8 @@ const LAST_TRIES: u32 = 3;
 const COMMANDS: usize = 1024;
 /// Commands before the computers have a turn.
 const AT_ONCE: usize = 64;
+/// The same in time.
+const COMMANDS_TIME: Duration = Duration::from_millis(4);
 const CLOSE_LIMIT: Duration = Duration::from_secs(3);
 const OUTPUT_BYTES: usize = 64 * 1024;
 
@@ -35,6 +39,7 @@ enum Command {
     Input(u64, Input),
     Resize(u64, u16, u16),
     Scroll(u64, i32),
+    Print(u64, String),
     Close(u64, Sender<Result<(), String>>),
 }
 /// What changed at a computer since it was last asked.
@@ -49,6 +54,8 @@ pub struct Event {
     pub working: bool,
     /// It could not start or broke down, and is off.
     pub off: bool,
+    /// It broke down with unsaved changes, perhaps.
+    lost: bool,
 }
 /// The latest news of each computer: bounded, however slowly it is collected.
 #[derive(Default)]
@@ -66,6 +73,7 @@ impl News {
         known.computer = event.computer;
         known.working = event.working;
         known.off |= event.off;
+        known.lost |= event.lost;
         if event.screen.is_some() {
             known.screen = event.screen;
         }
@@ -87,6 +95,10 @@ pub struct Computers {
     threads: Vec<Thread>,
     /// Which thread runs a computer.
     places: HashMap<u64, usize>,
+    /// Broke down, until they are closed.
+    lost: HashSet<u64>,
+    /// Could not be told to close yet, and where they are.
+    unclosed: Vec<(u64, usize)>,
     news: Arc<News>,
 }
 impl Computers {
@@ -98,6 +110,8 @@ impl Computers {
         Ok(Self {
             threads: threads.collect::<Result<_, _>>()?,
             places: HashMap::new(),
+            lost: HashSet::new(),
+            unclosed: Vec::new(),
             news,
         })
     }
@@ -126,23 +140,41 @@ impl Computers {
     pub fn scroll(&self, computer: u64, by: i32) -> bool {
         self.send(computer, Command::Scroll(computer, by))
     }
+    /// Show a message on the computer's screen.
+    pub fn print(&self, computer: u64, text: &str) -> bool {
+        self.send(computer, Command::Print(computer, text.into()))
+    }
     /// End the computer's programs, save its disk and turn it off. Waits for that; an error says
     /// why the last changes are not saved.
     pub fn close(&mut self, computer: u64) -> Result<(), String> {
+        if self.lost.remove(&computer) {
+            return Err(BROKEN.into());
+        }
         let Some(place) = self.places.remove(&computer) else {
             return Ok(());
         };
+        let deadline = Instant::now() + CLOSE_LIMIT;
         let (done, wait) = channel();
-        let command = Command::Close(computer, done);
+        let mut command = Command::Close(computer, done);
         let gone = || Err("its thread stopped".to_owned());
+        let late = || Err("it did not answer in time".to_owned());
         // Must arrive even if much is waiting.
-        if self.threads[place].commands.send(command).is_err() {
-            return gone();
+        loop {
+            match self.threads[place].commands.try_send(command) {
+                Ok(()) => break,
+                Err(TrySendError::Disconnected(_)) => return gone(),
+                Err(TrySendError::Full(_)) if Instant::now() >= deadline => {
+                    self.unclosed.push((computer, place));
+                    return late();
+                }
+                Err(TrySendError::Full(back)) => command = back,
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
-        match wait.recv_timeout(CLOSE_LIMIT) {
+        match wait.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(result) => result,
             Err(RecvTimeoutError::Disconnected) => gone(),
-            Err(RecvTimeoutError::Timeout) => Err("it did not answer in time".into()),
+            Err(RecvTimeoutError::Timeout) => late(),
         }
     }
     /// What changed since the last call.
@@ -159,9 +191,16 @@ impl Computers {
                 }
             }
         }
+        self.unclosed.retain(|&(computer, place)| {
+            let command = Command::Close(computer, channel().0);
+            let sent = self.threads[place].commands.try_send(command);
+            matches!(sent, Err(TrySendError::Full(_)))
+        });
         let events = std::mem::take(&mut *self.news.lock());
-        for (id, _) in events.iter().filter(|(_, e)| e.off) {
-            self.places.remove(id);
+        for (id, event) in events.iter().filter(|(_, e)| e.off) {
+            if self.places.remove(id).is_some() && event.lost {
+                self.lost.insert(*id);
+            }
         }
         events.into_values().collect()
     }
@@ -184,6 +223,7 @@ fn thread(news: Arc<News>) -> std::io::Result<Thread> {
         .spawn(move || serve(&rx, &news))?;
     Ok(Thread { commands, handle })
 }
+const BROKEN: &str = "it broke down; its files are as last saved";
 fn crashed(computer: u64) -> Event {
     let text = "[the computer broke down; files are as last saved]";
     Event {
@@ -191,6 +231,7 @@ fn crashed(computer: u64) -> Event {
         screen: Some(Screen::message(text)),
         output: text.into(),
         off: true,
+        lost: true,
         ..Event::default()
     }
 }
@@ -286,6 +327,12 @@ impl Running {
         }
         result
     }
+    /// Do something at the expense of the computer's time.
+    fn charged(&mut self, work: impl FnOnce(&mut Self)) {
+        let start = Instant::now();
+        work(self);
+        self.credit -= start.elapsed().as_secs_f64();
+    }
     fn turn(&mut self) {
         let start = Instant::now();
         if self.credit > 0.0 && self.due(start) == Some(Duration::ZERO) {
@@ -323,7 +370,7 @@ impl Running {
             screen,
             output,
             working: self.working,
-            off: false,
+            ..Event::default()
         });
     }
 }
@@ -367,18 +414,22 @@ fn serve(commands: &Receiver<Command>, news: &News) {
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => break,
         };
-        for command in first.into_iter().chain(commands.try_iter()).take(AT_ONCE) {
+        let batch = first.into_iter().chain(commands.try_iter());
+        let begin = Instant::now();
+        for command in batch.take(AT_ONCE) {
             let (id, act): (u64, Box<dyn FnOnce(&mut Computer)>) = match command {
                 Command::Input(id, input) => (id, Box::new(|c| c.input(input))),
                 Command::Resize(id, rows, cols) => (id, Box::new(move |c| c.resize(rows, cols))),
                 Command::Scroll(id, by) => (id, Box::new(move |c| c.scroll(by))),
+                Command::Print(id, text) => (id, Box::new(move |c| c.print(&text))),
                 Command::Close(id, done) => {
                     let closing = running.remove(&id).map(|r| {
                         let result = catch_unwind(AssertUnwindSafe(|| r.close()));
                         result.unwrap_or_else(|_| Err("it broke down".into()))
                     });
-                    news.lock().remove(&id);
-                    let _ = done.send(closing.unwrap_or(Ok(())));
+                    let lost = news.lock().remove(&id).is_some_and(|e| e.lost);
+                    let closed = if lost { Err(BROKEN.into()) } else { Ok(()) };
+                    let _ = done.send(closing.unwrap_or(closed));
                     continue;
                 }
                 Command::Open(id, disk, save) => {
@@ -397,14 +448,17 @@ fn serve(commands: &Receiver<Command>, news: &News) {
                 }
             };
             guarded(&mut running, id, news, |r| {
-                act(&mut r.computer);
+                r.charged(|r| act(&mut r.computer));
                 r.turn = Turn::Busy;
             });
+            if begin.elapsed() >= COMMANDS_TIME {
+                break;
+            }
         }
         for id in running.keys().copied().collect::<Vec<_>>() {
             guarded(&mut running, id, news, |r| {
                 r.turn();
-                r.report(id, news);
+                r.charged(|r| r.report(id, news));
             });
         }
     }

@@ -73,6 +73,7 @@ struct World {
 }
 static WORLD: Mutex<Option<World>> = Mutex::new(None);
 static ITEM: OnceLock<ItemKey> = OnceLock::new();
+static BLOCK_KEY: OnceLock<mod_api::BlockKey> = OnceLock::new();
 
 fn world() -> MutexGuard<'static, Option<World>> {
     WORLD.lock().unwrap_or_else(|e| e.into_inner())
@@ -119,7 +120,10 @@ impl World {
         if known.is_some_and(|m| m.owner == owner && !m.off) {
             return Ok(());
         }
-        self.machines.remove(&id);
+        if known.is_some() {
+            // Broken down, or its volume has moved.
+            self.shut_down(id);
+        }
         let saved = self
             .store
             .load_owned(id, owner)
@@ -159,14 +163,17 @@ impl World {
         Ok(())
     }
 
-    /// End its programs, save its disk and send its user away. Waits for the disk.
-    fn power_off(&mut self, id: VolumeId) {
+    /// End its programs and save its disk. Waits for the disk.
+    fn shut_down(&mut self, id: VolumeId) {
         if let (Some(machine), Some(shells)) = (self.machines.remove(&id), &mut self.shells)
             && let Err(e) = shells.close(machine.number)
         {
-            // Its thread cannot save any more either, once the volume belongs elsewhere.
-            log::error!("[dev computer] volume {id}: the last changes are lost: {e}");
+            log::error!("[dev computer] volume {id}: the last changes may be lost: {e}");
         }
+    }
+    /// The same, and send its user away.
+    fn power_off(&mut self, id: VolumeId) {
+        self.shut_down(id);
         let closing = &mut self.closing;
         self.sessions.retain(|uuid, session| {
             let keep = session.id != id;
@@ -261,6 +268,7 @@ impl World {
             "canvas_paste" if text("text").len() <= PASTE_BYTES => {
                 shells.input(number, Input::Paste(text("text").into()))
             }
+            "canvas_paste" => shells.print(number, "\n[not pasted: more than 16 KiB]\n"),
             "canvas_key" if flag("pressed") && text("key").len() <= 16 => {
                 let key = Input::Key {
                     name: text("key").into(),
@@ -567,7 +575,13 @@ impl ItemPart for Computer {
                 let _ = stack.apply_components(components.as_nbt());
             }
             let [x, y, z] = event.pos.map(|v| f64::from(v) + 0.5);
-            let _ = level.spawn_item(host, x, y + 0.75, z, stack, 10);
+            let spawned = level.spawn_item(host, x, y + 0.75, z, stack, 10);
+            if !matches!(spawned, Ok(Some(_))) {
+                log::error!(
+                    "[dev computer] {:?}: the item could not be handed back",
+                    event.pos
+                );
+            }
         }
         if let Some(placer) = event.placer {
             let _ = placer.action_bar(host, mod_api::Text::literal(e));
@@ -597,11 +611,29 @@ pub(crate) fn drops(level: &dyn LevelHost, event: &mut BlockDropsEvent<'_>) {
         .push(ItemDrop::new(stack, [x, y, z], [0.0, 0.1, 0.0], 10));
 }
 
+/// On the client: the computer takes the click, whatever the player holds.
+pub(crate) fn predict_use(
+    host: mod_api::HostSide<'_>,
+    event: &mut mod_api::UseItemOnBlockEvent<'_>,
+) -> mod_api::Flow {
+    if let mod_api::HostSide::Client(host) = host
+        && event.phase == mod_api::UsePhase::Block
+        && event.click.hand == mod_api::Hand::Main
+        && let Some(level) = host.level(host.dimension())
+        && let Some(block) = level.block(host, event.click.pos)
+        && Some(block) == BLOCK_KEY.get().copied()
+    {
+        *event.cancellation_result = InteractionResult::Success;
+        return mod_api::Flow::Cancel;
+    }
+    mod_api::Flow::Continue
+}
 pub(crate) fn register(r: &mut dyn Registrar) {
     let item = r.item_key(BLOCK);
     let _ = ITEM.set(item);
     r.item_part(item, Computer);
     let block = r.block_key(BLOCK);
+    let _ = BLOCK_KEY.set(block);
     r.block_part(block, Computer);
 }
 pub(crate) fn blocks(event: &mut BlocksEvent<'_>) {

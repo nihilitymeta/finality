@@ -590,6 +590,7 @@ fn a_breakdown_stays_with_its_computer() {
         }
     }
     assert!(off && !host.input(1, Input::Text(String::new())));
+    assert!(host.close(1).is_err() && host.close(1).is_ok());
     host.input(2, Input::Text("echo fine\n".into()));
     while !out.contains("fine") && start.elapsed() < LONG {
         for e in host.wait(Duration::from_millis(50)) {
@@ -625,4 +626,81 @@ fn slices_are_short_whatever_a_program_does() {
         eprintln!("longest turn {worst:?}: {busy:.70}");
         assert!(worst < Duration::from_millis(60), "{busy}: {worst:?}");
     }
+}
+
+/// Found in the second review.
+#[test]
+fn files_and_the_screen_survive_mishaps() {
+    programs_or_skip!();
+    let mut s = Session::new();
+    s.check(&[
+        (
+            "echo kept > f; echo new > f/. ; cat f",
+            "sh: 1: cannot create f/.: Directory nonexistent\nkept\n",
+        ),
+        (
+            "echo old > a; exec 3<a 4>>a; rm a; echo new >&4; cat <&3",
+            "old\nnew\n",
+        ),
+        ("printf '\\303'; sleep 0.1; printf '\\251\\n'", "é\n"),
+    ]);
+    // A program waits for an answer: not the prompt.
+    s.0.feed("read name; echo $name > answer\n");
+    s.for_a_while(Duration::from_millis(100));
+    assert!(!s.0.at_rest());
+    s.sh("me");
+    assert!(s.0.at_rest());
+    // Nothing of a line that is too long is run.
+    let line = format!("echo ok > {}note\necho after\n", " ".repeat(4085));
+    s.0.input(Input::Paste(line));
+    assert_eq!(s.settle(), "after\n$ ");
+    assert!(s.0.disk().0.read("/n").is_err());
+    // A long paste is typed bit by bit, all of it.
+    let paste = (0..1400).map(|n| format!("echo {n}\n")).collect::<String>();
+    let start = Instant::now();
+    s.0.input(Input::Paste(paste));
+    assert!(
+        start.elapsed() < Duration::from_millis(10),
+        "{:?}",
+        start.elapsed()
+    );
+    assert!(!s.0.at_rest());
+    let out = s.settle();
+    assert_eq!(out.matches("\n$ ").count(), 1400);
+    assert!(out.ends_with("1398\n$ 1399\n$ "));
+    // Clearing the first row keeps the prompt.
+    let mut s = Session::new();
+    s.0.input(ctrl("L"));
+    assert_eq!(screen(&mut s)[0], "$");
+    s.0.input(Input::Text("draft".into()));
+    s.0.print("notice\n");
+    assert_eq!(screen(&mut s)[..2], ["$ notice", "draft"]);
+}
+
+#[test]
+fn vim_keeps_the_old_file_until_the_new_one_is_written() {
+    programs_or_skip!();
+    let mut s = Session::new();
+    s.sh("echo original > note");
+    s.0.input(Input::Text("exec vim note\n".into()));
+    s.for_a_while(Duration::from_millis(1500));
+    assert!(screen(&mut s)[0].starts_with("original"));
+    let big = ":call append(0, repeat(['1234567890'], 6600))\n:w\n";
+    s.0.input(Input::Text(big.into()));
+    s.for_a_while(Duration::from_millis(1000));
+    let (disk, _) = s.0.disk();
+    assert_eq!(disk.read("/note"), Ok(&b"original\n"[..]));
+    assert_eq!(disk.list("/").unwrap(), ["note"]);
+    // A write that fits, and force-ending what replaced the shell.
+    s.0.input(Input::Text("\n:1,6600d\n:s/$/ more/\n:w\n".into()));
+    s.for_a_while(Duration::from_millis(500));
+    assert_eq!(s.0.disk().0.read("/note"), Ok(&b"original more\n"[..]));
+    s.0.input(Input::Key {
+        name: "C".into(),
+        ctrl: true,
+        shift: false,
+        alt: true,
+    });
+    assert!(s.settle().ends_with("[shell restarted]\n$ "));
+    assert!(s.0.at_rest());
 }

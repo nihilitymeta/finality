@@ -68,9 +68,13 @@ of a server. The host's own bookkeeping comes on top of these.
 - Ctrl+C ends the current command and spares background jobs (`command &`). A program may handle
   Ctrl+C itself, as Vim does; Ctrl+Alt+C ends it regardless. `kill -9 -1` ends everything but the
   shell. A login shell that ignores Ctrl+C is replaced after a while.
+- Vim replaces a file only once the new version is written, so a full disk does not cost the old one.
+- Deleted files that programs still have open are kept, up to 1 MiB; beyond that deleting fails.
+- A pasted line of more than 4096 characters is ignored as a whole, as is a paste over 16 KiB.
 - A failed save is shown on the screen and tried again. If it still fails when the computer turns
   off, the changes since the last save are lost, and the server's log says so.
-- dash has one patch, in `build-programs.sh`, for sparing background jobs.
+- dash has two patches, in `build-programs.sh`: background jobs are spared, and the computer can
+  tell a prompt from the `read` command.
 
 ## Known gaps
 

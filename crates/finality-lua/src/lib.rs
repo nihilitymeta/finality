@@ -376,6 +376,16 @@ impl Hooks for FinalityLua {
         mod_api::Flow::Continue
     }
 
+    /// Without this the client would show the item in hand as placed.
+    #[cfg(feature = "dev-computer-fixture")]
+    fn use_item_on_block(
+        &self,
+        host: mod_api::HostSide<'_>,
+        event: &mut mod_api::UseItemOnBlockEvent<'_>,
+    ) -> mod_api::Flow {
+        dev_computer::predict_use(host, event)
+    }
+
     #[cfg(feature = "dev-computer-fixture")]
     fn blocks(&self, _: &RegistrationContext, event: &mut mod_api::BlocksEvent<'_>) {
         dev_computer::blocks(event);
