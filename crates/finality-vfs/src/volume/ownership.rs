@@ -6,6 +6,7 @@
 use super::{Error, VolumeId, VolumeStore, random_id};
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::OpenOptions;
+use std::collections::HashSet;
 use std::io::{self, Read, Write};
 
 const INDEX: &str = "owners-v1";
@@ -123,6 +124,7 @@ fn decode(bytes: &[u8]) -> Result<Vec<Entry>, Error> {
         return Err(invalid());
     }
     let mut entries: Vec<Entry> = Vec::with_capacity(count);
+    let (mut ids, mut places, mut tickets) = (HashSet::new(), HashSet::new(), HashSet::new());
     for r in bytes[12..end].chunks_exact(RECORD) {
         let id = VolumeId(r[..16].try_into().unwrap());
         let value = r[17..33].try_into().unwrap();
@@ -135,7 +137,11 @@ fn decode(bytes: &[u8]) -> Result<Vec<Entry>, Error> {
             1 if generation == [0; 16] => State::Detached(TransferTicket(value)),
             _ => return Err(invalid()),
         };
-        if entries.iter().any(|e| e.id == id || e.state == state || matches!((e.state, state), (State::Placed(a), State::Placed(b)) if a.location == b.location)) {
+        let new = match state {
+            State::Placed(handle) => places.insert(handle.location.0),
+            State::Detached(ticket) => tickets.insert(ticket.0),
+        };
+        if !new || !ids.insert(id) {
             return Err(invalid());
         }
         entries.push(Entry { id, state });
@@ -329,6 +335,78 @@ impl VolumeStore {
         let id = entry.id;
         self.commit_owners(&entries)?;
         Ok(Some((id, ticket)))
+    }
+    /// Who is bound at a location.
+    pub fn owner_at(&self, location: OwnerKey) -> Result<Option<(VolumeId, OwnerHandle)>, Error> {
+        let _g = self
+            .writes
+            .lock()
+            .map_err(|_| io::Error::other("volume write lock poisoned"))?;
+        let found = self.read_owners()?.into_iter().find_map(|e| match e.state {
+            State::Placed(h) if h.location == location => Some((e.id, h)),
+            _ => None,
+        });
+        Ok(found)
+    }
+    /// Bind a location in one step: to the volume a ticket stands for, or to a new one. A volume
+    /// still bound there is detached and returned. Nothing changes if the ticket is not valid or
+    /// the ledger is full.
+    pub fn take_place(
+        &self,
+        location: OwnerKey,
+        carried: Option<(VolumeId, TransferTicket)>,
+    ) -> Result<(VolumeId, OwnerHandle, Option<VolumeId>), Error> {
+        let _g = self
+            .writes
+            .lock()
+            .map_err(|_| io::Error::other("volume write lock poisoned"))?;
+        let mut entries = self.read_owners()?;
+        let entry = match carried {
+            Some((id, ticket)) => {
+                let valid = |e: &Entry| e.id == id && e.state == State::Detached(ticket);
+                let entry = entries.iter().position(valid).ok_or(Error::Conflict)?;
+                self.load(id)?;
+                Some(entry)
+            }
+            None if entries.len() >= MAX_ENTRIES => return Err(Error::Full),
+            None => None,
+        };
+        let before = entries
+            .iter_mut()
+            .find(|e| matches!(e.state, State::Placed(h) if h.location == location));
+        let replaced = match before {
+            Some(entry) => {
+                entry.state = State::Detached(TransferTicket(random_id()?.0));
+                Some(entry.id)
+            }
+            None => None,
+        };
+        let handle = OwnerHandle {
+            location,
+            generation: random_id()?.0,
+        };
+        let state = State::Placed(handle);
+        let id = match entry {
+            Some(entry) => {
+                entries[entry].state = state;
+                entries[entry].id
+            }
+            None => {
+                let id = self.create()?;
+                entries.push(Entry { id, state });
+                id
+            }
+        };
+        match self.commit_owners(&entries) {
+            Ok(()) => Ok((id, handle, replaced)),
+            Err(e) => {
+                // Nobody knows of the new file, unless the ledger might.
+                if carried.is_none() && !matches!(e, Error::CommitUncertain(_)) {
+                    let _ = self.dir.remove_file(super::filename(id));
+                }
+                Err(e)
+            }
+        }
     }
     fn verify_owner(&self, id: VolumeId, handle: OwnerHandle) -> Result<(), Error> {
         if !self
@@ -547,6 +625,42 @@ mod tests {
         let second = s.place_owner(id, ticket, key(1)).unwrap();
         assert!(s.save_owned(id, first, &empty, &empty).is_err());
         s.save_owned(id, second, &empty, &empty).unwrap();
+    }
+    #[test]
+    fn taking_a_place_is_one_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        s.ensure_ownership().unwrap();
+        let files = || {
+            let all = std::fs::read_dir(dir.path().join("finality-volumes")).unwrap();
+            let names = all.map(|e| e.unwrap().file_name().into_string().unwrap());
+            names.filter(|n| n.ends_with(".fvfs")).count()
+        };
+        let (a, first, none) = s.take_place(key(1), None).unwrap();
+        assert_eq!(
+            (none, s.owner_at(key(1)).unwrap()),
+            (None, Some((a, first)))
+        );
+        let (_, ticket) = s.detach_at(key(1)).unwrap().unwrap();
+        let (b, _, _) = s.take_place(key(2), None).unwrap();
+        // A wrong ticket does not cost the volume that is there.
+        assert!(s.take_place(key(2), Some((b, ticket))).is_err());
+        assert_eq!(s.owner_at(key(2)).unwrap().unwrap().0, b);
+        let (same, _, replaced) = s.take_place(key(2), Some((a, ticket))).unwrap();
+        assert_eq!((same, replaced), (a, Some(b)));
+        assert!(s.take_place(key(3), Some((a, ticket))).is_err());
+        assert_eq!(files(), 2);
+        // A full ledger makes no files.
+        let mut all = s.read_owners().unwrap();
+        while all.len() < MAX_ENTRIES {
+            all.push(Entry {
+                id: random_id().unwrap(),
+                state: State::Detached(TransferTicket(random_id().unwrap().0)),
+            });
+        }
+        s.commit_owners(&all).unwrap();
+        assert!(matches!(s.take_place(key(9), None), Err(Error::Full)));
+        assert_eq!(files(), 2);
     }
     #[test]
     fn lost_ledger_is_not_recreated() {

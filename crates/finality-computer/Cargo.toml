@@ -10,6 +10,8 @@ description = "In-game computers: a shell and its programs as sandboxed WebAssem
 [dependencies]
 finality-vfs = { path = "../finality-vfs" }
 getrandom = "0.4"
+unicode-width = "0.2"
+vt100 = "0.18"
 # Same major version and backend as horizon-mod-wasm.
 wasmtime = { version = "50", default-features = false, features = ["anyhow", "async", "cranelift", "runtime", "std", "parallel-compilation"] }
 

@@ -313,7 +313,7 @@ fn tell(host: &mut dyn ServerHost, player: u128, text: String) {
 
 /// Tell the terminal mod that a player opened a developer computer, or that its screen changed.
 #[cfg(feature = "dev-computer-fixture")]
-fn computer_event(host: &mut dyn ServerHost, event: &str, uuid: &str, screen: &str) {
+fn computer_event(host: &mut dyn ServerHost, event: &str, uuid: &str, screen: &serde_json::Value) {
     let (Ok(rt), Ok(id)) = (runtime(), uuid::Uuid::parse_str(uuid)) else {
         return;
     };
@@ -323,9 +323,10 @@ fn computer_event(host: &mut dyn ServerHost, event: &str, uuid: &str, screen: &s
     let snap = world_api::snapshot_player(host, player);
     let actions = {
         let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
-        match runtime::player_to_lua(rt.lua(), &snap) {
-            Ok(player) => rt.dispatch_event(event, None, (player, screen.to_owned())),
-            Err(_) => Vec::new(),
+        let screen = state::json_to_lua_value(rt.lua(), screen);
+        match (runtime::player_to_lua(rt.lua(), &snap), screen) {
+            (Ok(player), Ok(screen)) => rt.dispatch_event(event, None, (player, screen)),
+            _ => Vec::new(),
         }
     };
     flush_actions(host, actions);
@@ -402,11 +403,14 @@ impl Hooks for FinalityLua {
             populations.push((*level, local, world_api::collect_all_entities(host, *level)));
         }
         #[cfg(feature = "dev-computer-fixture")]
-        let updates = dev_computer::poll(&players, |uuid| {
-            let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
-            let b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
-            b.ui.is_open(uuid, "finality_terminal_dev:computer")
-        });
+        let updates = {
+            let windows = {
+                let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+                let b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
+                b.ui.viewers(dev_computer::WINDOW).into_iter().map(|(uuid, _)| uuid).collect()
+            };
+            dev_computer::poll(&players, &windows)
+        };
 
         let mut commands_changed = false;
         let actions = {
@@ -447,7 +451,9 @@ impl Hooks for FinalityLua {
         for (uuid, update) in updates {
             match update {
                 dev_computer::Update::Screen(text) => computer_event(host, "computer_screen", &uuid, &text),
-                dev_computer::Update::Close => computer_event(host, "computer_close", &uuid, ""),
+                dev_computer::Update::Close => {
+                    computer_event(host, "computer_close", &uuid, &serde_json::Value::Null);
+                }
             }
         }
         ui_net::flush(host, &rt);
@@ -475,6 +481,8 @@ impl Hooks for FinalityLua {
             return;
         };
         let snap = world_api::snapshot_player(host, player);
+        #[cfg(feature = "dev-computer-fixture")]
+        dev_computer::leave(&snap.uuid);
         let actions = {
             let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
             {
@@ -483,8 +491,6 @@ impl Hooks for FinalityLua {
                 b.ui.leave(&snap.uuid);
                 #[cfg(feature = "dev-terminal")]
                 b.dev_terminal.remove(&snap.uuid);
-                #[cfg(feature = "dev-computer-fixture")]
-                dev_computer::leave(&snap.uuid);
             }
             match runtime::player_to_lua(rt.lua(), &snap) {
                 Ok(player) => rt.dispatch_event("player_leave", None, player),

@@ -1,9 +1,21 @@
 //! These pass without checking anything if `build-programs.sh` has not been run.
-use finality_computer::{Computer, Computers, Turn, available, prepare};
+use finality_computer::{Computer, Computers, Input, Turn, available, prepare};
 use finality_vfs::Filesystem;
 use std::time::{Duration, Instant};
 
 const LONG: Duration = Duration::from_secs(20);
+
+fn ctrl(name: &str) -> Input {
+    key(name, true)
+}
+fn key(name: &str, ctrl: bool) -> Input {
+    Input::Key {
+        name: name.into(),
+        ctrl,
+        shift: false,
+        alt: false,
+    }
+}
 
 struct Session(Computer);
 impl Session {
@@ -27,7 +39,18 @@ impl Session {
                 Turn::Busy => {}
             }
         }
-        panic!("still busy: {out}");
+        panic!(
+            "still busy: {out} {:?} {:?}",
+            self.0
+                .screen()
+                .0
+                .rows
+                .iter()
+                .flatten()
+                .map(|s| s.text.clone())
+                .collect::<Vec<_>>(),
+            self.0.usage()
+        );
     }
     /// Run for a while whatever happens.
     fn for_a_while(&mut self, time: Duration) -> String {
@@ -40,7 +63,7 @@ impl Session {
     }
     /// The output of a line, without the prompt.
     fn sh(&mut self, line: &str) -> String {
-        assert!(self.0.type_text(&format!("{line}\n")));
+        assert!(self.0.feed(&format!("{line}\n")));
         let out = self.settle();
         out.strip_suffix("$ ").map(String::from).unwrap_or(out)
     }
@@ -81,7 +104,7 @@ fn shell_language() {
             "mkdir /d; echo x > /d/f; cd /d; ls; pwd; cd ..; pwd",
             "f\n/d\n/\n",
         ),
-        ("echo /*", "/a /bin /d /s.sh\n"),
+        ("echo /*", "/a /bin /d /s.sh /usr\n"),
         ("set -- a b; echo $# ${2#b}x ${nope:-no}", "2 x no\n"),
         ("nosuch 2>/e; echo $?; wc -l < /e", "127\n1\n"),
         (
@@ -94,12 +117,12 @@ fn shell_language() {
         ),
         ("cat > /typed", ""),
     ]);
-    s.0.type_text("by hand\n");
-    s.0.end_input();
+    s.0.feed("by hand\n");
+    s.0.input(ctrl("D"));
     s.settle();
     s.check(&[("cat /typed", "by hand\n")]);
     // Ctrl+D at the prompt does not end the shell.
-    s.0.end_input();
+    s.0.input(ctrl("D"));
     assert_eq!(s.settle(), "");
     s.check(&[("echo $x", "5\n")]);
 }
@@ -121,7 +144,7 @@ fn toybox_programs() {
             "mkdir -p a/b; echo z > a/b/c; cp -r a d; mv d/b/c d/x; find d | sort",
             "d\nd/b\nd/x\n",
         ),
-        ("rm -r a d; ls | cat", "bin\nn\n"),
+        ("rm -r a d; ls | cat", "bin\nn\nusr\n"),
         ("seq 3 | xargs echo", "1 2 3\n"),
         ("echo hello | md5sum | cut -c 1-8", "b1946ac9\n"),
         ("echo 'a b' | awk '{ print $2 | \"cat\" }'", "b\n"),
@@ -166,10 +189,10 @@ fn luau_scripts() {
     let error = s.sh("printf '\\nerror(\"oops\")\\n' > e.luau; luau e.luau");
     assert!(error.starts_with("e.luau:2: oops\n"), "{error}");
     // Interactive.
-    s.0.type_text("luau\n1 + 1\nx = 4\nprint(x)\n");
+    s.0.feed("luau\n1 + 1\nx = 4\nprint(x)\n");
     let out = s.settle();
     assert_eq!(out, "> 2\n> > 4\n> ");
-    s.0.end_input();
+    s.0.input(ctrl("D"));
     s.settle();
     s.check(&[("echo back", "back\n")]);
 }
@@ -194,9 +217,9 @@ fn ctrl_c_and_background_jobs() {
         "sleep 1000",
         "x=7; while :; do sh -c 'while :; do :; done'; done",
     ] {
-        s.0.type_text(&format!("{line}\n"));
+        s.0.feed(&format!("{line}\n"));
         s.for_a_while(brief);
-        s.0.interrupt();
+        s.0.input(ctrl("C"));
         let out = s.settle();
         assert!(
             out.ends_with("$ ") && !out.contains("restarted"),
@@ -205,21 +228,21 @@ fn ctrl_c_and_background_jobs() {
         assert_eq!(s.sh("echo $x"), "7\n", "{line}");
         assert!(s.0.at_rest(), "{line}");
     }
-    s.0.type_text("trap 'echo caught' INT; cat\n");
+    s.0.feed("trap 'echo caught' INT; cat\n");
     s.for_a_while(brief);
-    s.0.interrupt();
+    s.0.input(ctrl("C"));
     assert!(s.settle().contains("caught"));
 
     // A background job goes on through Ctrl+C, and the shell stays usable meanwhile.
     let mut s = Session::new();
-    s.0.type_text(
+    s.0.feed(
         "luau -e 'local n = 0 while true do n += 1 fs.write(\"/n\", `{n}`) sleep(0.01) end' &\n",
     );
     s.for_a_while(Duration::from_millis(200));
-    s.0.interrupt();
+    s.0.input(ctrl("C"));
     s.for_a_while(Duration::from_millis(100));
     assert!(!s.0.at_rest());
-    s.0.type_text("cat /n; kill $!; wait; cat /n; echo ended\n");
+    s.0.feed("cat /n; kill $!; wait; cat /n; echo ended\n");
     let out = s.settle();
     assert!(out.contains("ended") && s.0.at_rest(), "{out}");
 }
@@ -255,7 +278,7 @@ fn hostile_programs_are_contained() {
     ] {
         let mut s = Session::new();
         s.sh("mkdir -p /keep/this; echo safe > /keep/this/file");
-        s.0.type_text(&format!("{attack}\n"));
+        s.0.feed(&format!("{attack}\n"));
         let start = Instant::now();
         s.for_a_while(Duration::from_millis(250));
         assert!(
@@ -267,11 +290,11 @@ fn hostile_programs_are_contained() {
             processes <= 24 && memory <= 32 << 20,
             "{attack}: {processes} {memory}"
         );
-        s.0.interrupt();
+        s.0.input(ctrl("C"));
         s.for_a_while(Duration::from_millis(1500));
-        s.0.interrupt();
+        s.0.input(ctrl("C"));
         s.for_a_while(Duration::from_millis(100));
-        s.0.type_text("\nkill -9 -1; echo ok; cat /keep/this/file\n");
+        s.0.feed("\nkill -9 -1; echo ok; cat /keep/this/file\n");
         let out = s.for_a_while(Duration::from_millis(300));
         assert!(out.contains("ok\n"), "{attack}: {out:?}");
         assert!(
@@ -329,19 +352,22 @@ fn computers_share_threads_fairly_and_save() {
         });
         host.open(id, Filesystem::new(), save);
     }
+    // Not the time to compile programs.
+    Session::new().sh("cat /dev/null");
     // Six computers compute forever; the other two still answer at once.
     for id in 0..6 {
-        host.type_text(id, "while :; do :; done\n".into());
+        host.input(id, Input::Text("while :; do :; done\n".into()));
     }
     std::thread::sleep(Duration::from_millis(1500));
-    while host.wait(Duration::ZERO).is_some() {}
+    host.events();
     for id in 6..8 {
-        host.type_text(id, "echo hi > /f; cat /f\n".into());
+        host.input(id, Input::Text("echo hi > /f; cat /f\n".into()));
         let start = Instant::now();
         let mut out = String::new();
         while !out.contains("hi\n$ ") && start.elapsed() < LONG {
-            if let Some(e) = host
+            for e in host
                 .wait(Duration::from_millis(50))
+                .into_iter()
                 .filter(|e| e.computer == id)
             {
                 out += &e.output;
@@ -350,17 +376,19 @@ fn computers_share_threads_fairly_and_save() {
         eprintln!("answered in {:?} beside 6 busy computers", start.elapsed());
         assert!(start.elapsed() < Duration::from_secs(1), "{out}");
     }
-    host.interrupt(0);
-    host.type_text(0, "echo free > /free\n".into());
-    host.type_text(
+    host.input(0, ctrl("C"));
+    host.input(0, Input::Text("echo free > /free\n".into()));
+    host.input(
         7,
-        "luau -e 'while true do fs.append(\"/log\", \"x\") sleep(0.01) end' &\n".into(),
+        Input::Text(
+            "luau -e 'while true do fs.append(\"/log\", \"x\") sleep(0.01) end' &\n".into(),
+        ),
     );
     std::thread::sleep(Duration::from_millis(500));
     // Closing saves the last state, also of a computer that is busy.
     for id in 0..8 {
-        host.close(id);
-        assert!(!host.type_text(id, String::new()));
+        host.close(id).unwrap();
+        assert!(!host.resize(id, 24, 80));
     }
     let disks = disks.lock().unwrap();
     assert_eq!(disks[&0].read("/free").unwrap(), b"free\n");
@@ -389,5 +417,212 @@ fn costs() {
         let start = Instant::now();
         let out = s.sh(line);
         eprintln!("{:>8.1?}  {line} -> {}", start.elapsed(), out.trim());
+    }
+}
+
+/// The screen as text.
+fn screen(s: &mut Session) -> Vec<String> {
+    let (screen, _) = s.0.screen();
+    let line = |spans: &Vec<finality_computer::Span>| {
+        let mut line = String::new();
+        for span in spans {
+            while line.chars().count() < usize::from(span.at) {
+                line.push(' ');
+            }
+            line += &span.text;
+        }
+        line
+    };
+    screen.rows.iter().map(line).collect()
+}
+
+#[test]
+fn vim_edits_files() {
+    programs_or_skip!();
+    let mut s = Session::new();
+    s.0.input(ctrl("L"));
+    s.sh("printf 'local a = 1\\nprint(a)\\n' > a.luau");
+    s.0.resize(12, 50);
+    s.0.input(Input::Text("vim a.luau\n".into()));
+    // Not compiled yet.
+    s.for_a_while(Duration::from_millis(1));
+    s.for_a_while(Duration::from_millis(400));
+    let shown = screen(&mut s);
+    assert!(
+        shown[0].starts_with("local a = 1") && shown[1] == "print(a)",
+        "{shown:#?}"
+    );
+    // Highlighted.
+    assert!(s.0.screen().0.rows[0][0].color.is_some());
+    s.0.input(Input::Text("Goprint(a + 1)".into()));
+    s.0.input(key("Escape", false));
+    s.for_a_while(Duration::from_millis(100));
+    s.0.input(key("Up", false));
+    s.0.input(Input::Text("dd".into()));
+    s.0.input(Input::Text(":%s/1/2/g\n".into()));
+    s.for_a_while(Duration::from_millis(100));
+    s.0.resize(20, 60);
+    s.for_a_while(Duration::from_millis(200));
+    let shown = screen(&mut s);
+    assert!(
+        shown[18].starts_with("~") || shown[19].contains("substitution"),
+        "{shown:#?}"
+    );
+    s.0.input(Input::Text(":wq\n".into()));
+    s.settle();
+    s.check(&[
+        ("cat a.luau", "local a = 2\nprint(a + 2)\n"),
+        ("luau a.luau", "4\n"),
+        ("ls -a / | cat", ".\n..\na.luau\nbin\nusr\n"),
+    ]);
+    let shown = screen(&mut s);
+    assert!(shown.iter().any(|l| l.ends_with("vim a.luau")) && !shown.contains(&"~".into()));
+
+    // Ctrl+C is Vim's own; Ctrl+Alt+C ends it whatever it does.
+    s.0.input(Input::Text("vim\n".into()));
+    s.for_a_while(Duration::from_millis(300));
+    s.0.input(ctrl("C"));
+    s.0.input(Input::Text(":while 1 | endwhile\n".into()));
+    s.for_a_while(Duration::from_millis(100));
+    s.0.input(ctrl("C"));
+    s.for_a_while(Duration::from_millis(200));
+    s.0.input(Input::Text(":r !seq 3\n".into()));
+    s.for_a_while(Duration::from_millis(400));
+    let shown = screen(&mut s);
+    assert!(shown[1..4] == ["1", "2", "3"], "{shown:#?}");
+    let Input::Key { name, .. } = ctrl("C") else {
+        unreachable!()
+    };
+    s.0.input(Input::Key {
+        name,
+        ctrl: true,
+        shift: false,
+        alt: true,
+    });
+    s.settle();
+    s.check(&[("echo back", "back\n")]);
+    assert!(s.0.at_rest());
+}
+
+/// Found in review.
+#[test]
+fn programs_behave_as_on_any_unix() {
+    programs_or_skip!();
+    let mut s = Session::new();
+    s.check(&[
+        ("seq 10000 | tail -n 1; seq 10000 | wc -l", "10000\n10000\n"),
+        ("exec 3>old; mv old new; echo hi >&3; cat new", "hi\n"),
+        ("rm new; echo more >&3; cat new", "cat: new: No such file or directory\n"),
+        ("echo kept > note; truncate -s 4294967296 note 2>/dev/null; cat note", "kept\n"),
+        ("(echo x > missing/../note; echo x > note/) 2>/dev/null; cat note", "kept\n"),
+        ("mkdir -p d/e; echo in > d/e/../f; cat d/./f ../d/f/", "in\ncat: ../d/f/: Not a directory\n"),
+        (
+            "luau -e 'fs.write(\"m.luau\", \"return )\") pcall(require, \"./m\") fs.write(\"m.luau\", \"return 42\") print(pcall(require, \"./m\"))'",
+            "true\t42\n",
+        ),
+        ("luau -e 'print(select(\"#\", read()))' < /dev/null", "1\n"),
+        ("sleep 60 & kill -0 -1 && kill -0 $! && echo alive; kill $!; wait; echo ended", "alive\nended\n"),
+    ]);
+    // More than a screen may be behind.
+    let all = s.sh("seq 10000");
+    assert!(
+        all.starts_with("1\n2\n") && all.ends_with("\n10000\n"),
+        "{}",
+        all.len()
+    );
+}
+
+#[test]
+fn a_replaced_shell_is_a_program_like_any_other() {
+    programs_or_skip!();
+    let mut s = Session::new();
+    s.0.feed("exec sleep 60\n");
+    s.for_a_while(Duration::from_millis(100));
+    assert!(!s.0.at_rest());
+    let mut s = Session::new();
+    s.0.feed("exec cat\n");
+    s.for_a_while(Duration::from_millis(100));
+    s.0.input(ctrl("D"));
+    assert!(s.settle().ends_with("[shell restarted]\n$ "));
+    assert!(s.0.at_rest());
+}
+
+#[test]
+fn failed_saves_are_tried_again() {
+    programs_or_skip!();
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let start = |fail: usize| {
+        let tries = Arc::new(AtomicUsize::new(0));
+        let count = tries.clone();
+        let mut host = Computers::start(1).unwrap();
+        let save = move |_: &Filesystem| match count.fetch_add(1, Ordering::SeqCst) {
+            n if n < fail => Err("disk trouble".into()),
+            n if n == 77 => panic!(),
+            _ => Ok(()),
+        };
+        assert!(host.open(1, Filesystem::new(), Box::new(save)));
+        host.input(1, Input::Text("echo hello > note\n".into()));
+        let begin = Instant::now();
+        while tries.load(Ordering::SeqCst) == 0 && begin.elapsed() < LONG {
+            host.wait(Duration::from_millis(20));
+        }
+        (host, tries)
+    };
+    let (mut host, tries) = start(1);
+    assert_eq!(host.close(1), Ok(()));
+    assert_eq!(tries.load(Ordering::SeqCst), 2);
+    let (mut host, _) = start(50);
+    assert_eq!(host.close(1), Err("disk trouble".into()));
+}
+
+#[test]
+fn a_breakdown_stays_with_its_computer() {
+    programs_or_skip!();
+    let mut host = Computers::start(1).unwrap();
+    host.open(1, Filesystem::new(), Box::new(|_| panic!("test")));
+    host.open(2, Filesystem::new(), Box::new(|_| Ok(())));
+    host.input(1, Input::Text("echo x > f\n".into()));
+    let (mut off, mut out, start) = (false, String::new(), Instant::now());
+    while !off && start.elapsed() < LONG {
+        for e in host.wait(Duration::from_millis(50)) {
+            off |= e.computer == 1 && e.off;
+        }
+    }
+    assert!(off && !host.input(1, Input::Text(String::new())));
+    host.input(2, Input::Text("echo fine\n".into()));
+    while !out.contains("fine") && start.elapsed() < LONG {
+        for e in host.wait(Duration::from_millis(50)) {
+            out += &e.output;
+        }
+    }
+    assert!(out.contains("fine"));
+}
+
+/// Work done on the host counts as well: no slice may take long.
+#[test]
+fn slices_are_short_whatever_a_program_does() {
+    programs_or_skip!();
+    for busy in [
+        "luau -e 'fs.write(\"/a\", string.rep(\"x\", 60000)) while true do fs.append(\"/a\", \"\") fs.rename(\"/a\", \"/b\") fs.rename(\"/b\", \"/a\") end'",
+        "luau -e 'while true do fs.list(\"/bin\") fs.kind(\"/a\") end'",
+        "luau -e 'local s = string.rep(\"x\", 60000) while true do fs.write(\"/a\", s) fs.read(\"/a\") end'",
+        "while :; do $(echo $(echo $(echo))); done",
+        "yes",
+        "luau -e 'while true do write(\"\\27[2J\\27[100S\\27[H\" .. string.rep(\"x\", 2000)) end'",
+    ] {
+        let mut s = Session::new();
+        s.sh("for i in 1 2 3 4 5 6 7 8 9 10 11 12; do head -c 65000 /dev/zero > /big$i; done 2>/dev/null");
+        s.0.feed(&format!("{busy}\n"));
+        s.for_a_while(Duration::from_millis(50));
+        let mut worst = Duration::ZERO;
+        for _ in 0..300 {
+            let start = Instant::now();
+            s.0.run(Duration::from_millis(2));
+            s.0.output();
+            worst = worst.max(start.elapsed());
+        }
+        eprintln!("longest turn {worst:?}: {busy:.70}");
+        assert!(worst < Duration::from_millis(60), "{busy}: {worst:?}");
     }
 }

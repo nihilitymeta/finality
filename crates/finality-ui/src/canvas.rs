@@ -343,6 +343,7 @@ pub fn show(
                     },
                 );
             });
+            let held = ui.input(|i| i.modifiers);
             for event in &events {
                 match event {
                     Event::Text(text) => emit("text", json!({ "text": text })),
@@ -351,8 +352,8 @@ pub fn show(
                         emit("key", key_event(*key, *pressed, *repeat, *modifiers));
                     }
                     // The window layer turns Ctrl+C and Ctrl+X into these.
-                    Event::Copy => emit("key", key_event(Key::C, true, false, Modifiers::CTRL)),
-                    Event::Cut => emit("key", key_event(Key::X, true, false, Modifiers::CTRL)),
+                    Event::Copy => emit("key", key_event(Key::C, true, false, held | Modifiers::CTRL)),
+                    Event::Cut => emit("key", key_event(Key::X, true, false, held | Modifiers::CTRL)),
                     _ => {}
                 }
             }

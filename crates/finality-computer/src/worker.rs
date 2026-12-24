@@ -1,119 +1,240 @@
 //! Computers run on a few background threads, never on the server's. Each thread takes turns
 //! between its computers, and no computer gets more than its share of time.
-use crate::{Computer, Turn, prepare, programs};
+use crate::{Computer, Input, Screen, Turn, prepare, programs};
 use finality_vfs::Filesystem;
 use std::collections::HashMap;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// Saves the disk; the error is shown on the screen.
+/// Saves the disk, on a computer's thread.
 pub type Save = Box<dyn FnMut(&Filesystem) -> Result<(), String> + Send>;
 
 /// A computer's turn before the next one's.
 const TURN: Duration = Duration::from_millis(2);
-/// Processor time a computer can save up, and gets back per second.
-const CREDIT: Duration = Duration::from_millis(1000);
+/// Processor time a computer can save up, in seconds, and what it gets back per second.
+const CREDIT: f64 = 1.0;
 const SHARE: f64 = 0.2;
-/// Output is passed on, and changed files are saved, no more often than this while busy.
+/// The screen is passed on, and changed files are saved, no more often than this while busy.
 const SHOW_EVERY: Duration = Duration::from_millis(40);
 const SAVE_EVERY: Duration = Duration::from_secs(2);
+/// After a failed save, and how often to try when the computer is turned off.
+const RETRY_SAVE: Duration = Duration::from_secs(5);
+const LAST_TRIES: u32 = 3;
+/// Commands a thread has waiting; more are refused.
+const COMMANDS: usize = 1024;
+/// Commands before the computers have a turn.
+const AT_ONCE: usize = 64;
+const CLOSE_LIMIT: Duration = Duration::from_secs(3);
+const OUTPUT_BYTES: usize = 64 * 1024;
 
 enum Command {
-    Open(u64, Filesystem, Save),
-    Type(u64, String),
-    EndInput(u64),
-    Interrupt(u64),
-    Close(u64, Sender<()>),
+    Open(u64, Box<Filesystem>, Save),
+    Input(u64, Input),
+    Resize(u64, u16, u16),
+    Scroll(u64, i32),
+    Close(u64, Sender<Result<(), String>>),
 }
+/// What changed at a computer since it was last asked.
+#[derive(Default)]
 pub struct Event {
     pub computer: u64,
+    /// The screen, if it changed.
+    pub screen: Option<Screen>,
+    /// What programs printed, unprocessed; the last part if it was much.
     pub output: String,
     /// Programs are running or sleeping; turning the computer off would end them.
     pub working: bool,
+    /// It could not start or broke down, and is off.
+    pub off: bool,
+}
+/// The latest news of each computer: bounded, however slowly it is collected.
+#[derive(Default)]
+struct News {
+    waiting: Mutex<HashMap<u64, Event>>,
+    arrived: Condvar,
+}
+impl News {
+    fn lock(&self) -> MutexGuard<'_, HashMap<u64, Event>> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    fn tell(&self, event: Event) {
+        let mut waiting = self.lock();
+        let known = waiting.entry(event.computer).or_default();
+        known.computer = event.computer;
+        known.working = event.working;
+        known.off |= event.off;
+        if event.screen.is_some() {
+            known.screen = event.screen;
+        }
+        known.output += &event.output;
+        let extra = known.output.len().saturating_sub(OUTPUT_BYTES);
+        if extra > 0 {
+            let cut = known.output.ceil_char_boundary(extra);
+            known.output.drain(..cut);
+        }
+        self.arrived.notify_all();
+    }
+}
+
+struct Thread {
+    commands: SyncSender<Command>,
+    handle: JoinHandle<()>,
 }
 pub struct Computers {
-    threads: Vec<Sender<Command>>,
+    threads: Vec<Thread>,
     /// Which thread runs a computer.
     places: HashMap<u64, usize>,
-    events: Receiver<Event>,
+    news: Arc<News>,
 }
 impl Computers {
     /// `threads`: how many cores computers may use at most.
     pub fn start(threads: usize) -> std::io::Result<Self> {
         programs::preload();
-        let (tx, events) = channel();
-        let mut started = Vec::new();
-        for n in 0..threads.max(1) {
-            let (commands, rx) = channel();
-            let tx = tx.clone();
-            std::thread::Builder::new()
-                .name(format!("computers {n}"))
-                .stack_size(4 << 20)
-                .spawn(move || serve(&rx, &tx))?;
-            started.push(commands);
-        }
+        let news = Arc::new(News::default());
+        let threads = (0..threads.max(1)).map(|_| thread(news.clone()));
         Ok(Self {
-            threads: started,
+            threads: threads.collect::<Result<_, _>>()?,
             places: HashMap::new(),
-            events,
+            news,
         })
     }
     fn send(&self, computer: u64, command: Command) -> bool {
         let thread = self.places.get(&computer);
-        thread.is_some_and(|&t| self.threads[t].send(command).is_ok())
+        thread.is_some_and(|&t| self.threads[t].commands.try_send(command).is_ok())
     }
-    /// Turn a computer on. `save` runs on a background thread.
-    pub fn open(&mut self, computer: u64, disk: Filesystem, save: Save) {
+    /// Turn a computer on. False if that is not possible now; otherwise it reports how it went.
+    pub fn open(&mut self, computer: u64, disk: Filesystem, save: Save) -> bool {
         let load = |t: &usize| self.places.values().filter(|p| *p == t).count();
         let place = (0..self.threads.len()).min_by_key(load).unwrap_or(0);
         self.places.insert(computer, place);
-        self.send(computer, Command::Open(computer, disk, save));
-    }
-    /// False if the computer is off.
-    pub fn type_text(&self, computer: u64, text: String) -> bool {
-        self.send(computer, Command::Type(computer, text))
-    }
-    pub fn end_input(&self, computer: u64) -> bool {
-        self.send(computer, Command::EndInput(computer))
-    }
-    pub fn interrupt(&self, computer: u64) -> bool {
-        self.send(computer, Command::Interrupt(computer))
-    }
-    /// End the computer's programs, save its disk and turn it off. Waits for that.
-    pub fn close(&mut self, computer: u64) {
-        let (done, wait) = channel();
-        if self.send(computer, Command::Close(computer, done)) {
-            let _ = wait.recv_timeout(Duration::from_secs(10));
+        let sent = self.send(computer, Command::Open(computer, Box::new(disk), save));
+        if !sent {
+            self.places.remove(&computer);
         }
-        self.places.remove(&computer);
+        sent
     }
-    /// What happened since the last call. A computer whose thread failed never answers.
-    pub fn events(&self) -> impl Iterator<Item = Event> {
-        self.events.try_iter()
+    /// False if the computer is off or has too much to do already.
+    pub fn input(&self, computer: u64, input: Input) -> bool {
+        self.send(computer, Command::Input(computer, input))
     }
-    pub fn wait(&self, limit: Duration) -> Option<Event> {
-        self.events.recv_timeout(limit).ok()
+    pub fn resize(&self, computer: u64, rows: u16, cols: u16) -> bool {
+        self.send(computer, Command::Resize(computer, rows, cols))
+    }
+    pub fn scroll(&self, computer: u64, by: i32) -> bool {
+        self.send(computer, Command::Scroll(computer, by))
+    }
+    /// End the computer's programs, save its disk and turn it off. Waits for that; an error says
+    /// why the last changes are not saved.
+    pub fn close(&mut self, computer: u64) -> Result<(), String> {
+        let Some(place) = self.places.remove(&computer) else {
+            return Ok(());
+        };
+        let (done, wait) = channel();
+        let command = Command::Close(computer, done);
+        let gone = || Err("its thread stopped".to_owned());
+        // Must arrive even if much is waiting.
+        if self.threads[place].commands.send(command).is_err() {
+            return gone();
+        }
+        match wait.recv_timeout(CLOSE_LIMIT) {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Disconnected) => gone(),
+            Err(RecvTimeoutError::Timeout) => Err("it did not answer in time".into()),
+        }
+    }
+    /// What changed since the last call.
+    pub fn events(&mut self) -> Vec<Event> {
+        for (n, thread) in self.threads.iter_mut().enumerate() {
+            if thread.handle.is_finished() {
+                // Should not happen. Its computers are lost, back to their last saved disk.
+                for (&computer, _) in self.places.iter().filter(|(_, t)| **t == n) {
+                    self.news.tell(crashed(computer));
+                }
+                self.places.retain(|_, t| *t != n);
+                if let Ok(new) = self::thread(self.news.clone()) {
+                    *thread = new;
+                }
+            }
+        }
+        let events = std::mem::take(&mut *self.news.lock());
+        for (id, _) in events.iter().filter(|(_, e)| e.off) {
+            self.places.remove(id);
+        }
+        events.into_values().collect()
+    }
+    /// The same, waiting for something if there is nothing yet.
+    pub fn wait(&mut self, limit: Duration) -> Vec<Event> {
+        let waiting = self.news.lock();
+        if waiting.is_empty() {
+            drop(self.news.arrived.wait_timeout(waiting, limit));
+        } else {
+            drop(waiting);
+        }
+        self.events()
+    }
+}
+fn thread(news: Arc<News>) -> std::io::Result<Thread> {
+    let (commands, rx) = sync_channel(COMMANDS);
+    let thread = std::thread::Builder::new().name("computers".into());
+    let handle = thread
+        .stack_size(4 << 20)
+        .spawn(move || serve(&rx, &news))?;
+    Ok(Thread { commands, handle })
+}
+fn crashed(computer: u64) -> Event {
+    let text = "[the computer broke down; files are as last saved]";
+    Event {
+        computer,
+        screen: Some(Screen::message(text)),
+        output: text.into(),
+        off: true,
+        ..Event::default()
     }
 }
 
 struct Running {
     computer: Computer,
     save: Save,
+    /// The disk's state that is saved.
     saved: u64,
-    last_save: Instant,
-    last_show: Instant,
+    /// When it may be saved again.
+    save_from: Instant,
+    /// Told the player that saving fails.
+    complained: bool,
+    show_from: Instant,
+    shown: Option<u64>,
     working: bool,
-    /// Processor time left.
+    /// Processor time left, in seconds.
     credit: f64,
     refilled: Instant,
     turn: Turn,
     since: Instant,
 }
 impl Running {
+    fn new(computer: Computer, save: Save) -> Self {
+        let now = Instant::now();
+        Self {
+            computer,
+            save,
+            saved: 0,
+            save_from: now,
+            complained: false,
+            show_from: now,
+            shown: None,
+            working: false,
+            credit: CREDIT,
+            refilled: now,
+            turn: Turn::Busy,
+            since: now,
+        }
+    }
     /// When it can go on; `None`: not without a command.
     fn due(&mut self, now: Instant) -> Option<Duration> {
         let earned = (now - self.refilled).as_secs_f64() * SHARE;
-        self.credit = (self.credit + earned).min(CREDIT.as_secs_f64());
+        self.credit = (self.credit + earned).min(CREDIT);
         self.refilled = now;
         let wait = match self.turn {
             Turn::Busy => Duration::ZERO,
@@ -126,140 +247,168 @@ impl Running {
             Some(wait.max(Duration::from_millis(10)))
         }
     }
-    fn save(&mut self) {
-        if self.computer.changes() == self.saved {
-            return;
+    fn unsaved(&self) -> bool {
+        self.computer.changes() != self.saved
+    }
+    fn save(&mut self) -> Result<(), String> {
+        if !self.unsaved() {
+            return Ok(());
         }
         let (disk, changes) = self.computer.disk();
-        self.saved = changes;
-        self.last_save = Instant::now();
-        if let Err(e) = (self.save)(&disk) {
-            let text = format!("\n[files not saved: {e}]\n");
-            self.computer.host.kernel.borrow().print(&text);
+        let result = (self.save)(&disk);
+        let now = Instant::now();
+        match &result {
+            Ok(()) => {
+                self.saved = changes;
+                self.save_from = now + SAVE_EVERY;
+                if std::mem::take(&mut self.complained) {
+                    self.computer.print("\n[files are saved again]\n");
+                }
+            }
+            Err(e) => {
+                self.save_from = now + RETRY_SAVE;
+                if !std::mem::replace(&mut self.complained, true) {
+                    self.computer
+                        .print(&format!("\n[files not saved, trying again: {e}]\n"));
+                }
+            }
+        }
+        result
+    }
+    fn close(mut self) -> Result<(), String> {
+        let mut result = self.save();
+        for _ in 1..LAST_TRIES {
+            if result.is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            result = self.save();
+        }
+        result
+    }
+    fn turn(&mut self) {
+        let start = Instant::now();
+        if self.credit > 0.0 && self.due(start) == Some(Duration::ZERO) {
+            self.turn = self.computer.run(TURN);
+            self.since = Instant::now();
+            self.credit -= (self.since - start).as_secs_f64();
         }
     }
     /// Save and show what is due.
-    fn report(&mut self, id: u64, events: &Sender<Event>) {
+    fn report(&mut self, id: u64, news: &News) {
         let now = Instant::now();
-        let quiet = self.turn != Turn::Busy;
-        if quiet || now - self.last_save >= SAVE_EVERY {
-            // A program that writes and sleeps in a loop is quiet all the time.
-            if self.computer.at_rest() || now - self.last_save >= SAVE_EVERY {
-                self.save();
-            }
+        let rest = self.computer.at_rest();
+        // At the prompt at once, except after a failure.
+        if self.unsaved() && (now >= self.save_from || rest && !self.complained) {
+            let _ = self.save();
         }
-        if !quiet && now - self.last_show < SHOW_EVERY {
+        let changed = self.shown != Some(self.computer.screen_changes());
+        if !changed && self.working != rest || self.turn == Turn::Busy && now < self.show_from {
             return;
         }
         let output = self.computer.output();
-        let working = !self.computer.at_rest();
-        if output.is_empty() && working == self.working {
-            return;
+        if !output.is_empty() {
+            // Programs that waited for the screen can go on.
+            self.turn = Turn::Busy;
         }
-        self.working = working;
-        self.last_show = now;
-        let _ = events.send(Event {
+        let screen = changed.then(|| {
+            let (screen, number) = self.computer.screen();
+            self.shown = Some(number);
+            screen
+        });
+        self.working = !rest;
+        self.show_from = now + SHOW_EVERY;
+        news.tell(Event {
             computer: id,
+            screen,
             output,
-            working,
+            working: self.working,
+            off: false,
         });
     }
 }
 
-fn serve(commands: &Receiver<Command>, events: &Sender<Event>) {
+/// Run a part that may break down without taking the other computers along.
+fn guarded<T>(
+    running: &mut HashMap<u64, Running>,
+    id: u64,
+    news: &News,
+    part: impl FnOnce(&mut Running) -> T,
+) -> Option<T> {
+    let r = running.get_mut(&id)?;
+    let result = catch_unwind(AssertUnwindSafe(|| part(r)));
+    if result.is_err()
+        && let Some(r) = running.remove(&id)
+    {
+        // Dropping it may fail as well.
+        let _ = catch_unwind(AssertUnwindSafe(|| drop(r)));
+        news.tell(crashed(id));
+    }
+    result.ok()
+}
+
+fn serve(commands: &Receiver<Command>, news: &News) {
     let linker = prepare();
     let mut running: HashMap<u64, Running> = HashMap::new();
     loop {
         let now = Instant::now();
-        let mut next = running.values_mut().filter_map(|r| r.due(now)).min();
-        // Unsaved changes of a waiting program still have to reach the disk.
-        if running.values().any(|r| r.computer.changes() != r.saved) {
-            next = Some(next.unwrap_or(SAVE_EVERY).min(SAVE_EVERY));
-        }
-        let command = match next {
+        let next = running.values_mut().flat_map(|r| {
+            let save = r
+                .unsaved()
+                .then(|| r.save_from.saturating_duration_since(now));
+            [r.due(now), save]
+        });
+        let command = match next.flatten().min() {
             None => commands.recv().map_err(|_| RecvTimeoutError::Disconnected),
             Some(wait) => commands.recv_timeout(wait),
         };
-        let mut command = match command {
+        let first = match command {
             Ok(command) => Some(command),
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => break,
         };
-        while let Some(c) = command {
-            obey(
-                c,
-                linker.as_ref().map_err(Clone::clone),
-                &mut running,
-                events,
-            );
-            command = commands.try_recv().ok();
+        for command in first.into_iter().chain(commands.try_iter()).take(AT_ONCE) {
+            let (id, act): (u64, Box<dyn FnOnce(&mut Computer)>) = match command {
+                Command::Input(id, input) => (id, Box::new(|c| c.input(input))),
+                Command::Resize(id, rows, cols) => (id, Box::new(move |c| c.resize(rows, cols))),
+                Command::Scroll(id, by) => (id, Box::new(move |c| c.scroll(by))),
+                Command::Close(id, done) => {
+                    let closing = running.remove(&id).map(|r| {
+                        let result = catch_unwind(AssertUnwindSafe(|| r.close()));
+                        result.unwrap_or_else(|_| Err("it broke down".into()))
+                    });
+                    news.lock().remove(&id);
+                    let _ = done.send(closing.unwrap_or(Ok(())));
+                    continue;
+                }
+                Command::Open(id, disk, save) => {
+                    let computer = linker.as_ref().map_err(Clone::clone);
+                    match computer.and_then(|l| Computer::new(l, *disk)) {
+                        Ok(computer) => drop(running.insert(id, Running::new(computer, save))),
+                        Err(e) => news.tell(Event {
+                            computer: id,
+                            screen: Some(Screen::message(&e)),
+                            output: e,
+                            off: true,
+                            ..Event::default()
+                        }),
+                    }
+                    continue;
+                }
+            };
+            guarded(&mut running, id, news, |r| {
+                act(&mut r.computer);
+                r.turn = Turn::Busy;
+            });
         }
-        for (&id, r) in &mut running {
-            let start = Instant::now();
-            if r.credit > 0.0 && r.due(start) == Some(Duration::ZERO) {
-                r.turn = r.computer.run(TURN);
-                r.since = Instant::now();
-                r.credit -= (r.since - start).as_secs_f64();
-            }
-            r.report(id, events);
+        for id in running.keys().copied().collect::<Vec<_>>() {
+            guarded(&mut running, id, news, |r| {
+                r.turn();
+                r.report(id, news);
+            });
         }
     }
-    for r in running.values_mut() {
-        r.save();
-    }
-}
-
-fn obey(
-    command: Command,
-    linker: Result<&std::sync::Arc<wasmtime::Linker<crate::process::State>>, String>,
-    running: &mut HashMap<u64, Running>,
-    events: &Sender<Event>,
-) {
-    let mut wake = |id: u64, act: &mut dyn FnMut(&mut Computer)| {
-        if let Some(r) = running.get_mut(&id) {
-            act(&mut r.computer);
-            r.turn = Turn::Busy;
-        }
-    };
-    match command {
-        Command::Type(id, text) => wake(id, &mut |c| {
-            if !c.type_text(&text) {
-                let note = "\n[too much input waiting: the rest was dropped]\n";
-                c.host.kernel.borrow().print(note);
-            }
-        }),
-        Command::EndInput(id) => wake(id, &mut Computer::end_input),
-        Command::Interrupt(id) => wake(id, &mut Computer::interrupt),
-        Command::Close(id, done) => {
-            if let Some(mut r) = running.remove(&id) {
-                r.save();
-            }
-            let _ = done.send(());
-        }
-        Command::Open(id, disk, save) => match linker.and_then(|l| Computer::new(l, disk)) {
-            Ok(computer) => {
-                let now = Instant::now();
-                let r = Running {
-                    computer,
-                    save,
-                    saved: 0,
-                    last_save: now,
-                    last_show: now,
-                    working: false,
-                    credit: CREDIT.as_secs_f64(),
-                    refilled: now,
-                    turn: Turn::Busy,
-                    since: now,
-                };
-                running.insert(id, r);
-            }
-            Err(e) => {
-                let _ = events.send(Event {
-                    computer: id,
-                    output: format!("{e}\n"),
-                    working: false,
-                });
-            }
-        },
+    for (_, r) in running {
+        let _ = catch_unwind(AssertUnwindSafe(|| r.close()));
     }
 }

@@ -22,6 +22,8 @@ pub enum Error {
     Random,
     Collision,
     Conflict,
+    /// No room for another volume in this world.
+    Full,
     CommitUncertain(io::Error),
 }
 impl From<io::Error> for Error {

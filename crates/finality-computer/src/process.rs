@@ -18,6 +18,14 @@ use wasmtime::*;
 const SLICE: u64 = 1_000_000;
 /// Room for an unwound call stack, in each process's own memory.
 const STACK_BYTES: i32 = 128 * 1024;
+/// Saved call stacks, for `longjmp`.
+/// Where the C stack ends: `stack-size` in build-programs.sh.
+const C_STACK_BYTES: i32 = 128 * 1024;
+const JUMP_BYTES: usize = 2 << 20;
+/// Work for a process on the host, in units of roughly a microsecond, before others have a turn.
+const HOST_WORK: u32 = 1000;
+/// What a call that copies files counts as.
+const FILE_WORK: u32 = 50;
 const PROCESS_MEMORY: usize = 8 << 20;
 const COMPUTER_MEMORY: usize = 32 << 20;
 /// All computers of the server together.
@@ -36,6 +44,8 @@ pub enum Action {
     Suspend,
     /// Until this time.
     Sleep(i64),
+    /// Until this descriptor can be read, or this time.
+    Ready(i32, Option<i64>),
 }
 /// Ends a process from inside an import.
 #[derive(Debug)]
@@ -66,8 +76,10 @@ pub struct State {
     /// Address of the asyncify buffer.
     stack: i32,
     memory: usize,
+    last_growth: usize,
+    /// Host work since others last had a turn.
+    work: u32,
     computer_used: Arc<AtomicUsize>,
-    root: bool,
 }
 impl ResourceLimiter for State {
     fn memory_growing(&mut self, now: usize, want: usize, _: Option<usize>) -> Result<bool> {
@@ -82,7 +94,16 @@ impl ResourceLimiter for State {
         }
         self.computer_used.store(used, Ordering::Relaxed);
         self.memory += more;
+        self.last_growth = more;
         Ok(true)
+    }
+    /// Allowed, but the system had none left.
+    fn memory_grow_failed(&mut self, _: Error) -> Result<()> {
+        let more = std::mem::take(&mut self.last_growth);
+        self.memory -= more;
+        self.computer_used.fetch_sub(more, Ordering::Relaxed);
+        SERVER_USED.fetch_sub(more, Ordering::Relaxed);
+        Ok(())
     }
     fn table_growing(&mut self, _: usize, want: usize, _: Option<usize>) -> Result<bool> {
         Ok(want <= 100_000)
@@ -114,8 +135,32 @@ fn cstr(c: &mut Ctx, at: i32) -> Result<Vec<u8>> {
     let end = rest.iter().take(64 * 1024).position(|&b| b == 0);
     Ok(rest[..end.ok_or_else(|| format_err!("bad string"))?].to_vec())
 }
+/// An empty path for one that no file can have.
 fn path(c: &mut Ctx, at: i32) -> Result<String> {
-    Ok(String::from_utf8_lossy(&cstr(c, at)?).into_owned())
+    let bytes = cstr(c, at)?;
+    let long = bytes.len() > finality_vfs::MAX_PATH;
+    Ok(String::from_utf8(bytes)
+        .ok()
+        .filter(|_| !long)
+        .unwrap_or_default())
+}
+/// Count work done on the host, and give others a turn when it was much. Slices only count the
+/// program's own instructions.
+async fn pay(c: &mut Ctx<'_>, work: u32) {
+    let state = c.data_mut();
+    state.work += work;
+    if state.work >= HOST_WORK {
+        state.work = 0;
+        let mut waited = false;
+        std::future::poll_fn(|_| {
+            if std::mem::replace(&mut waited, true) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+    }
 }
 fn strings(c: &mut Ctx, mut at: i32) -> Result<Vec<Vec<u8>>> {
     let (mut out, mut size) = (Vec::new(), 0);
@@ -149,14 +194,22 @@ const NORMAL: i32 = 0;
 const UNWINDING: i32 = 1;
 const REWINDING: i32 = 2;
 
-/// The login shell computes and Ctrl+C was typed: dash checks this flag wherever it is safe to
-/// abandon a command.
+/// Ctrl+C came while the process computed. dash checks a flag wherever it is safe to abandon a
+/// command; other programs find the signal at their next call.
 fn pass_interrupt(c: &mut Ctx) -> Result<()> {
-    if !c.data().root || !std::mem::take(&mut c.data().kernel.borrow().interrupt) {
-        return Ok(());
+    let pid = c.data().pid;
+    {
+        let mut k = c.data().kernel.borrow();
+        let entry = k.table.get_mut(&pid);
+        if !entry.is_some_and(|e| std::mem::take(&mut e.interrupt)) {
+            return Ok(());
+        }
     }
     if let Some(flag) = c.get_export("intpending").and_then(Extern::into_global) {
-        let at = flag.get(&mut *c).unwrap_i32();
+        if let Some(entry) = c.data().kernel.borrow().table.get_mut(&pid) {
+            entry.pending &= !(1 << SIGINT);
+        }
+        let at = flag.get(&mut *c).i32().unwrap_or(0);
         put(c, at, &1i32.to_le_bytes())?;
     }
     Ok(())
@@ -178,6 +231,9 @@ fn blocking(c: &mut Ctx, action: Action) -> Result<i32> {
     if c.data().resume.is_none() {
         pass_interrupt(c)?;
         let (kernel, pid) = (c.data().kernel.clone(), c.data().pid);
+        if kernel.borrow().signalled(pid) {
+            return Ok(-EINTR);
+        }
         let m = memory(c)?;
         if let Some(reply) = poll(&kernel, pid, action, m.data_mut(&mut *c))? {
             return Ok(reply);
@@ -225,6 +281,11 @@ fn poll(kernel: &Locked<Kernel>, pid: i32, action: Action, mem: &mut [u8]) -> Re
             (none || children.any(|e| e.status.is_some())).then_some(0)
         }
         Action::Sleep(until) => (k.now() >= until).then_some(0),
+        Action::Ready(fd, until) => match k.ready(pid, fd) {
+            Ok(true) => Some(1),
+            Ok(false) => until.filter(|t| k.now() >= *t).map(|_| 0),
+            Err(e) => Some(-e),
+        },
         Action::Setjmp(_) | Action::Longjmp(..) | Action::Fork => None,
     })
 }
@@ -245,7 +306,7 @@ fn resolve(k: &Kernel, path: &str, mut args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) ->
         return Ok(Exec { args, env });
     }
     // Anything without a `#!` line is left to dash, which runs it itself.
-    let text = k.fs.read(path).map_err(errno)?;
+    let text = k.script(path)?;
     let line = text.split(|&b| b == b'\n').next().unwrap_or(&[]);
     let line = line.strip_prefix(b"#!").ok_or(ENOEXEC)?;
     let line = String::from_utf8_lossy(line).into_owned();
@@ -266,111 +327,142 @@ fn resolve(k: &Kernel, path: &str, mut args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) ->
 }
 
 pub fn linker(engine: &Engine) -> Result<Linker<State>> {
-    /// A call answered by the kernel alone.
-    macro_rules! simple {
-        ($l:ident, $name:literal, |$k:ident, $pid:ident $(, $arg:ident)*| $body:expr) => {
-            $l.func_wrap("os", $name, |c: Ctx $(, $arg: i32)*| -> i32 {
+    let mut l = Linker::new(engine);
+    /// Define `os.$name`: what it counts as, and its answer.
+    macro_rules! call {
+        ($name:literal, $work:expr, |$c:ident $(, $arg:ident)*| $body:expr) => {
+            l.func_wrap_async("os", $name, |mut $c: Ctx<'_>, ($($arg,)*): ($(call!(@int $arg),)*)| {
+                Box::new(async move {
+                    pay(&mut $c, $work).await;
+                    let answer: Result<i32> = $body;
+                    answer
+                })
+            })?;
+        };
+        (@int $arg:ident) => { i32 };
+    }
+    /// The same, answered by the kernel for this process.
+    macro_rules! kernel {
+        ($name:literal, $work:expr, |$k:ident, $pid:ident $(, $arg:ident)*| $body:expr) => {
+            call!($name, $work, |c $(, $arg)*| {
                 let ($pid, kernel) = (c.data().pid, c.data().kernel.clone());
                 #[allow(unused_mut, reason = "some calls only read")]
                 let mut $k = kernel.borrow();
-                $body
-            })?;
-        };
-    }
-    /// The same with one path first.
-    macro_rules! on_path {
-        ($l:ident, $name:literal, |$k:ident, $pid:ident, $path:ident $(, $arg:ident)*| $body:expr) => {
-            $l.func_wrap("os", $name, |mut c: Ctx, p: i32 $(, $arg: i32)*| -> Result<i32> {
-                let $path = path(&mut c, p)?;
-                let ($pid, kernel) = (c.data().pid, c.data().kernel.clone());
-                let mut $k = kernel.borrow();
-                let _ = $pid;
                 Ok($body)
-            })?;
+            });
         };
     }
-    let mut l = Linker::new(engine);
-    l.func_wrap("os", "setjmp", |mut c: Ctx, buf: i32| {
-        suspend(&mut c, Action::Setjmp(buf))
-    })?;
-    l.func_wrap("os", "longjmp", |mut c: Ctx, buf: i32, v: i32| {
-        suspend(&mut c, Action::Longjmp(buf, v)).map(drop)
-    })?;
-    l.func_wrap("os", "fork", |mut c: Ctx| suspend(&mut c, Action::Fork))?;
-    l.func_wrap("os", "suspend", |mut c: Ctx| {
-        blocking(&mut c, Action::Suspend)
-    })?;
-    l.func_wrap("os", "sleep", |mut c: Ctx, ms: i32| {
+    call!("setjmp", 5, |c, buf| suspend(&mut c, Action::Setjmp(buf)));
+    call!("fork", 100, |c| suspend(&mut c, Action::Fork));
+    call!("suspend", 1, |c| blocking(&mut c, Action::Suspend));
+    call!("sleep", 1, |c, ms| {
         let until = c.data().kernel.borrow().now() + i64::from(ms.max(0));
         // Always give way, so that `sleep(0)` in a loop is not a busy loop.
         suspend(&mut c, Action::Sleep(until))
-    })?;
-    l.func_wrap("os", "read", |mut c: Ctx, fd: i32, p: i32, n: i32| {
-        blocking(&mut c, Action::Read(fd, p, n))
-    })?;
-    l.func_wrap("os", "write", |mut c: Ctx, fd: i32, p: i32, n: i32| {
-        blocking(&mut c, Action::Write(fd, p, n))
-    })?;
-    l.func_wrap(
-        "os",
-        "wait",
-        |mut c: Ctx, status: i32, flags: i32, which: i32| {
-            let action = Action::Wait(status, which);
-            if flags & 1 == 0 {
-                return blocking(&mut c, action);
-            }
+    });
+    call!("ready", 1, |c, fd, ms| {
+        let now = c.data().kernel.borrow().now();
+        let until = (ms >= 0).then(|| now + i64::from(ms));
+        blocking(&mut c, Action::Ready(fd, until))
+    });
+    call!("read", 5, |c, fd, p, n| blocking(
+        &mut c,
+        Action::Read(fd, p, n)
+    ));
+    call!("write", FILE_WORK, |c, fd, p, n| blocking(
+        &mut c,
+        Action::Write(fd, p, n)
+    ));
+    call!("wait", 1, |c, status, flags, which| {
+        let action = Action::Wait(status, which);
+        if flags & 1 == 0 {
+            blocking(&mut c, action)
+        } else {
             let (kernel, pid) = (c.data().kernel.clone(), c.data().pid);
             let m = memory(&mut c)?;
             Ok(poll(&kernel, pid, action, m.data_mut(&mut c))?.unwrap_or(0))
-        },
-    )?;
-    on_path!(l, "open", |k, pid, path, flags| k.open(pid, &path, flags));
-    on_path!(l, "mkdir", |k, pid, path| k.mkdir(&path));
-    on_path!(l, "unlink", |k, pid, path, dir| k.unlink(&path, dir != 0));
-    simple!(l, "close", |k, pid, fd| k.close(pid, fd));
-    simple!(l, "dup", |k, pid, fd, arg, mode| k.dup(pid, fd, arg, mode));
-    simple!(l, "seek", |k, pid, fd, offset, whence| k
+        }
+    });
+    kernel!("close", 1, |k, pid, fd| k.close(pid, fd));
+    kernel!("dup", 1, |k, pid, fd, arg, mode| k.dup(pid, fd, arg, mode));
+    kernel!("flags", 1, |k, pid, fd| k.flags(pid, fd));
+    kernel!("seek", 1, |k, pid, fd, offset, whence| k
         .seek(pid, fd, offset, whence));
-    simple!(l, "truncate", |k, pid, fd, len| k.truncate(pid, fd, len));
-    simple!(l, "getpid", |_k, pid| pid);
-    l.func_wrap("os", "ignore", |c: Ctx, signal: i32, ignored: i32| {
-        let mut k = c.data().kernel.borrow();
-        if let Some(entry) = k.table.get_mut(&c.data().pid)
-            && signal == SIGINT
-        {
-            entry.ignores_int = ignored != 0;
+    kernel!("truncate", FILE_WORK, |k, pid, fd, len| k
+        .truncate(pid, fd, len));
+    kernel!("pending", 1, |k, pid| k.take_signal(pid));
+    kernel!("tty_mode", 1, |k, pid, set| {
+        if set >= 0 {
+            k.terminal.set_mode(set, pid);
         }
-    })?;
-    l.func_wrap("os", "kill", |c: Ctx, pid: i32, signal: i32| {
-        if pid == c.data().pid && signal != 0 {
-            bail!(Leave::Exit(signal & 127));
+        k.terminal.mode()
+    });
+    kernel!("tty_size", 1, |k, _pid| {
+        let (rows, cols) = k.terminal.size();
+        i32::from(rows) << 16 | i32::from(cols)
+    });
+    kernel!("signal", 1, |k, pid, signal, action| {
+        if let Some(entry) = k.table.get_mut(&pid) {
+            match signal {
+                SIGINT => {
+                    entry.on_interrupt = match action {
+                        0 => Handling::Default,
+                        1 => Handling::Ignore,
+                        _ => Handling::Handle,
+                    }
+                }
+                SIGWINCH => entry.on_resize = action > 1,
+                _ => {}
+            }
         }
-        Ok(c.data().kernel.borrow().kill(pid, signal))
-    })?;
-    l.func_wrap("os", "rename", |mut c: Ctx, from: i32, to: i32| {
+        0
+    });
+    call!("getpid", 1, |c| Ok(c.data().pid));
+    call!("open", FILE_WORK, |c, p, flags| {
+        let path = path(&mut c, p)?;
+        Ok(c.data().kernel.borrow().open(c.data().pid, &path, flags))
+    });
+    call!("mkdir", FILE_WORK, |c, p| {
+        let path = path(&mut c, p)?;
+        Ok(c.data().kernel.borrow().mkdir(&path))
+    });
+    call!("unlink", FILE_WORK, |c, p, directory| {
+        let path = path(&mut c, p)?;
+        Ok(c.data().kernel.borrow().unlink(&path, directory != 0))
+    });
+    call!("rename", HOST_WORK / 2, |c, from, to| {
         let (from, to) = (path(&mut c, from)?, path(&mut c, to)?);
         Ok(c.data().kernel.borrow().rename(&from, &to))
-    })?;
-    l.func_wrap("os", "fdpath", |mut c: Ctx, fd: i32, out: i32, max: i32| {
+    });
+    call!("kill", 5, |c, pid, signal| {
+        if pid == c.data().pid && (1..32).contains(&signal) {
+            Err(Leave::Exit(signal).into())
+        } else {
+            Ok(c.data().kernel.borrow().kill(pid, signal))
+        }
+    });
+    call!("fdpath", 2, |c, fd, out, max| {
         let found = c.data().kernel.borrow().path_of(c.data().pid, fd);
         match found {
-            Ok(path) if path.len() < max as usize => {
+            Ok(path) if path.len() < usize::try_from(max).unwrap_or(0) => {
                 put(&mut c, out, &[path.as_bytes(), b"\0"].concat())?;
                 Ok(0)
             }
             Ok(_) => Ok(-EINVAL),
             Err(e) => Ok(-e),
         }
-    })?;
-    l.func_wrap("os", "pipe", |mut c: Ctx, p: i32| {
+    });
+    call!("pipe", 2, |c, p| {
         let ends = c.data().kernel.borrow().pipe(c.data().pid);
-        if let Some(&e) = ends.iter().find(|e| **e < 0) {
-            return Ok(e);
+        match ends {
+            Ok(ends) => {
+                put(&mut c, p, &ends.map(i32::to_le_bytes).concat())?;
+                Ok(0)
+            }
+            Err(e) => Ok(-e),
         }
-        put(&mut c, p, &ends.map(i32::to_le_bytes).concat())?;
-        Ok(0)
-    })?;
-    l.func_wrap("os", "stat", |mut c: Ctx, p: i32, fd: i32, out: i32| {
+    });
+    call!("stat", 5, |c, p, fd, out| {
         let path = path(&mut c, p)?;
         let found = {
             let k = c.data().kernel.borrow();
@@ -380,44 +472,44 @@ pub fn linker(engine: &Engine) -> Result<Linker<State>> {
                 k.stat(&path)
             }
         };
-        Ok(match found {
+        match found {
             Ok((mode, size)) => {
-                let info = [mode.to_le_bytes(), size.to_le_bytes()].concat();
-                put(&mut c, out, &info)?;
-                0
+                put(
+                    &mut c,
+                    out,
+                    &[mode.to_le_bytes(), size.to_le_bytes()].concat(),
+                )?;
+                Ok(0)
             }
-            Err(e) => -e,
-        })
+            Err(e) => Ok(-e),
+        }
+    });
+    call!("readdir", 20, |c, p, index, out, max| {
+        let path = path(&mut c, p)?;
+        let names = c.data().kernel.borrow().list(&path);
+        let name = names.into_iter().nth(index as u32 as usize);
+        match name.filter(|n| n.len() < usize::try_from(max).unwrap_or(0)) {
+            Some(name) => {
+                put(&mut c, out, &[name.as_bytes(), b"\0"].concat())?;
+                Ok(1)
+            }
+            None => Ok(0),
+        }
+    });
+    call!("execve", FILE_WORK, |c, p, argv, env, cwd| {
+        let (path, cwd) = (path(&mut c, p)?, cstr(&mut c, cwd)?);
+        let args = strings(&mut c, argv)?;
+        let mut env = strings(&mut c, env)?;
+        env.push([b"COMPUTER_CWD=", &cwd[..]].concat());
+        let found = resolve(&c.data().kernel.borrow(), &path, args, env);
+        match found {
+            Ok(exec) => Err(Leave::Exec(exec).into()),
+            Err(e) => Ok(-e),
+        }
+    });
+    l.func_wrap("os", "longjmp", |mut c: Ctx, buf: i32, v: i32| {
+        suspend(&mut c, Action::Longjmp(buf, v)).map(drop)
     })?;
-    l.func_wrap(
-        "os",
-        "readdir",
-        |mut c: Ctx, p: i32, index: i32, out: i32, max: i32| {
-            let path = path(&mut c, p)?;
-            let names = c.data().kernel.borrow().list(&path);
-            let name = names.into_iter().nth(index as u32 as usize);
-            let Some(name) = name.filter(|n| n.len() < max as usize) else {
-                return Ok(0);
-            };
-            put(&mut c, out, &[name.as_bytes(), b"\0"].concat())?;
-            Ok(1)
-        },
-    )?;
-    l.func_wrap(
-        "os",
-        "execve",
-        |mut c: Ctx, p: i32, argv: i32, env: i32, cwd: i32| {
-            let (path, cwd) = (path(&mut c, p)?, cstr(&mut c, cwd)?);
-            let args = strings(&mut c, argv)?;
-            let mut env = strings(&mut c, env)?;
-            env.push([b"COMPUTER_CWD=", &cwd[..]].concat());
-            let found = resolve(&c.data().kernel.borrow(), &path, args, env);
-            match found {
-                Ok(exec) => Err(Leave::Exec(exec).into()),
-                Err(e) => Ok(-e),
-            }
-        },
-    )?;
     l.func_wrap("os", "exit", |code: i32| -> Result<()> {
         Err(Leave::Exit((code & 255) << 8).into())
     })?;
@@ -502,16 +594,17 @@ pub struct Wasm {
     module: usize,
     jumps: HashMap<i32, Saved>,
     pub waiting: Option<Action>,
-    /// Deliver an interrupt to the waiting call.
-    pub signal: bool,
 }
 type Turn = Pin<Box<dyn Future<Output = (Box<Wasm>, Result<()>)> + Send>>;
 /// Between slices the future owns the instance; otherwise it is at hand.
 pub enum Process {
+    /// Its program is still being compiled for this server.
+    Starting(Exec),
     Ready(Box<Wasm>),
     Computing(Turn),
 }
 pub enum Progress {
+    Starting(Exec),
     /// Used up its slice.
     Computing(Turn),
     /// Did something and goes on.
@@ -531,7 +624,7 @@ fn now<T>(future: impl Future<Output = Result<T>>) -> Result<T> {
 }
 
 impl Wasm {
-    fn instantiate(host: &Host, pid: i32, root: bool, module: usize, exec: Exec) -> Result<Self> {
+    fn instantiate(host: &Host, pid: i32, module: usize, exec: Exec) -> Result<Self> {
         let code = programs::module(module).map_err(|e| format_err!("{e}"))?;
         let state = State {
             kernel: host.kernel.clone(),
@@ -541,8 +634,9 @@ impl Wasm {
             resume: None,
             stack: 0,
             memory: 0,
+            last_growth: 0,
+            work: 0,
             computer_used: host.memory_used.clone(),
-            root,
         };
         let mut store = Store::new(code.engine(), state);
         store.limiter(|s| s);
@@ -555,14 +649,13 @@ impl Wasm {
             module,
             jumps: HashMap::new(),
             waiting: None,
-            signal: false,
         })
     }
-    pub fn start(host: &Host, pid: i32, root: bool, exec: Exec) -> Result<Box<Self>> {
+    pub fn start(host: &Host, pid: i32, exec: Exec) -> Result<Box<Self>> {
         let name = exec.args.first().map(|a| String::from_utf8_lossy(a));
         let module = name.and_then(|n| programs::find(&n));
         let module = module.ok_or_else(|| format_err!("no such program"))?;
-        let mut p = Self::instantiate(host, pid, root, module, exec)?;
+        let mut p = Self::instantiate(host, pid, module, exec)?;
         let malloc = p
             .instance
             .get_typed_func::<i32, i32>(&mut p.store, "malloc")?;
@@ -597,7 +690,7 @@ impl Wasm {
         let frames = data.get(at + 8..end);
         Ok(Saved {
             frames: frames.ok_or_else(|| format_err!("damaged stack"))?.to_vec(),
-            sp: sp.get(&mut self.store).unwrap_i32(),
+            sp: sp.get(&mut self.store).i32().unwrap_or(0),
         })
     }
     fn restore(&mut self, saved: &Saved) -> Result<()> {
@@ -617,13 +710,14 @@ impl Wasm {
     /// After `Progress::Fork`: the child as process `pid`.
     pub fn fork(&mut self, host: &Host, pid: i32) -> Result<Box<Self>> {
         let exec = self.store.data().exec.clone();
-        let mut child = Self::instantiate(host, pid, false, self.module, exec)?;
+        let mut child = Self::instantiate(host, pid, self.module, exec)?;
         child.store.data_mut().stack = self.store.data().stack;
         let (from, to) = (self.memory()?, child.memory()?);
-        let missing = from.size(&self.store) - to.size(&child.store);
+        let missing = from.size(&self.store).saturating_sub(to.size(&child.store));
         now(to.grow_async(&mut child.store, missing))?;
-        to.data_mut(&mut child.store)
-            .copy_from_slice(from.data(&self.store));
+        let (from, to) = (from.data(&self.store), to.data_mut(&mut child.store));
+        ensure!(from.len() == to.len(), "no such memory");
+        to.copy_from_slice(from);
         let sp = self.global("__stack_pointer")?.get(&mut self.store);
         child.global("__stack_pointer")?.set(&mut child.store, sp)?;
         child.jumps = self.jumps.clone();
@@ -637,13 +731,15 @@ impl Wasm {
 
     /// Answer the call this process waits in, if possible.
     fn answer(&mut self) -> Result<bool> {
-        if std::mem::take(&mut self.signal) && self.waiting.take().is_some() {
-            self.rewind(-EINTR)?;
-        }
         let Some(action) = self.waiting else {
             return Ok(true);
         };
         let (kernel, pid) = (self.store.data().kernel.clone(), self.store.data().pid);
+        if kernel.borrow().signalled(pid) {
+            self.waiting = None;
+            self.rewind(-EINTR)?;
+            return Ok(true);
+        }
         let m = self.memory()?;
         match poll(&kernel, pid, action, m.data_mut(&mut self.store))? {
             None => Ok(false),
@@ -664,6 +760,11 @@ impl Wasm {
         match action {
             Action::Setjmp(buf) => {
                 let saved = self.save()?;
+                // Buffers on the C stack below its end belong to functions that returned.
+                self.jumps
+                    .retain(|&at, _| at >= C_STACK_BYTES || at >= saved.sp);
+                let held: usize = self.jumps.values().map(|s| s.frames.len()).sum();
+                ensure!(held + saved.frames.len() <= JUMP_BYTES, "too deep");
                 self.jumps.insert(buf, saved);
                 self.rewind(0)?;
             }
@@ -680,10 +781,15 @@ impl Wasm {
 }
 
 impl Process {
+    /// It waits for something, rather than computing.
+    pub fn waits(&self) -> bool {
+        matches!(self, Self::Ready(p) if p.waiting.is_some())
+    }
     /// Run for at most one slice.
     pub fn step(self) -> Progress {
         let mut turn = match self {
             Process::Computing(turn) => turn,
+            Process::Starting(exec) => return Progress::Starting(exec),
             Process::Ready(mut p) => match p.answer() {
                 Ok(false) => return Progress::Waiting(p),
                 Ok(true) => Box::pin(async move {

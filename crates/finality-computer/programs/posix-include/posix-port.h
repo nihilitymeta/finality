@@ -1,4 +1,4 @@
-/* Force-included after sys/port.h: declarations only toybox needs. */
+/* Force-included after sys/port.h: what toybox and vim need besides. */
 #pragma once
 #include <stdio.h>
 #define sigjmp_buf jmp_buf
@@ -45,9 +45,16 @@ int settimeofday(const struct timeval *, const void *);
 int clock_settime(clockid_t, const struct timespec *);
 FILE *popen(const char *, const char *);
 int pclose(FILE *);
+char *mkdtemp(char *);
 struct passwd;
 struct group;
 int getpwnam_r(const char *, struct passwd *, char *, size_t, struct passwd **);
 int getgrnam_r(const char *, struct group *, char *, size_t, struct group **);
 #define BLKGETSIZE64 0x1272
 int system(const char *);
+#include <sys/wait.h>
+#define ITIMER_REAL 0
+struct itimerval { struct timeval it_interval, it_value; };
+/* Vim limits searches with it: without, a slow pattern runs until Ctrl+Alt+C. */
+#define setitimer(a, b, c) 0
+#define sigpending(s) (*(s) = 0, 0)

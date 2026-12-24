@@ -225,8 +225,8 @@ deleted on player leave or server stop, not persisted; pipeline side effects
 are not rolled back when a later stage fails. See `finality/examples/terminal_dev/README.md`.
 
 With `dev-computer-fixture`, the server raises `computer_use(player, screen)` when a player
-right-clicks a developer computer, and `computer_screen(player, screen)` when the computer they use
-prints something. `computer_close(player)` says that the player walked away. `screen` is the whole
-text; its last line is the prompt. From a key or paste event of the
-`finality_terminal_dev:computer` window, `horizon.dev_terminal_run(line)` types a line into it
-(`"\3"` is Ctrl+C, `"\4"` Ctrl+D) and returns a refusal or an empty string.
+right-clicks a developer computer, `computer_screen(player, screen)` when its screen changes, and
+`computer_close(player)` when the player walked away or the computer is gone. `screen.rows` lists
+rows of `{ at, width, text, color?, background? }` in character cells, and `screen.cursor` is
+`{ row, column }` or nil, all counted from 0. Keys, text, pastes and scrolling in the
+`finality_terminal_dev:computer` window go straight to the computer; scripts do not see them.

@@ -44,6 +44,7 @@ int sigfillset(sigset_t *);
 int sigemptyset(sigset_t *);
 int kill(int, int);
 int killpg(int, int);
+int sigismember(const sigset_t *, int);
 int sigaddset(sigset_t *, int);
 int raise(int);
 char *strsignal(int);

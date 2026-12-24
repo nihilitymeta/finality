@@ -1,5 +1,6 @@
 //! The compiled programs, shared by all computers. `build-programs.sh` makes them.
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use wasmtime::{Config, Engine, Module, Result};
 
 macro_rules! embed {
@@ -7,13 +8,14 @@ macro_rules! embed {
         include_bytes!(concat!(env!("OUT_DIR"), "/", $name))
     };
 }
-static SOURCES: [&[u8]; 3] = [
+static SOURCES: [&[u8]; 4] = [
     embed!("dash.wasm"),
     embed!("toybox.wasm"),
     embed!("luau.wasm"),
+    embed!("vim.wasm"),
 ];
 static TOYBOX: &str = include_str!(concat!(env!("OUT_DIR"), "/toybox.names"));
-static MODULES: [OnceLock<Result<Module, String>>; 3] = [const { OnceLock::new() }; 3];
+static MODULES: [OnceLock<Result<Module, String>>; 4] = [const { OnceLock::new() }; 4];
 
 /// Whether this build contains the programs.
 pub fn available() -> bool {
@@ -24,11 +26,14 @@ pub fn find(name: &str) -> Option<usize> {
     match name {
         "sh" => Some(0),
         "luau" => Some(2),
+        "vim" | "vi" => Some(3),
         _ => TOYBOX.lines().any(|n| n == name).then_some(1),
     }
 }
 pub fn names() -> impl Iterator<Item = &'static str> {
-    ["sh", "luau"].into_iter().chain(TOYBOX.lines())
+    ["sh", "luau", "vim", "vi"]
+        .into_iter()
+        .chain(TOYBOX.lines())
 }
 
 pub fn engine() -> Result<&'static Engine, String> {
@@ -54,12 +59,24 @@ pub fn module(which: usize) -> Result<&'static Module, String> {
     });
     module.as_ref().map_err(Clone::clone)
 }
+/// Whether `module` answers at once for `/bin/<name>`. Compiling takes up to seconds, so it is
+/// done elsewhere.
+pub fn ready(name: &str) -> bool {
+    let Some(which) = find(name) else { return true };
+    if MODULES[which].get().is_none() {
+        static STARTED: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
+        if !STARTED[which].swap(true, Ordering::Relaxed) {
+            let thread = std::thread::Builder::new().name("computer programs".into());
+            let compile = move || drop(module(which));
+            // Without a thread the caller compiles.
+            return thread.spawn(compile).is_err();
+        }
+    }
+    MODULES[which].get().is_some()
+}
 /// Compile everything in the background, so that no computer waits for it later.
 pub fn preload() {
-    for which in 0..SOURCES.len() {
-        let name = "computer programs".to_owned();
-        let _ = std::thread::Builder::new().name(name).spawn(move || {
-            let _ = module(which);
-        });
+    for name in names().filter(|n| find(n) != Some(1)).chain(["cat"]) {
+        ready(name);
     }
 }

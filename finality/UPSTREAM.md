@@ -18,7 +18,7 @@ Policy: **no workflow runs unless the owner asks for one.** Every workflow in `.
 
 ## Modified upstream files
 
-Keep this table up to date whenever a Finality change edits a file outside `crates/finality-lua/`, `crates/finality-ui/`, `crates/finality-nav/`, `crates/finality-shell/`, `crates/finality-computer/`, or `finality/`.
+Keep this table up to date whenever a Finality change edits a file outside `crates/finality-lua/`, `crates/finality-ui/`, `crates/finality-nav/`, `crates/finality-shell/`, `crates/finality-vfs/`, `crates/finality-computer/`, or `finality/`.
 
 | File | Why it is modified |
 | --- | --- |

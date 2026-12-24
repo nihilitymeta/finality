@@ -180,6 +180,65 @@ impl Filesystem {
         }
     }
 
+    /// Move a file, replacing a file at `to`, or a directory with all it holds, replacing an
+    /// empty directory. The directory `to` is in must exist.
+    pub fn rename(&mut self, from: &str, to: &str) -> Result<(), Error> {
+        if !valid_path(from, false) || !valid_path(to, false) {
+            return Err(Error::InvalidPath);
+        }
+        let parent = &to[..to.rfind('/').unwrap_or(0)];
+        self.list(if parent.is_empty() { "/" } else { parent })?;
+        if self.files.contains_key(from) {
+            if self.directory(to) {
+                return Err(Error::IsDirectory);
+            }
+            if from != to
+                && let Some(data) = self.files.remove(from)
+            {
+                let old = self.files.insert(to.to_owned(), data);
+                self.total -= old.map_or(0, |d| d.len());
+            }
+            return Ok(());
+        }
+        if self.has_file_ancestor(from) {
+            return Err(Error::NotDirectory);
+        }
+        if !self.directory(from) {
+            return Err(Error::NotFound);
+        }
+        if from == to {
+            return Ok(());
+        }
+        let inside = |p: &str| p.strip_prefix(from).is_some_and(|t| t.starts_with('/'));
+        if inside(to) {
+            return Err(Error::InvalidPath);
+        }
+        if self.files.contains_key(to) {
+            return Err(Error::NotDirectory);
+        }
+        if self.occupied(to) {
+            return Err(Error::NotEmpty);
+        }
+        let moved = |p: &str| format!("{to}{}", &p[from.len()..]);
+        let files = self.files.keys().filter(|p| inside(p));
+        let files: Vec<String> = files.cloned().collect();
+        let dirs = self.dirs.iter().filter(|p| *p == from || inside(p));
+        let dirs: Vec<String> = dirs.cloned().collect();
+        if files.iter().chain(&dirs).any(|p| moved(p).len() > MAX_PATH) {
+            return Err(Error::LimitExceeded);
+        }
+        for path in files {
+            if let Some(data) = self.files.remove(&path) {
+                self.files.insert(moved(&path), data);
+            }
+        }
+        for path in dirs {
+            self.dirs.remove(&path);
+            self.dirs.insert(moved(&path));
+        }
+        Ok(())
+    }
+
     /// Sorted names of immediate children, not host paths.
     pub fn list(&self, path: &str) -> Result<Vec<String>, Error> {
         if !valid_path(path, true) {
@@ -376,6 +435,32 @@ mod tests {
         for n in 8..bytes.len() {
             assert!(Filesystem::from_snapshot(&bytes[..n]).is_err());
         }
+    }
+
+    #[test]
+    fn rename_keeps_contents_and_quotas() {
+        let mut fs = Filesystem::new();
+        fs.mkdir("/a").unwrap();
+        for i in 0..MAX_FILES - 1 {
+            fs.write(&format!("/a/{i}"), b"xy").unwrap();
+        }
+        fs.rename("/a", "/b").unwrap();
+        assert_eq!(fs.list("/").unwrap(), ["b"]);
+        assert_eq!(fs.list("/b").unwrap().len(), MAX_FILES - 1);
+        fs.rename("/b/1", "/b/2").unwrap();
+        assert_eq!(fs.total, 2 * (MAX_FILES - 2));
+        assert_eq!(fs.rename("/b", "/b/c"), Err(Error::InvalidPath));
+        assert_eq!(fs.rename("/b/2", "/no/x"), Err(Error::NotFound));
+        assert_eq!(fs.rename("/no", "/x"), Err(Error::NotFound));
+        assert_eq!(fs.rename("/b/2", "/b"), Err(Error::IsDirectory));
+        assert_eq!(fs.rename("/b", "/b/2"), Err(Error::InvalidPath));
+        fs.mkdir("/c").unwrap();
+        assert_eq!(fs.rename("/c", "/b"), Err(Error::NotEmpty));
+        assert_eq!(fs.rename("/c", "/b/3"), Err(Error::NotDirectory));
+        let long = format!("/{}", "x".repeat(MAX_PATH - 3));
+        assert_eq!(fs.rename("/b", &long), Err(Error::LimitExceeded));
+        let same = Filesystem::from_snapshot(&fs.snapshot()).unwrap();
+        assert_eq!(same, fs);
     }
 
     #[test]

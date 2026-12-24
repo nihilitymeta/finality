@@ -13,13 +13,13 @@ fn main() {
     });
     let mut last = std::time::Instant::now();
     loop {
-        if let Some(event) = host.wait(Duration::from_millis(20)) {
+        for event in host.wait(Duration::from_millis(20)) {
             print!("{}", event.output);
             let _ = std::io::stdout().flush();
             last = std::time::Instant::now();
         }
         match lines.try_recv() {
-            Ok(line) => drop(host.type_text(1, line + "\n")),
+            Ok(line) => drop(host.input(1, finality_computer::Input::Text(line + "\n"))),
             Err(std::sync::mpsc::TryRecvError::Disconnected)
                 if last.elapsed() > Duration::from_secs(1) =>
             {

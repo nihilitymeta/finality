@@ -27,7 +27,10 @@ static bool terminal;
 static void flush() {
     for (size_t at = 0; at < pending.size();) {
         ssize_t n = write(1, pending.data() + at, pending.size() - at);
-        if (n <= 0) break;
+        if (n < 0) {
+            dprintf(2, "luau: cannot write: %s\n", strerror(errno));
+            _exit(1);
+        }
         at += size_t(n);
     }
     pending.clear();
@@ -74,8 +77,8 @@ static bool input(std::string& line) {
 static int l_read(lua_State* L) {
     flush();
     std::string line;
-    if (!input(line)) return 0;
-    lua_pushlstring(L, line.data(), line.size());
+    if (input(line)) lua_pushlstring(L, line.data(), line.size());
+    else lua_pushnil(L);
     return 1;
 }
 static int l_sleep(lua_State* L) {
@@ -142,7 +145,12 @@ static int fs_list(lua_State* L) {
 }
 static int fs_kind(lua_State* L) {
     struct stat s;
-    if (stat(luaL_checkstring(L, 1), &s)) return 0;
+    const char* path = luaL_checkstring(L, 1);
+    if (stat(path, &s)) {
+        if (errno != ENOENT && errno != ENOTDIR) fail(L, path);
+        lua_pushnil(L);
+        return 1;
+    }
     lua_pushstring(L, S_ISDIR(s.st_mode) ? "directory" : S_ISREG(s.st_mode) ? "file" : "device");
     return 1;
 }
@@ -167,10 +175,10 @@ static int l_sh(lua_State* L) {
     }
     close(p[1]);
     std::string out;
-    slurp(p[0], out);
+    bool read = slurp(p[0], out);
     close(p[0]);
     int status = 0;
-    waitpid(pid, &status, 0);
+    if (waitpid(pid, &status, 0) < 0 || !read) fail(L, "sh");
     lua_pushlstring(L, out.data(), out.size());
     lua_pushinteger(L, WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status));
     return 2;
@@ -218,9 +226,19 @@ static int l_require(lua_State* L) {
     lua_pop(L, 1);
     lua_pushboolean(L, 0);
     lua_setfield(L, -2, real);
-    if (!compile(L, source, path)) lua_error(L);
-    lua_call(L, 0, 1);
-    if (lua_isnil(L, -1) || lua_isboolean(L, -1)) luaL_error(L, "module '%s' must return a value", name.c_str());
+    bool ok = compile(L, source, path) && lua_pcall(L, 0, 1, 0) == 0;
+    if (ok && (lua_isnil(L, -1) || lua_isboolean(L, -1))) {
+        lua_pop(L, 1);
+        lua_pushfstring(L, "module '%s' must return a value", name.c_str());
+        ok = false;
+    }
+    if (!ok) {
+        // It may be tried again.
+        lua_pushnil(L);
+        lua_setfield(L, -3, real);
+        free(real);
+        lua_error(L);
+    }
     lua_pushvalue(L, -1);
     lua_setfield(L, -3, real);
     free(real);

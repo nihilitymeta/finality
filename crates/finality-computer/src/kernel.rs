@@ -1,6 +1,7 @@
 //! What the processes of one computer share: files, pipes, the terminal and the process table.
 //! Nothing here touches the host.
-use crate::programs;
+use crate::terminal::Terminal;
+use crate::{programs, system};
 use finality_vfs::{Error as FsError, Filesystem};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -28,13 +29,13 @@ pub const ESRCH: i32 = 71;
 pub const SIGINT: i32 = 2;
 pub const SIGCRASH: i32 = 11;
 pub const SIGPIPE: i32 = 13;
+pub const SIGWINCH: i32 = 28;
 
 const PIPE_BYTES: usize = 64 * 1024;
-/// A program printing faster than the screen takes it waits.
-const TERMINAL_BYTES: usize = 32 * 1024;
-const INPUT_BYTES: usize = 16 * 1024;
 const MAX_FDS: usize = 64;
 const MAX_TABLE: usize = 4096;
+/// Bytes of deleted files kept for programs that have them open.
+const MAX_GONE: usize = 1 << 20;
 const DIR: i32 = 0o040000;
 
 /// Only ever used by one thread at a time; a lock because Wasmtime moves its state.
@@ -49,9 +50,20 @@ impl<T> Locked<T> {
 }
 
 pub struct Open {
+    /// Follows the file when it is renamed.
     path: String,
+    /// The contents, once the file was deleted or replaced.
+    gone: Option<Vec<u8>>,
     offset: usize,
     flags: i32,
+}
+impl Open {
+    fn reads(&self) -> bool {
+        self.flags & 3 != 1
+    }
+    fn writes(&self) -> bool {
+        self.flags & 3 != 0
+    }
 }
 #[derive(Default)]
 pub struct Pipe {
@@ -79,8 +91,23 @@ pub struct Entry {
     pub fds: Fds,
     /// Set once finished, in the format `waitpid` reports.
     pub status: Option<i32>,
-    /// Ctrl+C does not end it: a background job.
-    pub ignores_int: bool,
+    /// What Ctrl+C does.
+    pub on_interrupt: Handling,
+    /// It wants to know when the window changes its size.
+    pub on_resize: bool,
+    /// Signals to deliver, one bit each.
+    pub pending: u32,
+    /// Ctrl+C came while it computed.
+    pub interrupt: bool,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Handling {
+    /// End the process.
+    Default,
+    /// A background job.
+    Ignore,
+    /// Tell the process.
+    Handle,
 }
 /// `None`: the call must wait.
 pub type Reply = Option<i32>;
@@ -89,15 +116,14 @@ pub struct Kernel {
     pub fs: Filesystem,
     /// Counts changes to `fs`.
     pub changes: u64,
-    pub input: VecDeque<u8>,
-    /// Ctrl+D: the next read finds the end of its input.
-    pub eof: bool,
+    pub terminal: Terminal,
+    /// What programs printed since it was last taken.
     pub output: Vec<u8>,
     pub table: BTreeMap<i32, Entry>,
-    /// Ctrl+C while the login shell computes.
-    pub interrupt: bool,
     /// Processes ended by others, with the signal.
-    pub killed: Vec<(i32, i32)>,
+    pub killed: BTreeMap<i32, i32>,
+    /// The login shell is still dash, not a program it was replaced with.
+    pub login: bool,
     started: Instant,
 }
 
@@ -106,12 +132,11 @@ impl Kernel {
         Self {
             fs,
             changes: 0,
-            input: VecDeque::new(),
-            eof: false,
+            terminal: Terminal::new(),
             output: Vec::new(),
             table: BTreeMap::new(),
-            interrupt: false,
-            killed: Vec::new(),
+            killed: BTreeMap::new(),
+            login: true,
             started: Instant::now(),
         }
     }
@@ -127,20 +152,85 @@ impl Kernel {
     pub fn live(&self) -> usize {
         self.table.values().filter(|e| e.status.is_none()).count()
     }
-    fn is_root(&self, pid: i32) -> bool {
-        self.table.get(&pid).is_some_and(|e| e.parent == -1)
+    fn is_login(&self, pid: i32) -> bool {
+        self.login && self.table.get(&pid).is_some_and(|e| e.parent == -1)
     }
     /// A message from the computer itself.
     pub fn print(&mut self, text: &str) {
         self.output.extend_from_slice(text.as_bytes());
+        self.terminal.print(text.as_bytes());
     }
-    /// Text typed at the terminal. False if too much is waiting already.
-    pub fn type_text(&mut self, text: &str) -> bool {
-        let fits = self.input.len() + text.len() <= INPUT_BYTES;
-        if fits {
-            self.input.extend(text.bytes());
+    /// The next signal to deliver to a process, or 0.
+    pub fn take_signal(&mut self, pid: i32) -> i32 {
+        let Some(entry) = self.table.get_mut(&pid).filter(|e| e.pending != 0) else {
+            return 0;
+        };
+        let signal = entry.pending.trailing_zeros();
+        entry.pending &= !(1 << signal);
+        signal as i32
+    }
+    pub fn signalled(&self, pid: i32) -> bool {
+        self.table.get(&pid).is_some_and(|e| e.pending != 0)
+    }
+    /// A file's contents, the computer's own first.
+    fn contents(&self, path: &str) -> Result<&[u8], i32> {
+        match system::find(path) {
+            Some(system::Found::File(data)) => Ok(data),
+            Some(system::Found::Directory) => Err(EISDIR),
+            None => self.fs.read(path).map_err(errno),
         }
-        fits
+    }
+    fn data<'a>(&'a self, open: &'a Open) -> Result<&'a [u8], i32> {
+        match &open.gone {
+            Some(data) => Ok(data),
+            None => self.contents(&open.path),
+        }
+    }
+    fn store(&mut self, open: &mut Open, data: Vec<u8>) -> i32 {
+        if data.len() > finality_vfs::MAX_FILE_BYTES {
+            return -EFBIG;
+        }
+        if open.gone.is_some() {
+            open.gone = Some(data);
+            return 0;
+        }
+        let result = self.fs.write(&open.path, &data);
+        self.changed(result)
+    }
+    /// Every open file once, however many descriptors share it.
+    fn open_files(&self) -> Vec<Arc<Desc>> {
+        let all = self.table.values().flat_map(|e| e.fds.values());
+        let mut files: Vec<Arc<Desc>> = all
+            .filter(|fd| matches!(*fd.desc, Desc::File(_)))
+            .map(|fd| fd.desc.clone())
+            .collect();
+        files.sort_by_key(|d| Arc::as_ptr(d).addr());
+        files.dedup_by(|a, b| Arc::ptr_eq(a, b));
+        files
+    }
+    /// The file at `path` is about to go: programs that have it open keep its contents.
+    fn detach(&self, path: &str) {
+        let files = self.open_files();
+        let opens = || {
+            files.iter().filter_map(|d| match &**d {
+                Desc::File(open) => Some(open.borrow()),
+                _ => None,
+            })
+        };
+        let mut kept: usize = opens().filter_map(|o| o.gone.as_ref().map(Vec::len)).sum();
+        for mut open in opens().filter(|o| o.gone.is_none() && o.path == path) {
+            let data = self.contents(path).unwrap_or_default();
+            kept += data.len();
+            open.gone = Some(if kept <= MAX_GONE {
+                data.to_vec()
+            } else {
+                Vec::new()
+            });
+        }
+    }
+    /// The start of a script, to look for `#!`.
+    pub fn script(&self, path: &str) -> Result<&[u8], i32> {
+        self.contents(path)
     }
     fn changed(&mut self, result: Result<(), FsError>) -> i32 {
         match result {
@@ -164,35 +254,24 @@ impl Kernel {
             Desc::PipeWrite(_) => Some(-EBADF),
             Desc::File(open) => {
                 let mut open = open.borrow();
-                let data = match self.fs.read(&open.path) {
-                    Ok(data) => data,
-                    Err(e) => return Some(-errno(e)),
+                if !open.reads() {
+                    return Some(-EBADF);
+                }
+                let n = match self.data(&open) {
+                    Ok(data) => {
+                        let rest = data.get(open.offset..).unwrap_or(&[]);
+                        let n = rest.len().min(max);
+                        out.extend_from_slice(&rest[..n]);
+                        n
+                    }
+                    Err(e) => return Some(-e),
                 };
-                let rest = data.get(open.offset..).unwrap_or(&[]);
-                let n = rest.len().min(max);
-                out.extend_from_slice(&rest[..n]);
                 open.offset += n;
                 Some(n as i32)
             }
             Desc::Terminal => {
-                // One line at a time, once it is complete.
-                let end = self.input.iter().position(|&b| b == b'\n');
-                let line = match end {
-                    Some(end) => end + 1,
-                    // The login shell has nowhere to go; dash would take it for good.
-                    None if self.eof && self.input.is_empty() && self.is_root(pid) => {
-                        self.eof = false;
-                        return None;
-                    }
-                    None if self.eof => {
-                        self.eof = !self.input.is_empty();
-                        self.input.len()
-                    }
-                    None => return None,
-                };
-                let n = line.min(max);
-                out.extend(self.input.drain(..n));
-                Some(n as i32)
+                let login = self.is_login(pid);
+                self.terminal.read(max, login, out).map(|n| n as i32)
             }
             Desc::PipeRead(pipe) => {
                 let mut pipe = pipe.borrow();
@@ -210,9 +289,7 @@ impl Kernel {
             Desc::Null => {}
             Desc::PipeRead(_) => return Some(-EBADF),
             Desc::Terminal => {
-                let n = data
-                    .len()
-                    .min(TERMINAL_BYTES.saturating_sub(self.output.len()));
+                let n = self.terminal.write(data);
                 if n == 0 && !data.is_empty() {
                     return None;
                 }
@@ -221,24 +298,23 @@ impl Kernel {
             }
             Desc::File(open) => {
                 let mut open = open.borrow();
-                if open.flags & 3 == 0 {
+                if !open.writes() {
                     return Some(-EBADF);
                 }
-                let mut file = match self.fs.read(&open.path) {
+                let mut file = match self.data(&open) {
                     Ok(file) => file.to_vec(),
-                    Err(e) => return Some(-errno(e)),
+                    Err(e) => return Some(-e),
                 };
                 if open.flags & 0x400 != 0 {
                     open.offset = file.len();
                 }
-                let end = open.offset + data.len();
+                let end = open.offset.saturating_add(data.len());
                 if end > finality_vfs::MAX_FILE_BYTES {
                     return Some(-EFBIG);
                 }
                 file.resize(file.len().max(end), 0);
                 file[open.offset..end].copy_from_slice(data);
-                let result = self.fs.write(&open.path, &file);
-                let result = self.changed(result);
+                let result = self.store(&mut open, file);
                 if result < 0 {
                     return Some(result);
                 }
@@ -259,6 +335,17 @@ impl Kernel {
         }
         Some(data.len() as i32)
     }
+    /// Whether a read would not wait.
+    pub fn ready(&self, pid: i32, fd: i32) -> Result<bool, i32> {
+        Ok(match &*self.desc(pid, fd).ok_or(EBADF)? {
+            Desc::Terminal => self.terminal.ready(),
+            Desc::PipeRead(pipe) => {
+                let pipe = pipe.borrow();
+                !pipe.data.is_empty() || pipe.writer.strong_count() == 0
+            }
+            _ => true,
+        })
+    }
     /// Mode and size.
     pub fn stat(&self, path: &str) -> Result<(i32, i32), i32> {
         match path {
@@ -274,37 +361,53 @@ impl Kernel {
                 Err(ENOENT)
             };
         }
-        match self.fs.read(path) {
+        match self.contents(path) {
             Ok(data) => Ok((0o100755, data.len() as i32)),
-            Err(FsError::IsDirectory) => Ok((DIR | 0o755, 0)),
-            Err(e) => Err(errno(e)),
+            Err(EISDIR) => Ok((DIR | 0o755, 0)),
+            Err(e) => Err(e),
         }
     }
     pub fn stat_fd(&self, pid: i32, fd: i32) -> Result<(i32, i32), i32> {
         match &*self.desc(pid, fd).ok_or(EBADF)? {
-            Desc::File(open) => self.stat(&open.borrow().path),
+            Desc::File(open) => {
+                let open = open.borrow();
+                match &open.gone {
+                    Some(data) => Ok((0o100755, data.len() as i32)),
+                    None => self.stat(&open.path),
+                }
+            }
             Desc::Terminal => Ok((0o020620, 0)),
             Desc::Null => Ok((0o020666, 0)),
             _ => Ok((0o010666, 0)),
+        }
+    }
+    /// How a descriptor was opened: 0 to read, 1 to write, 2 both, and 0x400 to append.
+    pub fn flags(&self, pid: i32, fd: i32) -> i32 {
+        match self.desc(pid, fd).as_deref() {
+            None => -EBADF,
+            Some(Desc::File(open)) => open.borrow().flags & 0x403,
+            Some(Desc::PipeRead(_)) => 0,
+            Some(Desc::PipeWrite(_)) => 1,
+            Some(Desc::Terminal | Desc::Null) => 2,
         }
     }
     pub fn list(&self, path: &str) -> Vec<String> {
         if path == "/bin" {
             return programs::names().map(String::from).collect();
         }
+        if system::owns(path) {
+            return system::list(path);
+        }
         let mut names = self.fs.list(path).unwrap_or_default();
         if path == "/" {
-            names.push("bin".into());
+            names.retain(|n| n != "usr" && n != "bin" && n != "dev");
+            names.extend(["bin".into(), "usr".into()]);
         }
         names
     }
     /// The directory that is to hold `path` must exist, and not be the computer's own.
     fn writable_parent(&self, path: &str) -> Result<(), i32> {
-        if path == "/"
-            || ["/bin", "/dev"]
-                .iter()
-                .any(|d| below(path, d) || path == *d)
-        {
+        if path == "/" || is_system(path) {
             return Err(EACCES);
         }
         let parent = &path[..path.rfind('/').unwrap_or(0)];
@@ -315,6 +418,13 @@ impl Kernel {
     }
     /// `flags`: 1 write, 2 read and write, 0x40 create, 0x80 only if new, 0x200 empty, 0x400 append.
     pub fn open(&mut self, pid: i32, path: &str, flags: i32) -> i32 {
+        if flags & 3 == 3 {
+            return -EINVAL;
+        }
+        // Before anything is created or emptied.
+        if self.room(pid) == 0 {
+            return -EMFILE;
+        }
         let desc = match path {
             "/dev/null" => Desc::Null,
             "/dev/tty" => Desc::Terminal,
@@ -323,7 +433,7 @@ impl Kernel {
                 let empty = match self.stat(path) {
                     Ok(_) if flags & 0xC0 == 0xC0 => return -EEXIST,
                     Ok((mode, _)) if writes && mode & DIR != 0 => return -EISDIR,
-                    Ok(_) if writes && below(path, "/bin") => return -EACCES,
+                    Ok(_) if writes && is_system(path) => return -EACCES,
                     Ok(_) => writes && flags & 0x200 != 0,
                     Err(ENOENT) if flags & 0x40 != 0 => {
                         if let Err(e) = self.writable_parent(path) {
@@ -342,12 +452,18 @@ impl Kernel {
                 }
                 Desc::File(Locked::new(Open {
                     path: path.into(),
+                    gone: None,
                     offset: 0,
                     flags,
                 }))
             }
         };
         self.install(pid, Arc::new(desc), 0, false)
+    }
+    /// Descriptors a process may still open.
+    fn room(&self, pid: i32) -> usize {
+        let used = self.table.get(&pid).map(|e| e.fds.len());
+        used.map_or(0, |n| MAX_FDS.saturating_sub(n))
     }
     pub fn install(&mut self, pid: i32, desc: Arc<Desc>, from: i32, cloexec: bool) -> i32 {
         let Some(entry) = self.table.get_mut(&pid) else {
@@ -369,30 +485,39 @@ impl Kernel {
         match mode {
             0 | 2 => self.install(pid, desc, arg, mode == 2),
             1 if fd == arg => arg,
-            _ if !(0..1024).contains(&arg) => -EBADF,
-            _ => {
-                if let Some(entry) = self.table.get_mut(&pid) {
-                    let cloexec = mode == 3;
-                    entry.fds.insert(arg, Fd { desc, cloexec });
+            1 | 3 if (0..1024).contains(&arg) => {
+                let room = self.room(pid);
+                let Some(entry) = self.table.get_mut(&pid) else {
+                    return -EBADF;
+                };
+                if room == 0 && !entry.fds.contains_key(&arg) {
+                    return -EMFILE;
                 }
+                let cloexec = mode == 3;
+                entry.fds.insert(arg, Fd { desc, cloexec });
                 arg
             }
+            1 | 3 => -EBADF,
+            _ => -EINVAL,
         }
     }
     pub fn close(&mut self, pid: i32, fd: i32) -> i32 {
         let gone = self.table.get_mut(&pid).and_then(|e| e.fds.remove(&fd));
         if gone.is_some() { 0 } else { -EBADF }
     }
-    pub fn pipe(&mut self, pid: i32) -> [i32; 2] {
+    pub fn pipe(&mut self, pid: i32) -> Result<[i32; 2], i32> {
+        if self.room(pid) < 2 {
+            return Err(EMFILE);
+        }
         let pipe = Arc::new(Locked::new(Pipe::default()));
         let reader = Arc::new(Desc::PipeRead(pipe.clone()));
         let writer = Arc::new(Desc::PipeWrite(pipe.clone()));
         pipe.borrow().reader = Arc::downgrade(&reader);
         pipe.borrow().writer = Arc::downgrade(&writer);
-        [
+        Ok([
             self.install(pid, reader, 0, false),
             self.install(pid, writer, 0, false),
-        ]
+        ])
     }
     pub fn seek(&mut self, pid: i32, fd: i32, offset: i32, whence: i32) -> i32 {
         let Some(desc) = self.desc(pid, fd) else {
@@ -404,10 +529,11 @@ impl Kernel {
         let mut open = open.borrow();
         let base = match whence {
             0 => 0,
-            1 => open.offset as i32,
-            _ => self.fs.read(&open.path).map_or(0, <[u8]>::len) as i32,
+            1 => open.offset,
+            2 => self.data(&open).map_or(0, <[u8]>::len),
+            _ => return -EINVAL,
         };
-        match base.checked_add(offset) {
+        match i32::try_from(base).ok().and_then(|b| b.checked_add(offset)) {
             Some(to @ 0..) => {
                 open.offset = to as usize;
                 to
@@ -416,25 +542,29 @@ impl Kernel {
         }
     }
     pub fn truncate(&mut self, pid: i32, fd: i32, len: i32) -> i32 {
-        let path = match self.path_of(pid, fd) {
-            Ok(path) => path,
-            Err(e) => return -e,
+        let Some(desc) = self.desc(pid, fd) else {
+            return -EBADF;
         };
-        let len = len.max(0) as usize;
+        let (Desc::File(open), Ok(len)) = (&*desc, usize::try_from(len)) else {
+            return -EINVAL;
+        };
+        let mut open = open.borrow();
+        if !open.writes() {
+            return -EINVAL;
+        }
         if len > finality_vfs::MAX_FILE_BYTES {
             return -EFBIG;
         }
-        let mut data = match self.fs.read(&path) {
+        let mut data = match self.data(&open) {
             Ok(data) => data.to_vec(),
-            Err(e) => return -errno(e),
+            Err(e) => return -e,
         };
         data.resize(len, 0);
-        let result = self.fs.write(&path, &data);
-        self.changed(result)
+        self.store(&mut open, data)
     }
     pub fn path_of(&self, pid: i32, fd: i32) -> Result<String, i32> {
         match &*self.desc(pid, fd).ok_or(EBADF)? {
-            Desc::File(open) => Ok(open.borrow().path.clone()),
+            Desc::File(open) if open.borrow().gone.is_none() => Ok(open.borrow().path.clone()),
             _ => Err(ENOTDIR),
         }
     }
@@ -455,6 +585,7 @@ impl Kernel {
         let result = if directory {
             self.fs.rmdir(path)
         } else {
+            self.detach(path);
             self.fs.remove(path)
         };
         self.changed(result)
@@ -469,13 +600,24 @@ impl Kernel {
         if from == to {
             return self.stat(from).map_or_else(|e| -e, |_| 0);
         }
-        if below(to, from) {
-            return -EINVAL;
-        }
+        // Check first: programs lose their hold on a replaced file only if it is replaced.
         let mut next = self.fs.clone();
-        let result = rename(&mut next, from, to);
+        let result = next.rename(from, to);
         if result.is_ok() {
+            self.detach(to);
             self.fs = next;
+            for desc in self.open_files() {
+                if let Desc::File(open) = &*desc {
+                    let mut open = open.borrow();
+                    let rest = open.path.strip_prefix(from);
+                    let rest = rest.filter(|r| r.is_empty() || r.starts_with('/'));
+                    if open.gone.is_none()
+                        && let Some(rest) = rest
+                    {
+                        open.path = format!("{to}{rest}");
+                    }
+                }
+            }
         }
         self.changed(result)
     }
@@ -503,19 +645,21 @@ impl Kernel {
         }
     }
     pub fn kill(&mut self, pid: i32, signal: i32) -> i32 {
-        // `kill -9 -1`: everything but the login shell. The way out of a runaway background job.
-        if pid == -1 {
-            let others = self.table.iter().filter(|(_, e)| e.parent != -1);
-            let others: Vec<i32> = others.map(|(pid, _)| *pid).collect();
-            self.killed
-                .extend(others.into_iter().map(|p| (p, signal & 127)));
-            return 0;
+        if !(0..32).contains(&signal) {
+            return -EINVAL;
         }
-        if !self.table.get(&pid).is_some_and(|e| e.status.is_none()) {
+        // `kill -9 -1`: everything but the login shell. The way out of a runaway background job.
+        let alive = |(p, e): &(&i32, &Entry)| {
+            e.status.is_none() && (**p == pid || pid == -1 && e.parent != -1)
+        };
+        let targets: Vec<i32> = self.table.iter().filter(alive).map(|(p, _)| *p).collect();
+        if targets.is_empty() {
             return -ESRCH;
         }
         if signal != 0 {
-            self.killed.push((pid, signal & 127));
+            for target in targets {
+                self.killed.entry(target).or_insert(signal);
+            }
         }
         0
     }
@@ -523,6 +667,7 @@ impl Kernel {
         for entry in self.table.values_mut().filter(|e| e.parent == pid) {
             entry.parent = 0;
         }
+        self.terminal.ended(pid);
         if let Some(entry) = self.table.get_mut(&pid) {
             entry.fds.clear();
             entry.status = Some(status);
@@ -537,34 +682,13 @@ impl Kernel {
         }
     }
 }
+fn is_system(path: &str) -> bool {
+    let own = ["/bin", "/dev"];
+    system::owns(path) || own.iter().any(|d| path == *d || below(path, d))
+}
 fn below(path: &str, dir: &str) -> bool {
     path.strip_prefix(dir)
         .is_some_and(|rest| rest.starts_with('/'))
-}
-fn rename(fs: &mut Filesystem, from: &str, to: &str) -> Result<(), FsError> {
-    match fs.read(from) {
-        Ok(data) => {
-            let data = data.to_vec();
-            fs.remove(from)?;
-            fs.write(to, &data)
-        }
-        Err(FsError::IsDirectory) => {
-            match fs.rmdir(to) {
-                Ok(()) | Err(FsError::NotFound) => {}
-                Err(e) => return Err(e),
-            }
-            fs.mkdir(to)?;
-            for name in fs.list(from)? {
-                rename(fs, &format!("{from}/{name}"), &format!("{to}/{name}"))?;
-            }
-            match fs.rmdir(from) {
-                // It existed only through its files.
-                Err(FsError::NotFound) => Ok(()),
-                other => other,
-            }
-        }
-        Err(e) => Err(e),
-    }
 }
 pub fn errno(e: FsError) -> i32 {
     match e {
@@ -575,5 +699,88 @@ pub fn errno(e: FsError) -> i32 {
         FsError::Exists => EEXIST,
         FsError::NotEmpty => ENOTEMPTY,
         _ => EINVAL,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kernel(open: usize) -> Kernel {
+        let mut fs = Filesystem::new();
+        fs.write("/note", b"kept").unwrap();
+        let mut k = Kernel::new(fs);
+        let entry = Entry {
+            parent: -1,
+            fds: Fds::new(),
+            status: None,
+            on_interrupt: Handling::Default,
+            on_resize: false,
+            pending: 0,
+            interrupt: false,
+        };
+        k.table.insert(1, entry);
+        for _ in 0..open {
+            assert!(k.open(1, "/note", 0) >= 0);
+        }
+        k
+    }
+
+    #[test]
+    fn a_full_descriptor_table_changes_nothing() {
+        let mut k = kernel(MAX_FDS);
+        assert_eq!(k.open(1, "/note", 0x201), -EMFILE);
+        assert_eq!(k.open(1, "/new", 0x41), -EMFILE);
+        assert_eq!(k.fs.read("/note"), Ok(&b"kept"[..]));
+        assert_eq!(k.dup(1, 0, 100, 1), -EMFILE);
+        assert_eq!(k.dup(1, 0, 5, 1), 5);
+        let mut k = kernel(MAX_FDS - 1);
+        assert_eq!(k.pipe(1), Err(EMFILE));
+        assert_eq!(k.table[&1].fds.len(), MAX_FDS - 1);
+    }
+
+    #[test]
+    fn descriptors_do_only_what_they_were_opened_for() {
+        let mut k = kernel(1);
+        assert_eq!(k.write(1, 0, b"x"), Some(-EBADF));
+        assert_eq!(k.truncate(1, 0, 0), -EINVAL);
+        let w = k.open(1, "/note", 1);
+        assert_eq!(k.read(1, w, 10, &mut Vec::new()), Some(-EBADF));
+        assert_eq!(k.truncate(1, w, -1), -EINVAL);
+        assert_eq!(k.truncate(1, w, i32::MAX), -EFBIG);
+        assert_eq!((k.flags(1, 0), k.flags(1, w)), (0, 1));
+        assert_eq!(k.seek(1, w, 0, 3), -EINVAL);
+        assert_eq!(k.seek(1, w, i32::MAX, 0), i32::MAX);
+        assert_eq!(k.seek(1, w, i32::MAX, 1), -EINVAL);
+        assert_eq!(k.write(1, w, b"x"), Some(-EFBIG));
+        assert_eq!(k.dup(1, 0, 3, 9), -EINVAL);
+        assert_eq!(k.open(1, "/note", 3), -EINVAL);
+        assert_eq!(k.kill(1, 99), -EINVAL);
+        assert_eq!(k.fs.read("/note"), Ok(&b"kept"[..]));
+    }
+
+    #[test]
+    fn open_files_survive_renaming_replacing_and_deleting() {
+        let mut k = kernel(0);
+        let old = k.open(1, "/note", 2);
+        assert_eq!(k.mkdir("/d"), 0);
+        assert_eq!(k.rename("/note", "/d/n"), 0);
+        assert_eq!(k.rename("/d", "/e"), 0);
+        assert_eq!(k.write(1, old, b"K"), Some(1));
+        assert_eq!(k.fs.read("/e/n"), Ok(&b"Kept"[..]));
+        k.fs.write("/other", b"new").unwrap();
+        assert_eq!(k.rename("/other", "/e/n"), 0);
+        let mut out = Vec::new();
+        assert_eq!(k.write(1, old, b"E"), Some(1));
+        k.read(1, old, 10, &mut out);
+        assert_eq!((&out[..], k.fs.read("/e/n")), (&b"pt"[..], Ok(&b"new"[..])));
+        assert_eq!(k.stat_fd(1, old), Ok((0o100755, 4)));
+        let new = k.open(1, "/e/n", 0);
+        assert_eq!(k.unlink("/e/n", false), 0);
+        out.clear();
+        k.read(1, new, 10, &mut out);
+        assert_eq!(out, b"new");
+        assert_eq!(k.rename("/nope", "/e"), -ENOENT);
+        assert_eq!(k.rename("/e", "/usr/x"), -EACCES);
     }
 }

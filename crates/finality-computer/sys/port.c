@@ -1,10 +1,12 @@
 /* The whole system interface of the computer's programs. src/lib.rs implements every IMPORT. */
 #include <dirent.h>
 #include <errno.h>
+#include <poll.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/select.h>
 #include <sys/times.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
@@ -17,6 +19,7 @@ IMPORT(write) int h_write(int, const void *, int);
 IMPORT(wait) int h_wait(int *, int, int);
 IMPORT(suspend) int h_suspend(void);
 IMPORT(sleep) int h_sleep(int);
+IMPORT(ready) int h_ready(int fd, int ms);
 /* These answer at once. */
 IMPORT(open) int h_open(const char *, int);
 IMPORT(close) int h_close(int);
@@ -25,6 +28,7 @@ IMPORT(pipe) int h_pipe(int *);
 IMPORT(stat) int h_stat(const char *, int, int *);
 IMPORT(seek) int h_seek(int, int, int);
 IMPORT(truncate) int h_truncate(int, int);
+IMPORT(flags) int h_flags(int);
 IMPORT(fdpath) int h_fdpath(int, char *, int);
 IMPORT(readdir) int h_readdir(const char *, int, char *, int);
 IMPORT(mkdir) int h_mkdir(const char *);
@@ -36,12 +40,16 @@ IMPORT(getpid) int h_getpid(void);
 IMPORT(kill) int h_kill(int, int);
 IMPORT(clock) long long h_clock(int realtime);
 IMPORT(random) void h_random(void *, int);
-IMPORT(ignore) void h_ignore(int sig, int ignored);
+IMPORT(signal) int h_signal(int sig, int action);
+IMPORT(pending) int h_pending(void);
 
 static int ret(int r) { if (r < 0) { errno = -r; return -1; } return r; }
 static void deliver(int);
-/* Calls that Ctrl+C interrupts. dash's handler usually leaves by longjmp. */
-static int intr(int r) { if (r == -EINTR) deliver(SIGINT); return ret(r); }
+/* Calls that signals interrupt. dash's handler usually leaves by longjmp. */
+static int intr(int r) {
+    if (r == -EINTR) for (int s; (s = h_pending());) deliver(s);
+    return ret(r);
+}
 
 /* Paths: the host takes absolute, normalized paths only. */
 static char cwd[512] = "/";
@@ -49,6 +57,12 @@ __attribute__((constructor)) static void find_cwd(void) {
     const char *d = getenv("COMPUTER_CWD");
     if (d && strlen(d) < sizeof cwd) strcpy(cwd, d);
     unsetenv("COMPUTER_CWD");
+}
+static int directory(const char *path) {
+    int info[2];
+    if (ret(h_stat(path, -1, info)) < 0) return 0;
+    if (!S_ISDIR(info[0])) { errno = ENOTDIR; return 0; }
+    return 1;
 }
 static const char *at(int dir, const char *path, char *out) {
     char in[1100], base[512];
@@ -62,11 +76,20 @@ static const char *at(int dir, const char *path, char *out) {
     char *save;
     for (char *p = strtok_r(in, "/", &save); p; p = strtok_r(0, "/", &save)) {
         if (!strcmp(p, ".")) continue;
-        if (!strcmp(p, "..")) { while (n && out[--n] != '/'); continue; }
+        if (!strcmp(p, "..")) {
+            /* What is left again must be there. */
+            if (n && !directory(out)) return 0;
+            while (n && out[--n] != '/');
+            out[n] = 0;
+            continue;
+        }
         n += (size_t)sprintf(out + n, "/%s", p);
     }
     if (!n) out[n++] = '/';
     out[n] = 0;
+    /* `name/` is only ever a directory, or one about to be made. */
+    int info[2];
+    if (path[strlen(path) - 1] == '/' && h_stat(out, -1, info) >= 0 && !S_ISDIR(info[0])) { errno = ENOTDIR; return 0; }
     return out;
 }
 #define PATH(var, dir, p) char var##_buf[1100]; const char *var = at(dir, p, var##_buf); if (!var) return -1
@@ -118,14 +141,48 @@ ssize_t writev(int fd, const struct iovec *v, int n) {
     return all;
 }
 #undef lseek
-off_t lseek(int fd, off_t o, int w) { return ret(h_seek(fd, (int)o, w == SEEK_SET ? 0 : w == SEEK_CUR ? 1 : 2)); }
+off_t lseek(int fd, off_t o, int w) {
+    if (o > 0x7fffffff || o < -0x7fffffff) { errno = EOVERFLOW; return -1; }
+    return ret(h_seek(fd, (int)o, w == SEEK_SET ? 0 : w == SEEK_CUR ? 1 : w == SEEK_END ? 2 : -1));
+}
 
 #undef __lseek
 off_t __lseek(int fd, off_t o, int w) { return lseek(fd, o, w); }
-int ftruncate(int fd, off_t n) { return ret(h_truncate(fd, (int)n)); }
+int ftruncate(int fd, off_t n) {
+    if (n < 0) { errno = EINVAL; return -1; }
+    if (n > 0x7fffffff) { errno = EFBIG; return -1; }
+    return ret(h_truncate(fd, (int)n));
+}
 int fsync(int fd) { return 0; }
 int isatty(int fd) { int i[2]; if (h_stat("", fd, i) >= 0 && i[0] == 0020620) return 1; errno = ENOTTY; return 0; }
 int __isatty(int fd) { return isatty(fd); }
+/* Only reading can wait here, and programs wait for one descriptor: the terminal. */
+int select(int n, fd_set *restrict r, fd_set *restrict w, fd_set *restrict e, struct timeval *restrict t) {
+    int ms = t ? (int)(t->tv_sec * 1000 + t->tv_usec / 1000) : -1, count = 0;
+    if (e) FD_ZERO(e);
+    for (int fd = 0; w && fd < n; fd++) count += !!FD_ISSET(fd, w);
+    for (int fd = 0; r && fd < n; fd++) {
+        if (!FD_ISSET(fd, r)) continue;
+        int ok = intr(h_ready(fd, count ? 0 : ms));
+        if (ok < 0) return -1;
+        if (ok) count++, ms = 0; else FD_CLR(fd, r);
+    }
+    if (!r && ms > 0) usleep((unsigned)ms * 1000);
+    return count;
+}
+int poll(struct pollfd *p, nfds_t n, int ms) {
+    int count = 0;
+    for (nfds_t i = 0; i < n; i++) {
+        p[i].revents = p[i].events & POLLOUT;
+        if (p[i].events & POLLIN) {
+            int ok = intr(h_ready(p[i].fd, count ? 0 : ms));
+            if (ok < 0) return -1;
+            if (ok) p[i].revents |= POLLIN;
+        }
+        count += !!p[i].revents;
+    }
+    return count;
+}
 int dup(int fd) { return ret(h_dup(fd, 0, 0)); }
 int dup2(int a, int b) { return ret(h_dup(a, b, 1)); }
 int fcntl(int fd, int cmd, ...) {
@@ -133,9 +190,9 @@ int fcntl(int fd, int cmd, ...) {
     if (cmd == F_DUPFD) return ret(h_dup(fd, arg, 0));
     if (cmd == F_DUPFD_CLOEXEC) return ret(h_dup(fd, arg, 2));
     if (cmd == F_SETFD && (arg & FD_CLOEXEC)) return ret(h_dup(fd, fd, 3));
-    int info[2];
-    if (ret(h_stat("", fd, info)) < 0) return -1;
-    return cmd == F_GETFL ? O_RDWR : 0;
+    int f = ret(h_flags(fd));
+    if (f < 0 || cmd != F_GETFL) return f < 0 ? -1 : 0;
+    return (f & 3 ? f & 2 ? O_RDWR : O_WRONLY : O_RDONLY) | (f & 0x400 ? O_APPEND : 0);
 }
 int pipe(int *p) { return ret(h_pipe(p)); }
 static int fill(struct stat *s, int r, int *info) {
@@ -235,7 +292,7 @@ static DIR *listing(const char *a, int fd) {
     for (int i = 0; h_readdir(a, i, name, sizeof name) > 0; i++) {
         size_t n = strlen(name) + 1;
         char *more = realloc(d->names, d->size + n);
-        if (!more) break;
+        if (!more) { free(d->names); free(d); errno = ENOMEM; return 0; }
         memcpy(more + d->size, name, n);
         d->names = more;
         d->size += n;
@@ -272,14 +329,15 @@ static struct sigaction actions[NSIG];
 int sigaction(int s, const struct sigaction *n, struct sigaction *o) {
     if (s <= 0 || s >= NSIG) { errno = EINVAL; return -1; }
     if (o) *o = actions[s];
-    /* Background jobs ignore Ctrl+C: the host has to know. */
-    if (n) { actions[s] = *n; h_ignore(s, n->sa_handler == SIG_IGN); }
+    /* The host decides what Ctrl+C ends, and whom to tell of a new window size. */
+    if (n) { actions[s] = *n; h_signal(s, n->sa_handler == SIG_DFL ? 0 : n->sa_handler == SIG_IGN ? 1 : 2); }
     return 0;
 }
 sighandler_t signal(int s, sighandler_t h) { struct sigaction n = {.sa_handler = h}, o; return sigaction(s, &n, &o) ? SIG_ERR : o.sa_handler; }
 int sigprocmask(int a, const sigset_t *n, sigset_t *o) { if (o) *o = 0; return 0; }
 int sigfillset(sigset_t *s) { *s = ~0ull; return 0; }
 int sigemptyset(sigset_t *s) { *s = 0; return 0; }
+int sigismember(const sigset_t *s, int n) { return *s >> n & 1; }
 int sigaddset(sigset_t *s, int n) { *s |= 1ull << n; return 0; }
 static void deliver(int s) { sighandler_t h = actions[s].sa_handler; if (h != SIG_DFL && h != SIG_IGN) h(s); }
 int sigsuspend(const sigset_t *m) { if (intr(h_suspend()) >= 0) deliver(SIGCHLD); errno = EINTR; return -1; }
