@@ -51,6 +51,21 @@ burned or lies in a chest, and a place whose chunk is not loaded cannot be check
 
 There is no garbage collection: copies count towards the 4096 disks of a world, and nothing deletes old ones.
 
+## A demo to watch
+
+[`demo`](demo) plays through losing two disks and getting them back in the real game, and checks each step.
+Build `horizon-game` as above and `horizon-ctl` with `--profile fast`, then:
+
+```sh
+finality/examples/computer_fixture/demo/bundle.sh ~/recover-demo <prepared resources>
+~/recover-demo/watch.sh           # about two minutes; PACE=2 for half the speed
+~/recover-demo/play.sh            # the same build, to play yourself
+```
+
+It runs in a nested X window on a Wayland desktop, so it leaves your keyboard and mouse alone. It needs
+Linux, `Xwayland` and Python 3, and `xdotool` where it is bundled. To take it to another machine, copy the
+folder with links followed (`tar ch`).
+
 ## Other limits
 
 - The item has no model (it shows as missing texture) and the block looks like oak planks.
