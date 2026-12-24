@@ -1,11 +1,12 @@
 //! Embeds the programs of `.local/computer/out`, made by `build-programs.sh`. Without a complete
 //! set the crate still builds, and computers say that their programs are missing.
 use std::{env, fs, path::PathBuf};
-const FILES: [&str; 6] = [
+const FILES: [&str; 7] = [
     "dash.wasm",
     "toybox.wasm",
     "luau.wasm",
     "vim.wasm",
+    "recover.wasm",
     "toybox.names",
     "system.pack",
 ];

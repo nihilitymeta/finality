@@ -413,6 +413,8 @@ impl Hooks for FinalityLua {
             populations.push((*level, local, world_api::collect_all_entities(host, *level)));
         }
         #[cfg(feature = "dev-computer-fixture")]
+        dev_computer::recovery::survey(host);
+        #[cfg(feature = "dev-computer-fixture")]
         let updates = {
             let windows = {
                 let rt = rt.lock().unwrap_or_else(|e| e.into_inner());

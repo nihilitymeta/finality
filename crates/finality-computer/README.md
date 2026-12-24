@@ -8,6 +8,7 @@ processes over a virtual disk. Used by the `dev-computer-fixture` game feature.
 | `/bin/sh` | [dash](https://git.kernel.org/pub/scm/utils/dash/dash.git), the maintained Almquist shell (ash) | BSD (`mksignames.c`'s GPL output is replaced) |
 | `/bin/vim` (`vi`, `view`) | [Vim](https://www.vim.org) 9.2, with highlighting for Luau, Lua, shell, awk and JSON | [Vim License](https://github.com/vim/vim/blob/master/LICENSE); a copy is at `/usr/share/vim/LICENSE` in the computer |
 | `/bin/luau` | [Luau](https://luau.org) with `programs/luau.cpp` | MIT |
+| `/bin/recover` | `programs/recover.c`: copies files from the world's [lost disks](../../finality/examples/computer_fixture/README.md#getting-lost-files-back-recover) | this repository's |
 | 80 others | [toybox](https://landley.net/toybox/): `ls cat cp mv rm mkdir find grep sed awk sort uniq cut tr diff head tail wc xargs date sleep` ... | 0BSD |
 
 BusyBox was not used: it is GPL-2.0-only, which does not combine with this repository's LGPL-3.0.
@@ -55,6 +56,8 @@ This is not the Luau of mods: no `horizon`, no game access.
 - `src/terminal.rs` is the terminal: a line editor with history for ordinary programs, and an
   xterm-like screen with colours for programs that take over the window. It runs on the server;
   the game's window only draws rows of text and sends keys.
+- `recover` is the only program that sees anything outside its computer, through the `Disks` trait:
+  the game decides at every call who may, and hands over copies of files.
 - `src/worker.rs` runs all computers on a few threads (the game uses a quarter of the cores, at
   most four). Computers on a thread take 2 ms turns. Each may use a fifth of a core on average, and
   one second at full speed after a rest.

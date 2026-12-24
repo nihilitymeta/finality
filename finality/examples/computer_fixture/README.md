@@ -36,7 +36,25 @@ The data stays in `<world>/finality-volumes`, but no block or item refers to it 
 - The dropped item despawns or burns.
 - A crash or rollback between the ledger commit and the world save.
 
-There is no recovery tool or garbage collection yet.
+## Getting lost files back: `recover`
+
+- `recover` lists the disks that seem lost, latest saved first, with the names at their top. Disks in use
+  and empty ones are only counted; `recover -a` shows them.
+- `recover ID [DIRECTORY]` copies a disk's files, by default to `./lost-ID`. The start of an ID is enough.
+  All files are copied or none, and none are replaced. If a disk does not fit, use a new computer and `/`.
+
+It only copies: the lost disk, its ledger entry and its ticket stay as they are, because nobody can tell
+whether a missing item burned or lies in a chest. "Computer gone" is certain (another block is there now);
+"not loaded" means that chunk is not loaded, and `recover` does not load it.
+
+It is for operators (permission level 4; in single player, with commands allowed), because it reads
+everybody's disks. A computer loses this access when anyone else uses it, until it is turned off, so that
+nobody can leave a program or a redefined command waiting for an operator. Files are not covered by that:
+a script or `.vimrc` already on the disk runs with the operator's access. So use a newly placed computer.
+Someone who loses operator status keeps the access until they leave and use the computer again.
+Each copy is logged.
+
+Recovered disks stay in the list, and nothing deletes them: there is no garbage collection.
 
 ## Other limits
 

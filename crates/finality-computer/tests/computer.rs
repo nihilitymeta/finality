@@ -1,5 +1,5 @@
 //! These pass without checking anything if `build-programs.sh` has not been run.
-use finality_computer::{Computer, Computers, Input, Turn, available, prepare};
+use finality_computer::{Computer, Computers, Disks, Input, Turn, available, prepare};
 use finality_vfs::Filesystem;
 use std::time::{Duration, Instant};
 
@@ -350,7 +350,7 @@ fn computers_share_threads_fairly_and_save() {
             disks.lock().unwrap().insert(id, fs.clone());
             Ok(())
         });
-        host.open(id, Filesystem::new(), save);
+        host.open(id, Filesystem::new(), save, None);
     }
     // Not the time to compile programs.
     Session::new().sh("cat /dev/null");
@@ -561,7 +561,7 @@ fn failed_saves_are_tried_again() {
             n if n == 77 => panic!(),
             _ => Ok(()),
         };
-        assert!(host.open(1, Filesystem::new(), Box::new(save)));
+        assert!(host.open(1, Filesystem::new(), Box::new(save), None));
         host.input(1, Input::Text("echo hello > note\n".into()));
         let begin = Instant::now();
         while tries.load(Ordering::SeqCst) == 0 && begin.elapsed() < LONG {
@@ -580,8 +580,8 @@ fn failed_saves_are_tried_again() {
 fn a_breakdown_stays_with_its_computer() {
     programs_or_skip!();
     let mut host = Computers::start(1).unwrap();
-    host.open(1, Filesystem::new(), Box::new(|_| panic!("test")));
-    host.open(2, Filesystem::new(), Box::new(|_| Ok(())));
+    host.open(1, Filesystem::new(), Box::new(|_| panic!("test")), None);
+    host.open(2, Filesystem::new(), Box::new(|_| Ok(())), None);
     host.input(1, Input::Text("echo x > f\n".into()));
     let (mut off, mut out, start) = (false, String::new(), Instant::now());
     while !off && start.elapsed() < LONG {
@@ -703,4 +703,105 @@ fn vim_keeps_the_old_file_until_the_new_one_is_written() {
     });
     assert!(s.settle().ends_with("[shell restarted]\n$ "));
     assert!(s.0.at_rest());
+}
+
+/// Two disks; the second is not lost. Refuses once `refuse` is set.
+struct Shelf {
+    asked: bool,
+    refuse: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+impl Shelf {
+    fn check(&self) -> Result<(), String> {
+        let refuse = self.refuse.load(std::sync::atomic::Ordering::Relaxed);
+        if refuse {
+            Err("operators only".into())
+        } else {
+            Ok(())
+        }
+    }
+}
+impl Disks for Shelf {
+    fn list(&mut self) -> Result<Option<usize>, String> {
+        self.check()?;
+        self.asked = !self.asked;
+        Ok((!self.asked).then_some(2))
+    }
+    fn describe(&mut self, index: usize) -> Result<(bool, String), String> {
+        self.check()?;
+        Ok((index == 0, format!("disk {index}")))
+    }
+    fn load(&mut self, name: &str) -> Result<Filesystem, String> {
+        self.check()?;
+        let mut disk = Filesystem::new();
+        match name {
+            "ab12" => {
+                disk.write("/src/main.luau", b"print(1)").unwrap();
+                disk.mkdir("/empty").unwrap();
+            }
+            "ffff" => {
+                for n in 0..finality_vfs::MAX_FILES {
+                    disk.write(&format!("/{n}"), b"").unwrap();
+                }
+            }
+            _ => return Err("no such disk".into()),
+        }
+        Ok(disk)
+    }
+}
+
+#[test]
+fn recover_copies_other_disks() {
+    programs_or_skip!();
+    let mut s = Session::new();
+    let none = "recover: this computer has no access to other disks\n";
+    s.check(&[("recover", none), ("recover ab12", none)]);
+    assert_eq!(s.sh("ls -1 /"), "bin\nusr\n");
+    let refuse = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    s.0.connect(Box::new(Shelf {
+        asked: false,
+        refuse: refuse.clone(),
+    }));
+    assert_eq!(s.sh("recover | head -n 1"), "disk 0\n");
+    let hidden = s.sh("recover");
+    assert!(
+        hidden.contains("1 more") && !hidden.contains("disk 1"),
+        "{hidden}"
+    );
+    assert!(s.sh("recover -a").starts_with("disk 0\ndisk 1\n"));
+    let before = s.0.changes();
+    let said = s.sh("mkdir /w; cd /w; recover ab12");
+    assert!(said.contains("/w/lost-ab12"), "{said}");
+    assert!(s.0.changes() > before);
+    s.check(&[
+        ("cd lost-ab12; ls -1; luau src/main.luau", "empty\nsrc\n1\n"),
+        ("echo mine > src/main.luau; cd ..", ""),
+        // Nothing is replaced, and nothing half done.
+        (
+            "recover ab12; cat lost-ab12/src/main.luau",
+            "recover: files are in the way: name another directory\nmine\n",
+        ),
+        ("recover ab12 /new >/dev/null; ls -1 /new", "empty\nsrc\n"),
+        ("recover 1234; ls -1", "recover: no such disk\nlost-ab12\n"),
+        ("recover ../x 2>/dev/null; echo $?", "2\n"),
+        (
+            "recover ab12 /usr",
+            "recover: the computer's own directories cannot be written\n",
+        ),
+    ]);
+    assert!(s.sh("recover ffff").contains("do not fit"));
+    assert_eq!(s.sh("ls -1"), "lost-ab12\n");
+    // A full disk fits on an empty one.
+    let mut empty = Session::new();
+    empty.0.connect(Box::new(Shelf {
+        asked: false,
+        refuse: refuse.clone(),
+    }));
+    empty.sh("recover ffff /");
+    assert_eq!(empty.0.disk().0.usage().0, finality_vfs::MAX_FILES);
+    refuse.store(true, std::sync::atomic::Ordering::Relaxed);
+    let no = "recover: operators only\n";
+    s.check(&[
+        ("recover", no),
+        ("recover ab12 /q; ls -1 /q 2>/dev/null", no),
+    ]);
 }

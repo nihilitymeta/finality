@@ -4,7 +4,7 @@ use std::io::{BufRead, Write};
 use std::time::Duration;
 fn main() {
     let mut host = Computers::start(1).unwrap();
-    host.open(1, Default::default(), Box::new(|_| Ok(())));
+    host.open(1, Default::default(), Box::new(|_| Ok(())), None);
     let (tx, lines) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {

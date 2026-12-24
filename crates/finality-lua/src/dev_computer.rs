@@ -19,6 +19,10 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, OnceLock},
 };
 
+#[path = "dev_computer/recovery.rs"]
+pub(crate) mod recovery;
+use recovery::Access;
+
 const BLOCK: &str = "finality_lua:dev_computer";
 const CUSTOM_DATA: &str = "minecraft:custom_data";
 const VOLUME_KEY: &str = "finality_volume";
@@ -44,6 +48,8 @@ struct Session {
     id: VolumeId,
     dimension: String,
     pos: [i32; 3],
+    /// May see other disks with `recover`.
+    operator: bool,
     /// Left in this tick.
     inputs: usize,
 }
@@ -57,6 +63,8 @@ struct Machine {
     working: bool,
     /// It broke down or could not start; the screen says why.
     off: bool,
+    /// What `recover` may do here.
+    access: Arc<Access>,
 }
 struct World {
     machines: HashMap<VolumeId, Machine>,
@@ -148,7 +156,10 @@ impl World {
         };
         self.next_number += 1;
         let save = saver(self.store.clone(), id, owner, saved.clone());
-        if !shells.open(self.next_number, saved, Box::new(save)) {
+        let access = Arc::new(Access::default());
+        let disks = recovery::Lost::new(self.store.clone(), access.clone(), id);
+        let (save, disks) = (Box::new(save), Box::new(disks));
+        if !shells.open(self.next_number, saved, save, Some(disks)) {
             return Err("the server's computers are busy: try again".into());
         }
         let machine = Machine {
@@ -158,6 +169,7 @@ impl World {
             changed: true,
             working: true,
             off: false,
+            access,
         };
         self.machines.insert(id, machine);
         Ok(())
@@ -221,6 +233,9 @@ impl World {
             return Err(format!("{} is using this computer", session.name));
         }
         self.power_on(id, owner)?;
+        if let Some(machine) = self.machines.get(&id) {
+            machine.access.used_by(session.operator);
+        }
         if let (Some(&(rows, cols)), Some(m), Some(shells)) =
             (self.sizes.get(uuid), self.machines.get(&id), &self.shells)
         {
@@ -380,14 +395,14 @@ impl Session {
 }
 
 /// Vanilla dimensions only: the ledger needs a stable number for each.
+const DIMENSIONS: [&str; 3] = [
+    "minecraft:overworld",
+    "minecraft:the_nether",
+    "minecraft:the_end",
+];
 fn location(dimension: &str, [x, y, z]: [i32; 3]) -> Option<OwnerKey> {
-    let number = match dimension {
-        "minecraft:overworld" => 0,
-        "minecraft:the_nether" => 1,
-        "minecraft:the_end" => 2,
-        _ => return None,
-    };
-    Some(OwnerKey::from_server_location(number, x, y, z))
+    let number = DIMENSIONS.iter().position(|d| *d == dimension)?;
+    Some(OwnerKey::from_server_location(number as u32, x, y, z))
 }
 
 fn hex(bytes: [u8; 16]) -> String {
@@ -434,6 +449,7 @@ fn open(host: &mut dyn ServerHost, player: u128, pos: [i32; 3]) -> Result<(), St
     let dimension = host.dimension().to_owned();
     let at = location(&dimension, pos).ok_or("computers do not work in this dimension")?;
     let player = host.player(player).ok_or("player unavailable")?;
+    let operator = player.permission_level(host).unwrap_or(0) >= recovery::LEVEL;
     let player = crate::world_api::snapshot_player(host, player);
     let screen = {
         let mut guard = world();
@@ -448,6 +464,7 @@ fn open(host: &mut dyn ServerHost, player: u128, pos: [i32; 3]) -> Result<(), St
             id,
             dimension,
             pos,
+            operator,
             inputs: 0,
         };
         world.enter(&player.uuid, session, owner)?
@@ -644,14 +661,14 @@ pub(crate) fn blocks(event: &mut BlocksEvent<'_>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     const HERE: [i32; 3] = [1, 2, 3];
-    fn overworld(pos: [i32; 3]) -> OwnerKey {
+    pub(super) fn overworld(pos: [i32; 3]) -> OwnerKey {
         location("minecraft:overworld", pos).unwrap()
     }
-    fn new_world(path: &std::path::Path) -> World {
+    pub(super) fn new_world(path: &std::path::Path) -> World {
         let dir = Dir::open_ambient_dir(path, ambient_authority()).unwrap();
         let store = VolumeStore::open(&dir).unwrap();
         store.ensure_ownership().unwrap();
@@ -663,6 +680,7 @@ mod tests {
             id,
             dimension: "minecraft:overworld".into(),
             pos: HERE,
+            operator: false,
             inputs: INPUTS_PER_TICK,
         }
     }

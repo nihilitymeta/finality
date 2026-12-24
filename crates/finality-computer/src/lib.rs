@@ -15,6 +15,7 @@ mod programs;
 mod system;
 mod terminal;
 mod worker;
+pub use kernel::Disks;
 pub use programs::available;
 use terminal::Signal;
 pub use terminal::{Input, Screen, Span};
@@ -82,6 +83,10 @@ impl Computer {
         };
         computer.boot()?;
         Ok(computer)
+    }
+    /// Let `/bin/recover` see other disks.
+    pub fn connect(&mut self, disks: Box<dyn Disks>) {
+        self.host.kernel.borrow().disks = Some(disks);
     }
     /// The next number after the last used, round and round.
     fn free_pid(&mut self) -> i32 {

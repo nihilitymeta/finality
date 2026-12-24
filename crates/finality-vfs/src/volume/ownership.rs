@@ -30,6 +30,15 @@ impl OwnerKey {
         bytes[12..].copy_from_slice(&z.to_le_bytes());
         Self(bytes)
     }
+    /// The dimension and block coordinates it was made from.
+    pub fn server_location(self) -> (u32, [i32; 3]) {
+        let part = |n: usize| {
+            let b = &self.0[n * 4..];
+            [b[0], b[1], b[2], b[3]]
+        };
+        let [x, y, z] = [1, 2, 3].map(|n| i32::from_le_bytes(part(n)));
+        (u32::from_le_bytes(part(0)), [x, y, z])
+    }
 }
 /// Trusted placement handle. The generation is randomly generated on every
 /// bind or placement and must be stored only in trusted host-managed metadata.
@@ -336,6 +345,20 @@ impl VolumeStore {
         self.commit_owners(&entries)?;
         Ok(Some((id, ticket)))
     }
+    /// Every volume in the ledger, and where it is bound; `None` if it is detached. For
+    /// administration: it says nothing about who may read them.
+    pub fn owners(&self) -> Result<Vec<(VolumeId, Option<OwnerKey>)>, Error> {
+        let _g = self
+            .writes
+            .lock()
+            .map_err(|_| io::Error::other("volume write lock poisoned"))?;
+        let entries = self.read_owners()?.into_iter();
+        let place = |state| match state {
+            State::Placed(handle) => Some(handle.location),
+            State::Detached(_) => None,
+        };
+        Ok(entries.map(|e| (e.id, place(e.state))).collect())
+    }
     /// Who is bound at a location.
     pub fn owner_at(&self, location: OwnerKey) -> Result<Option<(VolumeId, OwnerHandle)>, Error> {
         let _g = self
@@ -625,6 +648,19 @@ mod tests {
         let second = s.place_owner(id, ticket, key(1)).unwrap();
         assert!(s.save_owned(id, first, &empty, &empty).is_err());
         s.save_owned(id, second, &empty, &empty).unwrap();
+    }
+    #[test]
+    fn owners_lists_places_and_detached_volumes() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        s.ensure_ownership().unwrap();
+        let at = OwnerKey::from_server_location(2, -5, -64, i32::MAX);
+        assert_eq!(at.server_location(), (2, [-5, -64, i32::MAX]));
+        let (a, ..) = s.take_place(at, None).unwrap();
+        let (b, ..) = s.take_place(key(1), None).unwrap();
+        s.detach_at(key(1)).unwrap();
+        assert_eq!(s.owners().unwrap(), [(a, Some(at)), (b, None)]);
+        assert!(s.saved_at(a).is_ok());
     }
     #[test]
     fn taking_a_place_is_one_step() {

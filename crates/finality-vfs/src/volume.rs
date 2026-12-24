@@ -179,6 +179,11 @@ impl VolumeStore {
         self.dir.open(".")?.sync_all()?;
         Ok(())
     }
+    /// When a volume was last saved.
+    pub fn saved_at(&self, id: VolumeId) -> Result<std::time::SystemTime, Error> {
+        let meta = self.dir.symlink_metadata(filename(id))?;
+        Ok(meta.modified()?.into_std())
+    }
     /// Load and validate a bounded snapshot; missing or corrupt volumes are errors.
     pub fn load(&self, id: VolumeId) -> Result<Filesystem, Error> {
         let meta = self.dir.symlink_metadata(filename(id))?;
