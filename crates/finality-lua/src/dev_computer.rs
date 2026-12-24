@@ -21,7 +21,6 @@ use std::{
 
 #[path = "dev_computer/recovery.rs"]
 pub(crate) mod recovery;
-use recovery::Access;
 
 const BLOCK: &str = "finality_lua:dev_computer";
 const CUSTOM_DATA: &str = "minecraft:custom_data";
@@ -48,8 +47,6 @@ struct Session {
     id: VolumeId,
     dimension: String,
     pos: [i32; 3],
-    /// May see other disks with `recover`.
-    operator: bool,
     /// Left in this tick.
     inputs: usize,
 }
@@ -63,8 +60,6 @@ struct Machine {
     working: bool,
     /// It broke down or could not start; the screen says why.
     off: bool,
-    /// What `recover` may do here.
-    access: Arc<Access>,
 }
 struct World {
     machines: HashMap<VolumeId, Machine>,
@@ -156,10 +151,7 @@ impl World {
         };
         self.next_number += 1;
         let save = saver(self.store.clone(), id, owner, saved.clone());
-        let access = Arc::new(Access::default());
-        let disks = recovery::Lost::new(self.store.clone(), access.clone(), id);
-        let (save, disks) = (Box::new(save), Box::new(disks));
-        if !shells.open(self.next_number, saved, save, Some(disks)) {
+        if !shells.open(self.next_number, saved, Box::new(save)) {
             return Err("the server's computers are busy: try again".into());
         }
         let machine = Machine {
@@ -169,7 +161,6 @@ impl World {
             changed: true,
             working: true,
             off: false,
-            access,
         };
         self.machines.insert(id, machine);
         Ok(())
@@ -233,9 +224,6 @@ impl World {
             return Err(format!("{} is using this computer", session.name));
         }
         self.power_on(id, owner)?;
-        if let Some(machine) = self.machines.get(&id) {
-            machine.access.used_by(session.operator);
-        }
         if let (Some(&(rows, cols)), Some(m), Some(shells)) =
             (self.sizes.get(uuid), self.machines.get(&id), &self.shells)
         {
@@ -449,7 +437,6 @@ fn open(host: &mut dyn ServerHost, player: u128, pos: [i32; 3]) -> Result<(), St
     let dimension = host.dimension().to_owned();
     let at = location(&dimension, pos).ok_or("computers do not work in this dimension")?;
     let player = host.player(player).ok_or("player unavailable")?;
-    let operator = player.permission_level(host).unwrap_or(0) >= recovery::LEVEL;
     let player = crate::world_api::snapshot_player(host, player);
     let screen = {
         let mut guard = world();
@@ -464,7 +451,6 @@ fn open(host: &mut dyn ServerHost, player: u128, pos: [i32; 3]) -> Result<(), St
             id,
             dimension,
             pos,
-            operator,
             inputs: 0,
         };
         world.enter(&player.uuid, session, owner)?
@@ -661,7 +647,7 @@ pub(crate) fn blocks(event: &mut BlocksEvent<'_>) {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+mod tests {
     use super::*;
 
     const HERE: [i32; 3] = [1, 2, 3];
@@ -680,7 +666,6 @@ pub(super) mod tests {
             id,
             dimension: "minecraft:overworld".into(),
             pos: HERE,
-            operator: false,
             inputs: INPUTS_PER_TICK,
         }
     }

@@ -12,6 +12,6 @@ Save writes an exclusively created same-directory temporary file, syncs it, atom
 
 `ensure_ownership` creates the ledger only in a store with no volumes. A missing ledger beside volumes, a failed checksum or an uncertain commit fails closed. The checksum catches accidental damage, not tampering. Rollback and copied worlds are not detected. Ledger commits are not atomic with chunk or inventory saves: a crash can strand a volume (it is never deleted) but a ticket cannot be redeemed twice within one world history.
 
-`owners` lists every entry for administration. The fixture's `recover` uses it to copy files out of lost volumes; it never changes the volume, its entry or its ticket.
+For administration, `owners` lists every entry and `copy_detached` makes a copy with its own ticket, leaving the original as it is.
 
 The developer computer fixture uses it; see `finality/examples/computer_fixture/README.md`.

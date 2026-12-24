@@ -156,9 +156,12 @@ impl VolumeStore {
     }
     /// Create an empty volume using exclusive creation; collisions never overwrite.
     pub fn create(&self) -> Result<VolumeId, Error> {
+        self.create_with(&Filesystem::new())
+    }
+    fn create_with(&self, fs: &Filesystem) -> Result<VolumeId, Error> {
         for _ in 0..16 {
             let id = random_id()?;
-            match self.create_at(id) {
+            match self.create_at(id, fs) {
                 Ok(()) => return Ok(id),
                 Err(Error::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
@@ -166,11 +169,11 @@ impl VolumeStore {
         }
         Err(Error::Collision)
     }
-    fn create_at(&self, id: VolumeId) -> Result<(), Error> {
+    fn create_at(&self, id: VolumeId, fs: &Filesystem) -> Result<(), Error> {
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         let mut file = self.dir.open_with(filename(id), &options)?;
-        file.write_all(&Filesystem::new().snapshot())?;
+        file.write_all(&fs.snapshot())?;
         file.sync_all()?;
         self.sync_dir()?;
         Ok(())
@@ -179,10 +182,11 @@ impl VolumeStore {
         self.dir.open(".")?.sync_all()?;
         Ok(())
     }
-    /// When a volume was last saved.
-    pub fn saved_at(&self, id: VolumeId) -> Result<std::time::SystemTime, Error> {
+    /// When a volume was last saved, and whether it holds anything. Does not read it.
+    pub fn glance(&self, id: VolumeId) -> Result<(std::time::SystemTime, bool), Error> {
         let meta = self.dir.symlink_metadata(filename(id))?;
-        Ok(meta.modified()?.into_std())
+        let empty = Filesystem::new().snapshot().len() as u64;
+        Ok((meta.modified()?.into_std(), meta.len() != empty))
     }
     /// Load and validate a bounded snapshot; missing or corrupt volumes are errors.
     pub fn load(&self, id: VolumeId) -> Result<Filesystem, Error> {
@@ -319,7 +323,7 @@ mod tests {
         let store = VolumeStore::open(&world(a.path())).unwrap();
         let id = store.create().unwrap();
         assert!(
-            matches!(store.create_at(id), Err(Error::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists)
+            matches!(store.create_at(id, &Filesystem::new()), Err(Error::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists)
         );
         assert_eq!(store.load(id).unwrap(), Filesystem::new());
         for s in [

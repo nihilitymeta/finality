@@ -8,15 +8,14 @@ macro_rules! embed {
         include_bytes!(concat!(env!("OUT_DIR"), "/", $name))
     };
 }
-static SOURCES: [&[u8]; 5] = [
+static SOURCES: [&[u8]; 4] = [
     embed!("dash.wasm"),
     embed!("toybox.wasm"),
     embed!("luau.wasm"),
     embed!("vim.wasm"),
-    embed!("recover.wasm"),
 ];
 static TOYBOX: &str = include_str!(concat!(env!("OUT_DIR"), "/toybox.names"));
-static MODULES: [OnceLock<Result<Module, String>>; 5] = [const { OnceLock::new() }; 5];
+static MODULES: [OnceLock<Result<Module, String>>; 4] = [const { OnceLock::new() }; 4];
 
 /// Whether this build contains the programs.
 pub fn available() -> bool {
@@ -28,12 +27,11 @@ pub fn find(name: &str) -> Option<usize> {
         "sh" => Some(0),
         "luau" => Some(2),
         "vim" | "vi" => Some(3),
-        "recover" => Some(4),
         _ => TOYBOX.lines().any(|n| n == name).then_some(1),
     }
 }
 pub fn names() -> impl Iterator<Item = &'static str> {
-    ["sh", "luau", "vim", "vi", "recover"]
+    ["sh", "luau", "vim", "vi"]
         .into_iter()
         .chain(TOYBOX.lines())
 }
@@ -66,7 +64,7 @@ pub fn module(which: usize) -> Result<&'static Module, String> {
 pub fn ready(name: &str) -> bool {
     let Some(which) = find(name) else { return true };
     if MODULES[which].get().is_none() {
-        static STARTED: [AtomicBool; 5] = [const { AtomicBool::new(false) }; 5];
+        static STARTED: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
         if !STARTED[which].swap(true, Ordering::Relaxed) {
             let thread = std::thread::Builder::new().name("computer programs".into());
             let compile = move || drop(module(which));

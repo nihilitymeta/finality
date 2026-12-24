@@ -36,25 +36,20 @@ The data stays in `<world>/finality-volumes`, but no block or item refers to it 
 - The dropped item despawns or burns.
 - A crash or rollback between the ledger commit and the world save.
 
-## Getting lost files back: `recover`
+## Getting a lost disk back: `/recover`
 
-- `recover` lists the disks that seem lost, latest saved first, with the names at their top. Disks in use
-  and empty ones are only counted; `recover -a` shows them.
-- `recover ID [DIRECTORY]` copies a disk's files, by default to `./lost-ID`. The start of an ID is enough.
-  All files are copied or none, and none are replaced. If a disk does not fit, use a new computer and `/`.
+A server command for permission level 4 (single player: with commands allowed).
 
-It only copies: the lost disk, its ledger entry and its ticket stay as they are, because nobody can tell
-whether a missing item burned or lies in a chest. "Computer gone" is certain (another block is there now);
-"not loaded" means that chunk is not loaded, and `recover` does not load it.
+- `/recover` or `/recover list [page]` lists the disks that seem lost, latest saved first, with the names
+  at their top. Disks in use and empty ones are left out.
+- `/recover <id>` gives you a computer with that disk; the start of the ID is enough. Use
+  `/execute as <player> run recover <id>` to give it to someone else.
 
-It is for operators (permission level 4; in single player, with commands allowed), because it reads
-everybody's disks. A computer loses this access when anyone else uses it, until it is turned off, so that
-nobody can leave a program or a redefined command waiting for an operator. Files are not covered by that:
-a script or `.vimrc` already on the disk runs with the operator's access. So use a newly placed computer.
-Someone who loses operator status keeps the access until they leave and use the computer again.
-Each copy is logged.
+If the disk's computer is gone from its place, you get the disk itself, as if you had broken the computer.
+Otherwise you get a copy and the original stays as it is and listed: nobody can tell whether a missing item
+burned or lies in a chest, and a place whose chunk is not loaded cannot be checked. A disk in use is refused.
 
-Recovered disks stay in the list, and nothing deletes them: there is no garbage collection.
+There is no garbage collection: copies count towards the 4096 disks of a world, and nothing deletes old ones.
 
 ## Other limits
 

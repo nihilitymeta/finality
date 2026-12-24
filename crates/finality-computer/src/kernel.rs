@@ -16,7 +16,6 @@ pub const EEXIST: i32 = 20;
 pub const EFBIG: i32 = 22;
 pub const EINTR: i32 = 27;
 pub const EINVAL: i32 = 28;
-pub const EIO: i32 = 29;
 pub const EISDIR: i32 = 31;
 pub const EMFILE: i32 = 33;
 pub const ENOENT: i32 = 44;
@@ -39,17 +38,6 @@ const MAX_TABLE: usize = 4096;
 /// Bytes of deleted files kept for programs that have them open.
 const MAX_GONE: usize = 1 << 20;
 const DIR: i32 = 0o040000;
-
-/// Other disks of the world, for `/bin/recover`. The owner decides who may see them, at every
-/// call; errors are shown to the player. Called on the computer's thread.
-pub trait Disks: Send {
-    /// Look again, and count them. `None`: ask again soon.
-    fn list(&mut self) -> Result<Option<usize>, String>;
-    /// A line about one of them, and whether it seems lost.
-    fn describe(&mut self, index: usize) -> Result<(bool, String), String>;
-    /// The files of the disk whose name begins with `name`.
-    fn load(&mut self, name: &str) -> Result<Filesystem, String>;
-}
 
 /// Only ever used by one thread at a time; a lock because Wasmtime moves its state.
 pub struct Locked<T>(Mutex<T>);
@@ -142,7 +130,6 @@ pub struct Kernel {
     pub killed: BTreeMap<i32, i32>,
     /// The login shell is still dash, not a program it was replaced with.
     pub login: bool,
-    pub disks: Option<Box<dyn Disks>>,
     started: Instant,
 }
 
@@ -168,7 +155,6 @@ impl Kernel {
             nodes: Vec::new(),
             killed: BTreeMap::new(),
             login: true,
-            disks: None,
             started: Instant::now(),
         }
     }
@@ -667,26 +653,6 @@ impl Kernel {
         self.changed(result)
     }
 
-    /// Copy the files of another disk into a directory: all of them or none.
-    pub fn recover(&mut self, name: &str, dir: &str) -> Result<(), String> {
-        let from = self.disks.as_mut().ok_or(NO_DISKS)?.load(name)?;
-        let hidden = |n: &String| is_system(&format!("/{n}"));
-        if is_system(dir) || dir == "/" && from.list("/").is_ok_and(|n| n.iter().any(hidden)) {
-            return Err("the computer's own directories cannot be written".into());
-        }
-        self.fs.copy_in(&from, dir).map_err(|e| match e {
-            FsError::LimitExceeded => {
-                "the files do not fit on this disk: use a new computer, and / as the directory"
-            }
-            FsError::Exists | FsError::IsDirectory | FsError::NotDirectory => {
-                "files are in the way: name another directory"
-            }
-            _ => "no such directory",
-        })?;
-        self.changes += 1;
-        Ok(())
-    }
-
     /// Reap a finished child, `which` or any: its pid and status.
     pub fn wait(&mut self, pid: i32, which: i32) -> Option<Result<(i32, i32), i32>> {
         let mut any = false;
@@ -747,7 +713,6 @@ impl Kernel {
         }
     }
 }
-pub const NO_DISKS: &str = "this computer has no access to other disks";
 fn is_system(path: &str) -> bool {
     let own = ["/bin", "/dev"];
     system::owns(path) || own.iter().any(|d| path == *d || below(path, d))

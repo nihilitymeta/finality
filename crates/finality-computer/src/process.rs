@@ -144,15 +144,6 @@ fn path(c: &mut Ctx, at: i32) -> Result<String> {
         .filter(|_| !long)
         .unwrap_or_default())
 }
-/// Hand a program some text, cut to its room.
-fn say(c: &mut Ctx, out: i32, max: i32, text: &str) -> Result<()> {
-    let room = usize::try_from(max).unwrap_or(0).saturating_sub(1);
-    let end = text.floor_char_boundary(room);
-    if max > 0 {
-        put(c, out, &[text[..end].as_bytes(), b"\0"].concat())?;
-    }
-    Ok(())
-}
 /// Count work done on the host, and give others a turn when it was much. Slices only count the
 /// program's own instructions.
 async fn pay(c: &mut Ctx<'_>, work: u32) {
@@ -503,37 +494,6 @@ pub fn linker(engine: &Engine) -> Result<Linker<State>> {
                 Ok(1)
             }
             None => Ok(0),
-        }
-    });
-    // For `/bin/recover`: 1 for a lost disk and 2 for another one, with a line about it. Below 0
-    // starts over and says how many there are. An error comes with its text.
-    call!("disk", HOST_WORK / 4, |c, index, out, max| {
-        let found = {
-            let mut k = c.data().kernel.borrow();
-            match (k.disks.as_mut(), usize::try_from(index)) {
-                (None, _) => Err(NO_DISKS.into()),
-                (Some(disks), Ok(index)) => disks
-                    .describe(index)
-                    .map(|(lost, line)| (if lost { 1 } else { 2 }, line)),
-                (Some(disks), Err(_)) => disks.list().map(|n| {
-                    let count = n.and_then(|n| i32::try_from(n).ok());
-                    (count.unwrap_or(-EAGAIN), String::new())
-                }),
-            }
-        };
-        let (answer, text) = found.unwrap_or_else(|e| (-EIO, e));
-        say(&mut c, out, max, &text)?;
-        Ok(answer)
-    });
-    call!("recover", HOST_WORK, |c, name, dir, out, max| {
-        let (name, dir) = (path(&mut c, name)?, path(&mut c, dir)?);
-        let done = c.data().kernel.borrow().recover(&name, &dir);
-        match done {
-            Ok(()) => Ok(0),
-            Err(e) => {
-                say(&mut c, out, max, &e)?;
-                Ok(-EIO)
-            }
         }
     });
     call!("execve", FILE_WORK, |c, p, argv, env, cwd| {

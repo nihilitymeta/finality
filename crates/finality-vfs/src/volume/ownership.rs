@@ -359,6 +359,34 @@ impl VolumeStore {
         };
         Ok(entries.map(|e| (e.id, place(e.state))).collect())
     }
+    /// Make a detached copy of a volume, with a ticket of its own. The original, its entry and
+    /// its ticket stay as they are. For administration.
+    pub fn copy_detached(&self, id: VolumeId) -> Result<(VolumeId, TransferTicket), Error> {
+        let _g = self
+            .writes
+            .lock()
+            .map_err(|_| io::Error::other("volume write lock poisoned"))?;
+        let mut entries = self.read_owners()?;
+        if entries.len() >= MAX_ENTRIES {
+            return Err(Error::Full);
+        }
+        let ticket = TransferTicket(random_id()?.0);
+        let copy = self.create_with(&self.load(id)?)?;
+        entries.push(Entry {
+            id: copy,
+            state: State::Detached(ticket),
+        });
+        match self.commit_owners(&entries) {
+            Ok(()) => Ok((copy, ticket)),
+            Err(e) => {
+                // Nobody knows of the new file, unless the ledger might.
+                if !matches!(e, Error::CommitUncertain(_)) {
+                    let _ = self.dir.remove_file(super::filename(copy));
+                }
+                Err(e)
+            }
+        }
+    }
     /// Who is bound at a location.
     pub fn owner_at(&self, location: OwnerKey) -> Result<Option<(VolumeId, OwnerHandle)>, Error> {
         let _g = self
@@ -660,7 +688,29 @@ mod tests {
         let (b, ..) = s.take_place(key(1), None).unwrap();
         s.detach_at(key(1)).unwrap();
         assert_eq!(s.owners().unwrap(), [(a, Some(at)), (b, None)]);
-        assert!(s.saved_at(a).is_ok());
+        assert!(!s.glance(a).unwrap().1);
+    }
+    #[test]
+    fn a_copy_leaves_the_original_and_its_ticket() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        s.ensure_ownership().unwrap();
+        let (id, owner, _) = s.take_place(key(1), None).unwrap();
+        let mut fs = s.load(id).unwrap();
+        fs.write("/note", b"hi").unwrap();
+        s.save_owned(id, owner, &s.load(id).unwrap(), &fs).unwrap();
+        assert!(s.glance(id).unwrap().1);
+        let (_, ticket) = s.detach_at(key(1)).unwrap().unwrap();
+        let (copy, other) = s.copy_detached(id).unwrap();
+        assert!(copy != id && s.place_owner(id, other, key(2)).is_err());
+        s.place_owner(id, ticket, key(2)).unwrap();
+        s.place_owner(copy, other, key(3)).unwrap();
+        assert_eq!(
+            (s.load(id).unwrap(), s.load(copy).unwrap()),
+            (fs.clone(), fs)
+        );
+        assert!(s.copy_detached(random_id().unwrap()).is_err());
+        assert_eq!(s.owners().unwrap().len(), 2);
     }
     #[test]
     fn taking_a_place_is_one_step() {

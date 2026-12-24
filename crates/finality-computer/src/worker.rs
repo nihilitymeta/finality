@@ -1,6 +1,6 @@
 //! Computers run on a few background threads, never on the server's. Each thread takes turns
 //! between its computers, and no computer gets more than its share of time.
-use crate::{Computer, Disks, Input, Screen, Turn, prepare, programs};
+use crate::{Computer, Input, Screen, Turn, prepare, programs};
 use finality_vfs::Filesystem;
 use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -35,7 +35,7 @@ const CLOSE_LIMIT: Duration = Duration::from_secs(3);
 const OUTPUT_BYTES: usize = 64 * 1024;
 
 enum Command {
-    Open(u64, Box<Filesystem>, Save, Option<Box<dyn Disks>>),
+    Open(u64, Box<Filesystem>, Save),
     Input(u64, Input),
     Resize(u64, u16, u16),
     Scroll(u64, i32),
@@ -120,19 +120,11 @@ impl Computers {
         thread.is_some_and(|&t| self.threads[t].commands.try_send(command).is_ok())
     }
     /// Turn a computer on. False if that is not possible now; otherwise it reports how it went.
-    /// `disks`: what `/bin/recover` sees.
-    pub fn open(
-        &mut self,
-        computer: u64,
-        disk: Filesystem,
-        save: Save,
-        disks: Option<Box<dyn Disks>>,
-    ) -> bool {
+    pub fn open(&mut self, computer: u64, disk: Filesystem, save: Save) -> bool {
         let load = |t: &usize| self.places.values().filter(|p| *p == t).count();
         let place = (0..self.threads.len()).min_by_key(load).unwrap_or(0);
         self.places.insert(computer, place);
-        let open = Command::Open(computer, Box::new(disk), save, disks);
-        let sent = self.send(computer, open);
+        let sent = self.send(computer, Command::Open(computer, Box::new(disk), save));
         if !sent {
             self.places.remove(&computer);
         }
@@ -440,15 +432,10 @@ fn serve(commands: &Receiver<Command>, news: &News) {
                     let _ = done.send(closing.unwrap_or(closed));
                     continue;
                 }
-                Command::Open(id, disk, save, disks) => {
+                Command::Open(id, disk, save) => {
                     let computer = linker.as_ref().map_err(Clone::clone);
                     match computer.and_then(|l| Computer::new(l, *disk)) {
-                        Ok(mut computer) => {
-                            if let Some(disks) = disks {
-                                computer.connect(disks);
-                            }
-                            drop(running.insert(id, Running::new(computer, save)));
-                        }
+                        Ok(computer) => drop(running.insert(id, Running::new(computer, save))),
                         Err(e) => news.tell(Event {
                             computer: id,
                             screen: Some(Screen::message(&e)),

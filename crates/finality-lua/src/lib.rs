@@ -413,8 +413,6 @@ impl Hooks for FinalityLua {
             populations.push((*level, local, world_api::collect_all_entities(host, *level)));
         }
         #[cfg(feature = "dev-computer-fixture")]
-        dev_computer::recovery::survey(host);
-        #[cfg(feature = "dev-computer-fixture")]
         let updates = {
             let windows = {
                 let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
@@ -570,6 +568,8 @@ impl Hooks for FinalityLua {
 
     fn register_commands(&self, _host: &mut dyn ServerHost, event: &mut RegisterCommandsEvent<'_>) {
         event.commands.push(Command::op("scripts reload [what:finality_lua:reload_target]", 2));
+        #[cfg(feature = "dev-computer-fixture")]
+        event.commands.extend(dev_computer::recovery::commands());
         if let Ok(rt) = runtime() {
             let specs = rt.lock().unwrap_or_else(|e| e.into_inner()).command_specs();
             for spec in specs {
@@ -583,6 +583,11 @@ impl Hooks for FinalityLua {
         host: &mut dyn ServerHost,
         event: &mut RunModCommandEvent<'_>,
     ) -> mod_api::Flow {
+        #[cfg(feature = "dev-computer-fixture")]
+        if event.command.literals.first().is_some_and(|l| l == "recover") {
+            dev_computer::recovery::run(host, event.command);
+            return mod_api::Flow::Cancel;
+        }
         if event.command.literals == ["scripts", "reload"] {
             let what = event.command.arguments.iter().find_map(|arg| match &arg.value {
                 mod_api::CommandArgumentValue::Custom { value, .. } => Some(value.as_str()),

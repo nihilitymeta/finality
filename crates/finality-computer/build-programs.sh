@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds the computer's programs into .local/computer, where build.rs looks for them:
-# dash (/bin/sh), toybox (cat, ls, sed, awk, ...), Luau (/bin/luau), Vim (/bin/vim) and recover.
+# dash (/bin/sh), toybox (cat, ls, sed, awk, ...), Luau (/bin/luau) and Vim (/bin/vim).
 # Needs a C compiler, make, autoconf, automake, git and curl on Linux x86_64. Downloads pinned tools.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -70,10 +70,6 @@ $CC -std=gnu11 -DSHELL -DBSD=1 -I"$WORK" -I. -include "$WORK/config.h" -include 
     $LINK -Wl,--export=intpending -o "$WORK/dash.raw.wasm"
 finish dash
 cd "$WORK"
-
-port recover
-$CC -std=gnu11 "$here/programs/recover.c" "$WORK/port-recover.o" $LINK -o "$WORK/recover.raw.wasm"
-finish recover
 
 source_at luau https://github.com/luau-lang/luau.git "refs/tags/$LUAU_TAG" "$LUAU_COMMIT"
 cd luau
@@ -149,5 +145,5 @@ cd ../runtime
 ls -l "$WORK/out/system.pack"
 # build.rs embeds only a complete set.
 cd "$WORK/out"
-sha256sum dash.wasm toybox.wasm luau.wasm vim.wasm recover.wasm toybox.names system.pack > manifest
+sha256sum dash.wasm toybox.wasm luau.wasm vim.wasm toybox.names system.pack > manifest
 cat manifest

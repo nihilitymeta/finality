@@ -1,23 +1,20 @@
-//! `/bin/recover`: operators list the world's lost disks and copy their files. Copying never
-//! changes a lost disk or its ticket, because nobody can be sure that its item is gone.
-use super::{BLOCK_KEY, DIMENSIONS, world};
-use finality_computer::Disks;
-use finality_vfs::Filesystem;
+//! `/recover`: operators list the world's lost disks and get them back as computer items.
+use super::{BLOCK_KEY, DIMENSIONS, ITEM, World, carry, release, world};
 use finality_vfs::volume::{VolumeId, VolumeStore, ownership::OwnerKey};
-use mod_api::ServerHost;
+use mod_api::{
+    Command, CommandArgumentValue, CommandInvocation, ItemStack, PlayerRef, ServerHost, Text,
+};
 use std::cmp::Reverse;
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
-/// Permission level that may see every disk of the world.
-pub(super) const LEVEL: u8 = 4;
+/// Permission level: it reaches everybody's disks.
+const LEVEL: u8 = 4;
+/// Disks listed at once.
+const PAGE: usize = 8;
 /// How much of a disk's name is shown. The start of a name is enough to pick it.
 const SHOWN: usize = 12;
 /// Characters of file names shown for each.
 const NAMES: usize = 60;
-/// A survey older than this was for a program that is gone.
-const FRESH: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Place {
@@ -30,165 +27,99 @@ enum Place {
     /// An item carries it, if that still exists.
     Item,
 }
-#[derive(Default)]
-enum Survey {
-    #[default]
-    Idle,
-    Wanted,
-    Ready(Instant, Result<Vec<(VolumeId, Place)>, String>),
+
+pub(crate) fn commands() -> [Command; 2] {
+    ["recover [id:word]", "recover list [page:integer]"].map(|usage| Command::op(usage, LEVEL))
 }
-/// Who used a computer; 0 is nobody yet.
-const OPERATORS: u8 = 1;
-const OTHERS: u8 = 2;
-/// Shared by a computer that is on and the server's tick.
-#[derive(Default)]
-pub(super) struct Access {
-    /// Who used the computer since it was turned on. Anyone else may have left programs running
-    /// or redefined commands, so one of them is enough to lose access until it is turned off.
-    users: AtomicU8,
-    survey: Mutex<Survey>,
-}
-impl Access {
-    pub(super) fn used_by(&self, operator: bool) {
-        let who = if operator { OPERATORS } else { OTHERS };
-        self.users.fetch_max(who, Ordering::SeqCst);
-    }
-    fn survey(&self) -> std::sync::MutexGuard<'_, Survey> {
-        self.survey.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-    fn check(&self) -> Result<(), String> {
-        match self.users.load(Ordering::SeqCst) {
-            OPERATORS => Ok(()),
-            _ => Err(format!(
-                "only for operators (permission level {LEVEL}), at a computer nobody else has used \
-                 since it was turned on: place a new one"
-            )),
+pub(crate) fn run(host: &mut dyn ServerHost, command: &CommandInvocation) {
+    let result = match command.argument("id") {
+        Some(CommandArgumentValue::String(id)) => give(host, command.player(), id),
+        _ => {
+            let page = match command.argument("page") {
+                Some(CommandArgumentValue::Integer(page)) => usize::try_from(*page).unwrap_or(1),
+                _ => 1,
+            };
+            survey(host).and_then(|disks| with_world(|w| Ok(list(&w.store, &disks, page))))
         }
-    }
+    };
+    let _ = match result {
+        Ok(text) => host.commands().feedback(Text::literal(text)),
+        Err(text) => host.commands().failure(Text::literal(text)),
+    };
+}
+fn with_world<T>(act: impl FnOnce(&World) -> Result<T, String>) -> Result<T, String> {
+    act(world().as_ref().ok_or("computer storage unavailable")?)
 }
 
-/// Once a tick: look for the computers of all disks if a `recover` waits for that. Loads no chunks.
-pub(crate) fn survey(host: &dyn ServerHost) {
-    let (waiting, owners) = {
-        let guard = world();
-        let Some(world) = guard.as_ref() else { return };
-        let accesses = world.machines.values().map(|m| &m.access);
-        let waiting = accesses.filter(|a| matches!(*a.survey(), Survey::Wanted));
-        let waiting: Vec<_> = waiting.cloned().collect();
-        if waiting.is_empty() {
-            return;
-        }
-        (waiting, world.store.owners())
-    };
+/// Look for the computers of all disks. Loads no chunks.
+fn survey(host: &dyn ServerHost) -> Result<Vec<(VolumeId, Place)>, String> {
+    let owners = with_world(|w| w.store.owners().map_err(|e| e.to_string()))?;
     let block_at = |at: OwnerKey| {
         let (dimension, pos) = at.server_location();
         let level = host.level(DIMENSIONS.get(dimension as usize)?)?;
         level.block(host, pos)
     };
-    let found = owners.map_err(|e| e.to_string()).map(|owners| {
-        let place = |at: Option<OwnerKey>| match at.map(|at| (at, block_at(at))) {
-            None => Place::Item,
-            Some((at, None)) => Place::Unloaded(at),
-            Some((at, block)) if block == BLOCK_KEY.get().copied() => Place::InUse(at),
-            Some((at, _)) => Place::Vanished(at),
-        };
-        let owners = owners.into_iter().map(|(id, at)| (id, place(at)));
-        owners.collect::<Vec<_>>()
-    });
-    for access in waiting {
-        *access.survey() = Survey::Ready(Instant::now(), found.clone());
-    }
+    let place = |at: Option<OwnerKey>| match at.map(|at| (at, block_at(at))) {
+        None => Place::Item,
+        Some((at, None)) => Place::Unloaded(at),
+        Some((at, block)) if block == BLOCK_KEY.get().copied() => Place::InUse(at),
+        Some((at, _)) => Place::Vanished(at),
+    };
+    Ok(owners.into_iter().map(|(id, at)| (id, place(at))).collect())
 }
 
-/// What one computer's `recover` sees.
-pub(super) struct Lost {
-    store: Arc<VolumeStore>,
-    access: Arc<Access>,
-    /// The computer's own disk.
-    own: VolumeId,
-    /// The last list, latest saved first.
-    listed: Vec<(VolumeId, Place, Option<SystemTime>)>,
+fn list(store: &VolumeStore, disks: &[(VolumeId, Place)], page: usize) -> String {
+    let mut lost = Vec::new();
+    for &(id, place) in disks {
+        match store.glance(id) {
+            _ if matches!(place, Place::InUse(_)) => {}
+            Ok((_, false)) => {}
+            Ok((saved, true)) => lost.push((id, place, Some(saved))),
+            Err(_) => lost.push((id, place, None)),
+        }
+    }
+    if lost.is_empty() {
+        return "No lost disks".into();
+    }
+    lost.sort_by_key(|(.., saved)| Reverse(*saved));
+    let pages = lost.len().div_ceil(PAGE);
+    let page = page.clamp(1, pages);
+    let mut text = format!("Lost disks: {} (page {page} of {pages})", lost.len());
+    for &(id, place, saved) in lost.iter().skip((page - 1) * PAGE).take(PAGE) {
+        text += "\n";
+        text += &describe(store, id, place, saved);
+    }
+    text + "\nGet one with /recover <id>"
 }
-impl Lost {
-    pub(super) fn new(store: Arc<VolumeStore>, access: Arc<Access>, own: VolumeId) -> Self {
-        Self {
-            store,
-            access,
-            own,
-            listed: Vec::new(),
-        }
+fn describe(store: &VolumeStore, id: VolumeId, place: Place, saved: Option<SystemTime>) -> String {
+    let short = short(id);
+    let disk = match store.load(id) {
+        Ok(disk) => disk,
+        Err(e) => return format!("{short}: cannot be read: {e}"),
+    };
+    let files = disk.usage().0;
+    let s = if files == 1 { "" } else { "s" };
+    let age = saved.map_or("?".into(), |t| ago(t.elapsed().unwrap_or_default()));
+    let place = match place {
+        Place::InUse(at) => format!("in use at {}", spot(at)),
+        Place::Vanished(at) => format!("computer gone from {}", spot(at)),
+        Place::Unloaded(at) => format!("chunk not loaded: {}", spot(at)),
+        Place::Item => "no computer, perhaps in an item".into(),
+    };
+    // The names at the top tell the disks apart.
+    let mut names = disk.list("/").unwrap_or_default().join(" ");
+    if names.chars().count() > NAMES {
+        names = names.chars().take(NAMES).chain("...".chars()).collect();
     }
+    format!("{short}: {files} file{s}, {age}, {place}: {names}")
 }
-impl Disks for Lost {
-    fn list(&mut self) -> Result<Option<usize>, String> {
-        self.access.check()?;
-        let mut survey = self.access.survey();
-        match std::mem::take(&mut *survey) {
-            Survey::Ready(when, found) if when.elapsed() < FRESH => {
-                drop(survey);
-                let disks = found?.into_iter().filter(|(id, _)| *id != self.own);
-                let dated = disks.map(|(id, place)| (id, place, self.store.saved_at(id).ok()));
-                self.listed = dated.collect();
-                self.listed.sort_by_key(|(.., saved)| Reverse(*saved));
-                Ok(Some(self.listed.len()))
-            }
-            _ => {
-                *survey = Survey::Wanted;
-                Ok(None)
-            }
-        }
-    }
-    fn describe(&mut self, index: usize) -> Result<(bool, String), String> {
-        self.access.check()?;
-        let (id, place, saved) = *self.listed.get(index).ok_or("no such disk")?;
-        let (disk, (files, bytes)) = match self.store.load(id) {
-            Ok(disk) => {
-                let usage = disk.usage();
-                (disk, usage)
-            }
-            Err(e) => {
-                let line = format!("{}  cannot be read: {e}", &id.to_string()[..SHOWN]);
-                return Ok((true, line));
-            }
-        };
-        let age = saved.map_or("?".into(), |t| ago(t.elapsed().unwrap_or_default()));
-        let at = |at: OwnerKey| {
-            let (dimension, [x, y, z]) = at.server_location();
-            let name = DIMENSIONS.get(dimension as usize).unwrap_or(&"?");
-            let name = name.trim_start_matches("minecraft:");
-            format!("{x} {y} {z} in {name}")
-        };
-        let place = match place {
-            Place::InUse(key) => format!("in use at {}", at(key)),
-            Place::Vanished(key) => format!("computer gone from {}", at(key)),
-            Place::Unloaded(key) => format!("not loaded: {}", at(key)),
-            Place::Item => "no computer; perhaps in an item".into(),
-        };
-        let name = &id.to_string()[..SHOWN];
-        let s = if files == 1 { "" } else { "s" };
-        let kib = bytes.div_ceil(1024);
-        // The names at the top tell the disks apart.
-        let mut names = disk.list("/").unwrap_or_default().join(" ");
-        if names.chars().count() > NAMES {
-            names = names.chars().take(NAMES).chain("...".chars()).collect();
-        }
-        let line = format!("{name}  {files} file{s}, {kib} KiB, {age}  {place}\n    {names}");
-        let used = matches!(self.listed[index].1, Place::InUse(_));
-        Ok((files > 0 && !used, line))
-    }
-    fn load(&mut self, name: &str) -> Result<Filesystem, String> {
-        self.access.check()?;
-        let owners = self.store.owners().map_err(|e| e.to_string())?;
-        let ids = owners.into_iter().map(|(id, _)| id);
-        let mut found = ids.filter(|id| id.to_string().starts_with(name) && *id != self.own);
-        let id = found.next().ok_or("no such disk")?;
-        if found.next().is_some() {
-            return Err("several disks begin like that: type more of the name".into());
-        }
-        let disk = self.store.load(id).map_err(|e| e.to_string())?;
-        log::info!("[dev computer] volume {id} read by recover on {}", self.own);
-        Ok(disk)
-    }
+fn short(id: VolumeId) -> String {
+    id.to_string()[..SHOWN].into()
+}
+fn spot(at: OwnerKey) -> String {
+    let (dimension, [x, y, z]) = at.server_location();
+    let name = DIMENSIONS.get(dimension as usize).unwrap_or(&"?");
+    format!("{x} {y} {z} in {}", name.trim_start_matches("minecraft:"))
 }
 fn ago(time: Duration) -> String {
     let minutes = time.as_secs() / 60;
@@ -200,60 +131,94 @@ fn ago(time: Duration) -> String {
     }
 }
 
+fn find(disks: &[(VolumeId, Place)], name: &str) -> Result<(VolumeId, Place), String> {
+    let mut found = disks
+        .iter()
+        .filter(|(id, _)| id.to_string().starts_with(name));
+    match (found.next(), found.next()) {
+        (Some(disk), None) => Ok(*disk),
+        (None, _) => Err(format!("No disk {name}")),
+        _ => Err("Several disks begin like that: type more of the ID".into()),
+    }
+}
+/// Hand a disk to a player. One whose computer is certainly gone is moved. Of any other a copy is
+/// made, because its item or its computer may still exist.
+fn give(
+    host: &mut dyn ServerHost,
+    player: Option<PlayerRef>,
+    name: &str,
+) -> Result<String, String> {
+    let player = player.ok_or("Only a player can get a disk: use /execute as")?;
+    let (id, place) = find(&survey(host)?, name)?;
+    let (stack, given) = match place {
+        Place::InUse(at) => return Err(format!("That disk is in use at {}", spot(at))),
+        Place::Vanished(at) => {
+            let (dimension, pos) = at.server_location();
+            let dimension = DIMENSIONS.get(dimension as usize).ok_or("no such place")?;
+            let stack =
+                release(dimension, pos).ok_or("The disk cannot be released: see the log")?;
+            (stack, format!("Recovered disk {}", short(id)))
+        }
+        Place::Unloaded(_) | Place::Item => {
+            let copy = with_world(|w| w.store.copy_detached(id).map_err(|e| e.to_string()));
+            let (copy, ticket) = copy?;
+            let mut stack = ItemStack::of(*ITEM.get().ok_or("no computer item")?);
+            let data = stack.apply_components(&carry(copy, ticket));
+            data.map_err(|e| format!("The item cannot be made: {e}"))?;
+            let given = format!(
+                "Recovered a copy of disk {} as {}. The original stays: its computer may still exist",
+                short(id),
+                short(copy)
+            );
+            (stack, given)
+        }
+    };
+    log::info!("[dev computer] {given}");
+    // If this fails the disk is in the list as one without a computer.
+    let done = player.give_stack(host, stack);
+    done.map_err(|e| format!("The item cannot be given, try again: {e:?}"))?;
+    Ok(given)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::tests::{new_world, overworld};
     use super::*;
+    use finality_vfs::Filesystem;
 
     #[test]
-    fn only_operators_and_only_while_alone() {
-        let access = Access::default();
-        assert!(access.check().is_err());
-        access.used_by(true);
-        assert!(access.check().is_ok());
-        access.used_by(false);
-        access.used_by(true);
-        assert!(access.check().is_err());
-    }
-
-    #[test]
-    fn lost_disks_are_listed_and_only_read() {
+    fn lost_disks_are_listed() {
         let tmp = tempfile::tempdir().unwrap();
         let store = new_world(tmp.path()).store;
-        let place = |x| store.take_place(overworld([x, 0, 0]), None).unwrap();
-        let ((own, ..), (gone, owner, _), (used, ..), (empty, ..)) =
-            (place(0), place(1), place(2), place(3));
-        let mut disk = Filesystem::new();
-        disk.write("/note", b"hi").unwrap();
-        store
-            .save_owned(gone, owner, &Filesystem::new(), &disk)
-            .unwrap();
-        let access = Arc::new(Access::default());
-        let mut lost = Lost::new(store.clone(), access.clone(), own);
-        assert!(lost.list().is_err() && lost.load(&gone.to_string()).is_err());
-        access.used_by(true);
-        assert_eq!(lost.list(), Ok(None));
-        assert!(matches!(*access.survey(), Survey::Wanted));
-        let at = |x| overworld([x, 0, 0]);
-        let found = vec![
-            (own, Place::InUse(at(0))),
-            (gone, Place::Vanished(at(1))),
-            (used, Place::InUse(at(2))),
-            (empty, Place::Item),
-        ];
-        *access.survey() = Survey::Ready(Instant::now(), Ok(found));
-        assert_eq!(lost.list(), Ok(Some(3)));
-        let lines: Vec<_> = (0..3).map(|n| lost.describe(n).unwrap()).collect();
-        let shown: Vec<_> = lines.iter().filter(|(lost, _)| *lost).collect();
-        assert_eq!(shown.len(), 1);
-        let want = "1 file, 1 KiB, just now  computer gone from 1 0 0 in overworld\n    note";
-        assert!(shown[0].1.ends_with(want), "{lines:?}");
-        assert!(lost.describe(3).is_err());
-        let before = store.owners().unwrap();
-        assert_eq!(lost.load(&gone.to_string()[..SHOWN]), Ok(disk));
-        assert_eq!(store.owners().unwrap(), before);
-        assert!(lost.load("").is_err() && lost.load(&own.to_string()).is_err());
-        access.used_by(false);
-        assert!(lost.describe(0).is_err() && lost.load(&gone.to_string()).is_err());
+        let mut disks = Vec::new();
+        for x in 0..12 {
+            let at = overworld([x, 0, 0]);
+            let (id, owner, _) = store.take_place(at, None).unwrap();
+            let mut disk = Filesystem::new();
+            disk.write(&format!("/note{x}"), b"hi").unwrap();
+            // The first one stays empty.
+            if x > 0 {
+                let saved = store.save_owned(id, owner, &Filesystem::new(), &disk);
+                saved.unwrap();
+            }
+            let place = [Place::Vanished, Place::InUse][usize::from(x == 1)];
+            disks.push((id, place(at)));
+        }
+        let first = list(&store, &disks, 1);
+        assert!(
+            first.starts_with("Lost disks: 10 (page 1 of 2)\n"),
+            "{first}"
+        );
+        assert_eq!(first.lines().count(), PAGE + 2);
+        let all = first + &list(&store, &disks, 99);
+        let want = "1 file, just now, computer gone from 2 0 0 in overworld: note2\n";
+        assert!(all.contains(want), "{all}");
+        assert!(
+            !all.contains("note1\n") && !all.contains(" 0 0 0 "),
+            "{all}"
+        );
+        assert_eq!(list(&store, &disks[..2], 1), "No lost disks");
+        assert_eq!(find(&disks, &short(disks[3].0)), Ok(disks[3]));
+        assert!(find(&disks, "").is_err() && find(&disks, "xyz").is_err());
     }
 }

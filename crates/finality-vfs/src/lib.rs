@@ -245,39 +245,6 @@ impl Filesystem {
         (self.files.len(), self.total)
     }
 
-    /// Copy everything `from` holds into the existing directory `dir`. Never replaces a file;
-    /// changes nothing if anything is in the way or does not fit.
-    pub fn copy_in(&mut self, from: &Self, dir: &str) -> Result<(), Error> {
-        self.list(dir)?;
-        let base = if dir == "/" { "" } else { dir };
-        let mut next = self.clone();
-        for (path, data) in &from.files {
-            let to = format!("{base}{path}");
-            if to.len() > MAX_PATH {
-                return Err(Error::LimitExceeded);
-            }
-            if next.files.contains_key(&to) {
-                return Err(Error::Exists);
-            }
-            next.write(&to, data)?;
-        }
-        for path in &from.dirs {
-            let to = format!("{base}{path}");
-            if to.len() > MAX_PATH {
-                return Err(Error::LimitExceeded);
-            }
-            if next.files.contains_key(&to) || next.has_file_ancestor(&to) {
-                return Err(Error::NotDirectory);
-            }
-            next.dirs.insert(to);
-        }
-        if next.files.len() + next.dirs.len() > MAX_FILES {
-            return Err(Error::LimitExceeded);
-        }
-        *self = next;
-        Ok(())
-    }
-
     /// Sorted names of immediate children, not host paths.
     pub fn list(&self, path: &str) -> Result<Vec<String>, Error> {
         if !valid_path(path, true) {
@@ -417,39 +384,6 @@ impl Filesystem {
 mod tests {
     use super::*;
 
-    #[test]
-    fn copying_in_is_all_or_nothing() {
-        let mut from = Filesystem::new();
-        from.write("/a/x", b"1").unwrap();
-        from.mkdir("/a/e").unwrap();
-        let mut to = Filesystem::new();
-        assert_eq!(to.copy_in(&from, "/d"), Err(Error::NotFound));
-        to.mkdir("/d").unwrap();
-        to.copy_in(&from, "/d").unwrap();
-        assert_eq!(to.list("/d/a").unwrap(), ["e", "x"]);
-        assert_eq!(to.usage(), (1, 1));
-        assert_eq!(Filesystem::from_snapshot(&to.snapshot()).unwrap(), to);
-        let before = to.clone();
-        assert_eq!(to.copy_in(&from, "/d"), Err(Error::Exists));
-        to.write("/f/a/e", b"in the way").unwrap();
-        assert_eq!(to.copy_in(&from, "/f"), Err(Error::NotDirectory));
-        to.remove("/f/a/e").unwrap();
-        assert_eq!(to, before);
-        // Limits hold for files, directories and paths.
-        let long = format!("/{}", "x".repeat(MAX_PATH - 1));
-        let mut deep = Filesystem::new();
-        deep.mkdir(&long).unwrap();
-        assert_eq!(to.copy_in(&deep, "/d"), Err(Error::LimitExceeded));
-        let mut many = Filesystem::new();
-        for n in 0..MAX_FILES {
-            many.mkdir(&format!("/{n}")).unwrap();
-        }
-        assert_eq!(to.copy_in(&many, "/d"), Err(Error::LimitExceeded));
-        assert_eq!(to, before);
-        let mut empty = Filesystem::new();
-        empty.copy_in(&many, "/").unwrap();
-        assert_eq!(empty, many);
-    }
     #[test]
     fn round_trip_and_isolation() {
         let mut a = Filesystem::new();
