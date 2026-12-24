@@ -10,12 +10,12 @@ description = "Sandboxed Luau scripting runtime for Finality (mod-bundled script
 [features]
 dev-shell-parser = ["dep:finality-shell"]
 dev-terminal = ["dep:finality-shell", "dep:finality-vfs"]
-dev-computer-fixture = ["dev-terminal", "dep:cap-std", "dep:finality-ash"]
+dev-computer-fixture = ["dev-terminal", "dep:cap-std", "dep:finality-computer"]
 
 [dependencies]
 cap-std = { version = "3.4.6", optional = true }
 finality-shell = { path = "../finality-shell", optional = true }
-finality-ash = { path = "../finality-ash", optional = true }
+finality-computer = { path = "../finality-computer", optional = true }
 finality-vfs = { path = "../finality-vfs", optional = true }
 finality-nav = { path = "../finality-nav" }
 uuid = { version = "1", features = ["v4"] }
@@ -34,6 +34,3 @@ tempfile = "3"
 
 [lints]
 workspace = true
-
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"

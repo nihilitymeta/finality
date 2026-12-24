@@ -73,7 +73,7 @@ members = [
     "crates/horizon-mod-wasm",
     "crates/finality-lua",
     "crates/finality-nav",
-    "crates/finality-ash",
+    "crates/finality-computer",
     "crates/finality-shell",
     "crates/finality-vfs",
     "crates/finality-ui",

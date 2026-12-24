@@ -226,6 +226,7 @@ are not rolled back when a later stage fails. See `finality/examples/terminal_de
 
 With `dev-computer-fixture`, the server raises `computer_use(player, screen)` when a player
 right-clicks a developer computer, and `computer_screen(player, screen)` when the computer they use
-prints something. `screen` is the whole text; its last line is the prompt. From a key event of the
+prints something. `computer_close(player)` says that the player walked away. `screen` is the whole
+text; its last line is the prompt. From a key or paste event of the
 `finality_terminal_dev:computer` window, `horizon.dev_terminal_run(line)` types a line into it
-(`"\3"` is Ctrl+C) and returns a refusal or an empty string.
+(`"\3"` is Ctrl+C, `"\4"` Ctrl+D) and returns a refusal or an empty string.

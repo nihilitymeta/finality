@@ -28,7 +28,7 @@ end
 
 local function append_input(s, text)
     if type(text) ~= "string" or not utf8.len(text) then return end
-    s.input = prefix(s.input .. string.gsub(text, "%c", " "), 256)
+    s.input = prefix(s.input .. string.gsub(text, "%c", " "), 1000)
 end
 
 
@@ -103,7 +103,18 @@ end)
 
 win:on("paste", function(e)
 	local s = session(e.player)
-	append_input(s, e.text)
+	-- A computer takes pasted lines one by one; the last one waits for Enter.
+	local pasted = string.split(string.gsub(e.text, "\r\n?", "\n"), "\n")
+	local last = table.remove(pasted) or ""
+	if computer and utf8.len(e.text) then
+		for _, line in pasted do
+			pcall(horizon.dev_terminal_run, s.input .. line)
+			s.input = ""
+		end
+		append_input(s, last)
+	else
+		append_input(s, e.text)
+	end
 	win:redraw(e.player)
 end)
 
@@ -122,6 +133,8 @@ win:on("key", function(e)
 	elseif e.key == "C" and e.ctrl and computer then
 		s.input = ""
 		pcall(horizon.dev_terminal_run, "\3")
+	elseif e.key == "D" and e.ctrl and computer then
+		if input == "" then pcall(horizon.dev_terminal_run, "\4") end
 	elseif e.key == "Enter" then
 		-- Clear before calling the native bridge: an error must not trap input.
 		s.input = ""
@@ -168,15 +181,18 @@ local function show(player, screen)
 end
 
 return win, function(player, screen)
+	local before = sessions[player.uuid]
 	sessions[player.uuid] = nil
+	if before then session(player).history = before.history end
 	win:open(player)
 	show(player, screen)
 end, show
 end
 
 local memory = terminal("finality_terminal_dev:terminal", "developer shell (temporary files)", false)
-local _, open_computer, show_computer = terminal("finality_terminal_dev:computer", "computer", true)
+local window, open_computer, show_computer = terminal("finality_terminal_dev:computer", "computer", true)
 horizon.on("computer_use", open_computer)
 horizon.on("computer_screen", show_computer)
+horizon.on("computer_close", function(player) window:close(player) end)
 
 return memory

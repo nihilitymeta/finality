@@ -1,24 +1,22 @@
 # Developer computer block (development only)
 
-Not a programmable computer. A block owns a writable world volume that follows its item, and
-right-clicking it opens a real shell, [dash](../../../crates/finality-ash/README.md), on that
-volume. Run `crates/finality-ash/build-wasm.sh` once, build `horizon-game` with
-`--features dev-computer-fixture`, and install
-[`terminal_dev`](../terminal_dev) as `horizon-mods/finality_terminal_dev`, enabled in `horizon-mods.txt`.
+A block that is a [small Unix-like computer](../../../crates/finality-computer/README.md) with a
+shell, common tools and Luau. Its disk is a world volume that follows the block's item. To try it:
 
-```
-/give @s finality_lua:dev_computer
-```
+1. Run `crates/finality-computer/build-programs.sh` once.
+2. Build `horizon-game` with `--features dev-computer-fixture`.
+3. Install [`terminal_dev`](../terminal_dev) as `horizon-mods/finality_terminal_dev` and add
+   `mod.finality_terminal_dev:true` to `horizon-mods.txt`.
+4. `/give @s finality_lua:dev_computer`, place it and right-click it.
 
-Placing a blank computer creates a volume. Once per world open each placed computer adds one
-to `/boots` in its volume and logs `[dev computer] <dimension> <pos>: volume <id> boots=<n>`.
+Keys: Up and Down recall lines, Ctrl+C interrupts, Ctrl+D ends input (`cat > file`), pasted lines
+run one by one. `clear` empties the screen, `exit` closes the window.
 
-Right-click a placed computer and type, for example, `echo hi > /note`, then `cat /note`. Up and
-Down recall lines, Ctrl+C interrupts, `clear` empties the screen and `exit` closes the window.
-Everyone using a computer shares its screen and session. Changed files are saved after each line.
-At most 16 computers run a shell at once; one nobody uses is turned off to make room. It works within 8 blocks and stops
-when the computer is broken. Any player who can reach the block can use it: there is no
-ownership permission or rate limit.
+One player at a time: others are told who is using it until that player closes the window or goes
+more than 8 blocks away. Programs keep running without anyone at the computer, also in the
+background (`luau monitor.luau &`). A computer turns on when first used and off when broken, when
+the world closes, or, if it only waits at its prompt, to make room (64 may be on at once). Changed
+files are saved at once at the prompt and every 2 seconds while programs run.
 
 ## Lifecycle
 
@@ -39,10 +37,10 @@ There is no recovery tool or garbage collection yet.
 
 ## Other limits
 
-- Shell variables are lost when a computer is broken, turned off or the world closes.
 - The item has no model (it shows as missing texture) and the block looks like oak planks.
-- Vanilla dimensions only. At most 4096 volumes per world; 256 computers boot per world open.
-- The shell runs on its own thread, but saving changed files (with fsync) is on the server thread.
-  Breaking a computer or stopping the server waits for lines already typed.
+- Vanilla dimensions only. At most 4096 volumes per world.
+- Breaking a computer and closing the world wait until its disk is saved.
+- A computer keeps running when its chunk unloads, and after `/setblock` replaced it.
+- There is no owner: anyone who can reach a free computer can use it.
 - Tickets are visible to clients in item data. They are single use, not a permission check.
 - A copied world copies its ledger and tickets. Rollback is not detected.

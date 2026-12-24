@@ -7,8 +7,6 @@
 pub mod commands;
 pub mod goals;
 mod navigation;
-mod player_vm;
-mod player_worker;
 mod perception;
 pub mod reload;
 pub mod runtime;
@@ -305,6 +303,14 @@ fn complete_target(targets: &[(String, Vec<String>)], prefix: &str) -> Vec<(usiz
 #[derive(Default)]
 pub struct FinalityLua;
 
+/// A short notice above the hotbar.
+#[cfg(feature = "dev-computer-fixture")]
+fn tell(host: &mut dyn ServerHost, player: u128, text: String) {
+    if let Some(player) = host.player(player) {
+        let _ = player.action_bar(host, mod_api::Text::literal(text));
+    }
+}
+
 /// Tell the terminal mod that a player opened a developer computer, or that its screen changed.
 #[cfg(feature = "dev-computer-fixture")]
 fn computer_event(host: &mut dyn ServerHost, event: &str, uuid: &str, screen: &str) {
@@ -395,6 +401,12 @@ impl Hooks for FinalityLua {
             players.extend(local.iter().cloned());
             populations.push((*level, local, world_api::collect_all_entities(host, *level)));
         }
+        #[cfg(feature = "dev-computer-fixture")]
+        let updates = dev_computer::poll(&players, |uuid| {
+            let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+            let b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
+            b.ui.is_open(uuid, "finality_terminal_dev:computer")
+        });
 
         let mut commands_changed = false;
         let actions = {
@@ -432,8 +444,11 @@ impl Hooks for FinalityLua {
         flush_actions(host, actions);
         flush_dirty_states(host, &rt);
         #[cfg(feature = "dev-computer-fixture")]
-        for (uuid, screen) in dev_computer::poll() {
-            computer_event(host, "computer_screen", &uuid, &screen);
+        for (uuid, update) in updates {
+            match update {
+                dev_computer::Update::Screen(text) => computer_event(host, "computer_screen", &uuid, &text),
+                dev_computer::Update::Close => computer_event(host, "computer_close", &uuid, ""),
+            }
         }
         ui_net::flush(host, &rt);
     }

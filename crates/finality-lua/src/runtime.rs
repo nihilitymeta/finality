@@ -1032,7 +1032,7 @@ impl LuauRuntime {
             {
                 terminal.computer = panel_id == "finality_terminal_dev:computer";
                 let typed = terminal.computer || panel_id == "finality_terminal_dev:terminal";
-                if kind == "canvas_key" && typed {
+                if matches!(kind, "canvas_key" | "canvas_paste") && typed {
                     self.bridge.lock().unwrap().terminal_actor = Some(terminal);
                 }
             }

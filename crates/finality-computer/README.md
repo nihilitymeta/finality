@@ -1,0 +1,71 @@
+# finality-computer: in-game computers
+
+A small Unix-like computer for one player at a time: real programs as sandboxed WebAssembly
+processes over a virtual disk. Used by the `dev-computer-fixture` game feature.
+
+| Program | What | License |
+|---|---|---|
+| `/bin/sh` | [dash](https://git.kernel.org/pub/scm/utils/dash/dash.git), the maintained Almquist shell (ash) | BSD (`mksignames.c`'s GPL output is replaced) |
+| `/bin/luau` | [Luau](https://luau.org) with `programs/luau.cpp` | MIT |
+| 80 others | [toybox](https://landley.net/toybox/): `ls cat cp mv rm mkdir find grep sed awk sort uniq cut tr diff head tail wc xargs date sleep` ... | 0BSD |
+
+BusyBox was not used: it is GPL-2.0-only, which does not combine with this repository's LGPL-3.0.
+
+## Building the programs
+
+```sh
+crates/finality-computer/build-programs.sh   # Linux x86_64; needs a C compiler, make, autotools, git, curl
+```
+
+It downloads pinned tools and sources and writes `.local/computer/out`, which `build.rs` embeds.
+The results are not committed. Without them everything still builds, and computers say that their
+programs are missing.
+
+```sh
+cargo run --release -p finality-computer --example session        # a computer in your terminal
+cargo test -p finality-computer -- --nocapture --test-threads 1   # checks nothing without the programs
+```
+
+## Luau scripts
+
+`luau file.luau args...`, `luau -e code`, `luau` alone for a prompt, or a script starting with
+`#!/bin/luau`. Arguments arrive as `...`. Besides Luau's own libraries:
+
+- `read()` a line (nil at the end), `write(...)`, `sleep(seconds)`, `exit(code)`
+- `sh(command)` returns its output and exit status
+- `fs.read fs.write fs.append fs.list fs.kind fs.mkdir fs.remove fs.rename`; failures raise errors
+- `require("./module")`, relative to the requiring script
+
+This is not the Luau of mods: no `horizon`, no game access.
+
+## How it works
+
+- Each process is one Wasmtime instance with its own memory. It can call only what `sys/port.c`
+  and `sys/include/setjmp.h` import, plus arguments and environment. `src/process.rs` implements
+  those calls on `src/kernel.rs`, which holds the disk, pipes and process table and touches nothing
+  of the host.
+- WebAssembly has no `fork`, `setjmp` or blocking calls. Binaryen's asyncify pass lets the host
+  unwind a process's call stack into its memory and rewind it later. `fork` copies that memory to a
+  new instance and rewinds both.
+- Wasmtime pauses a process after a million instructions, so nothing has to be killed for taking
+  long: infinite loops just use up their computer's share.
+- `src/worker.rs` runs all computers on a few threads (the game uses a quarter of the cores, at
+  most four). Computers on a thread take 2 ms turns. Each may use a fifth of a core on average, and
+  one second at full speed after a rest.
+
+## Limits
+
+Per process 8 MiB of memory and 64 open files; per computer 24 processes, 32 MiB of memory and the
+disk's quotas (1 MiB, 64 KiB per file, 256 files); 1 GiB of memory for all computers of a server.
+
+- Ctrl+C ends the current command and spares background jobs (`command &`). `kill -9 -1` ends
+  everything but the shell. A login shell that ignores Ctrl+C is replaced after a while.
+- dash has one patch, in `build-programs.sh`, for sparing background jobs.
+
+## Known gaps
+
+- The terminal is line based and shows plain text: no editor yet (toybox's `vi` needs more).
+- No job control (`fg`, `bg`), file times, owners, permissions or links.
+- toybox marks `awk bc diff expr hexdump tr` as unfinished.
+- Running programs and variables are lost when the computer is turned off or the world closes.
+- The sandbox is Wasmtime's. Its bugs are the remaining risk, as for WebAssembly mods.

@@ -1,0 +1,90 @@
+#!/bin/sh
+# Builds the computer's programs into .local/computer, where build.rs looks for them:
+# dash (/bin/sh), toybox (cat, ls, sed, awk, ...) and Luau (/bin/luau).
+# Needs a C compiler, make, autoconf, automake, git and curl on Linux x86_64. Downloads pinned tools.
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+WORK=${WORK:-$here/../../.local/computer}
+DASH_COMMIT=0a896bfccbefdd5e79ae8ef6061f7e17e20c03f4
+TOYBOX_COMMIT=887dc6590e76e48f0f0d114730883ca2a3631cde
+LUAU_TAG=0.751
+LUAU_COMMIT=658989e5a686c2983fc47bbf28c20a4733aef232
+mkdir -p "$WORK/out"; cd "$WORK"; WORK=$(pwd)
+fetch() { # name url sha256
+    [ -d "$1" ] && return
+    curl -fsSL "$2/$1.tar.gz" -o download.tar.gz
+    echo "$3  download.tar.gz" | sha256sum -c - >/dev/null
+    mkdir "$1.part" && tar xzf download.tar.gz -C "$1.part" && mv "$1.part"/* "$1" && rmdir "$1.part" && rm download.tar.gz
+}
+fetch wasi-sdk-35.0-x86_64-linux https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-35 \
+    92848e3c1e3ba924d88489232ab916af7e7ff143ae9dd5f0e437ee0ba4e88d72
+fetch binaryen-version_134.a-x86_64-linux https://github.com/WebAssembly/binaryen/releases/download/version_134.a \
+    1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd
+WASI_SDK=$WORK/wasi-sdk-35.0-x86_64-linux
+BINARYEN=$WORK/binaryen-version_134.a-x86_64-linux
+CC="$WASI_SDK/bin/clang --target=wasm32-wasip1 -O2 -w -isystem $here/sys/include -include $here/sys/port.h"
+LINK="-Wl,--allow-multiple-definition -Wl,--export=__stack_pointer -Wl,--export=malloc -Wl,-z,stack-size=131072"
+
+# Compile sys/port.c for one program: its symbols come before those of wasi-libc.
+port() { $CC -std=gnu11 -c "$here/sys/port.c" -o "$WORK/port-$1.o" ${2:-}; }
+# Let the host unwind and rewind the program's stack: fork, setjmp and waiting need it.
+finish() {
+    "$BINARYEN/bin/wasm-opt" "$WORK/$1.raw.wasm" ${2:-} -O2 --enable-bulk-memory --enable-bulk-memory-opt --enable-sign-ext \
+        --enable-mutable-globals --enable-nontrapping-float-to-int --enable-multivalue --enable-reference-types --asyncify \
+        --pass-arg=asyncify-export-globals --pass-arg=asyncify-imports@os.setjmp,os.longjmp,os.fork,os.read,os.write,os.wait,os.suspend,os.sleep \
+        -o "$WORK/out/$1.wasm"
+    ls -l "$WORK/out/$1.wasm"
+}
+source_at() { # directory url ref commit
+    [ -d "$1" ] && return
+    git init -q "$1"
+    git -C "$1" fetch -q --depth 1 "$2" "$3"
+    git -C "$1" checkout -q FETCH_HEAD
+    [ "$(git -C "$1" rev-parse HEAD)" = "$4" ] || { echo "$1: unexpected commit" >&2; rm -rf "$1"; exit 1; }
+}
+
+if [ ! -d dash ]; then
+    git clone -q https://git.kernel.org/pub/scm/utils/dash/dash.git
+    # The native build generates the parser tables and init.c, which are portable.
+    (cd dash && git checkout -q "$DASH_COMMIT" && ./autogen.sh && ./configure && make) >/dev/null 2>&1
+fi
+sed -E '/HAVE_(FACCESSAT|F_DUPFD|GETPWNAM|GETRLIMIT|KILLPG|MEMFD_CREATE|SIGSETMASK|SYSCONF|TEE|ALIAS_ATTRIBUTE|WAIT3)/d; /USE_(TEE|MEMFD_CREATE)/d' dash/config.h > config.h
+printf '#define JOBS 0\n#define HAVE_WAIT3 1\n#define HAVE_FACCESSAT 1\n#define HAVE_KILLPG 1\n#define HAVE_F_DUPFD_CLOEXEC 1\n#define USE_TEE 0\n#define USE_MEMFD_CREATE 0\n' >> config.h
+cd dash/src
+# Our one change: Ctrl+C spares background jobs. dash expects job control to see to that.
+sed -i 's/if (!oldlvl \&\& iflag) {/if (!oldlvl \&\& iflag \&\& mode != FORK_BG) {/' jobs.c
+grep -q 'iflag && mode != FORK_BG' jobs.c
+port dash -DDASH
+src=$(ls alias.c arith_yacc.c arith_yylex.c builtins.c cd.c error.c eval.c exec.c expand.c histedit.c init.c input.c jobs.c mail.c main.c memalloc.c miscbltin.c mystring.c nodes.c options.c output.c parser.c redir.c show.c syntax.c system.c trap.c var.c bltin/printf.c bltin/test.c bltin/times.c)
+$CC -std=gnu11 -DSHELL -DBSD=1 -I"$WORK" -I. -include "$WORK/config.h" \
+    $src "$here/programs/dash-signames.c" "$here/programs/dash-extra.c" "$WORK/port-dash.o" \
+    $LINK -Wl,--export=intpending -o "$WORK/dash.raw.wasm"
+finish dash
+cd "$WORK"
+
+source_at luau https://github.com/luau-lang/luau.git "refs/tags/$LUAU_TAG" "$LUAU_COMMIT"
+cd luau
+port luau
+$CC -xc++ -std=c++17 -fignore-exceptions -DLUA_USE_LONGJMP=1 -DNDEBUG \
+    -ICommon/include -IAst/include -ICompiler/include -IBytecode/include -IVM/include -IVM/src \
+    "$here/programs/luau.cpp" $(ls Common/src/*.cpp Ast/src/*.cpp Compiler/src/*.cpp Bytecode/src/*.cpp VM/src/*.cpp 2>/dev/null) \
+    -xnone "$WORK/port-luau.o" -lstdc++ $LINK -o "$WORK/luau.raw.wasm"
+finish luau
+cd "$WORK"
+
+source_at toybox https://github.com/landley/toybox.git "$TOYBOX_COMMIT" "$TOYBOX_COMMIT"
+cd toybox
+if [ ! -e toybox ] || [ "$here/programs/toybox.config" -nt toybox ]; then
+    # The native build generates the option parsers and picks the source files.
+    make clean >/dev/null 2>&1 || true
+    for c in $(cat "$here/programs/toybox.config"); do echo "CONFIG_$c=y"; done > mini.config
+    { make allnoconfig KCONFIG_ALLCONFIG=mini.config && make; } >"$WORK/toybox.log" 2>&1 || { tail "$WORK/toybox.log" >&2; exit 1; }
+fi
+port toybox
+$CC -Os -funsigned-char -fno-strict-aliasing -D__linux__=1 -DTOYBOX_VERSION='"0"' -I"$here/programs/toybox-include" -I. \
+    -include toybox-port.h \
+    $(ls lib/*.c | grep -v 'lib/net.c\|lib/password.c') $(sed -n '/^FILES="/,/^"/p' generated/build.sh | grep '\.c') \
+    "$here/programs/toybox-extra.c" "$WORK/port-toybox.o" -Wl,--gc-sections $LINK -o "$WORK/toybox.raw.wasm"
+# toybox calls some functions through pointers of another type, which wasm would refuse.
+finish toybox --fpcast-emu
+./toybox | tr -s ' \n' '\n\n' | grep . > "$WORK/out/toybox.names"
