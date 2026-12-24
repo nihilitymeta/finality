@@ -1,5 +1,5 @@
 //! `/recover`: operators list the world's lost disks and get them back as computer items.
-use super::{BLOCK_KEY, DIMENSIONS, ITEM, World, carry, release, world};
+use super::{DIMENSIONS, World, carry, in_use, is_computer, kinds, release, world};
 use finality_vfs::volume::{VolumeId, VolumeStore, ownership::OwnerKey};
 use mod_api::{
     Command, CommandArgumentValue, CommandInvocation, ItemStack, PlayerRef, ServerHost, Text,
@@ -28,8 +28,10 @@ enum Place {
     Item,
 }
 
-pub(crate) fn commands() -> [Command; 2] {
-    ["recover [id:word]", "recover list [page:integer]"].map(|usage| Command::op(usage, LEVEL))
+pub(crate) fn commands() -> impl Iterator<Item = Command> {
+    let usages = ["recover [id:word]", "recover list [page:integer]"];
+    let usages = usages.into_iter().filter(|_| in_use());
+    usages.map(|usage| Command::op(usage, LEVEL))
 }
 pub(crate) fn run(host: &mut dyn ServerHost, command: &CommandInvocation) {
     let result = match command.argument("id") {
@@ -62,8 +64,8 @@ fn survey(host: &dyn ServerHost) -> Result<Vec<(VolumeId, Place)>, String> {
     let place = |at: Option<OwnerKey>| match at.map(|at| (at, block_at(at))) {
         None => Place::Item,
         Some((at, None)) => Place::Unloaded(at),
-        Some((at, block)) if block == BLOCK_KEY.get().copied() => Place::InUse(at),
-        Some((at, _)) => Place::Vanished(at),
+        Some((at, Some(block))) if is_computer(block) => Place::InUse(at),
+        Some((at, Some(_))) => Place::Vanished(at),
     };
     Ok(owners.into_iter().map(|(id, at)| (id, place(at))).collect())
 }
@@ -150,19 +152,21 @@ fn give(
 ) -> Result<String, String> {
     let player = player.ok_or("Only a player can get a disk: use /execute as")?;
     let (id, place) = find(&survey(host)?, name)?;
+    // Nobody recorded which kind of computer it was; a disk works in any.
+    let item = kinds().first().ok_or("no computer item")?.item;
     let (stack, given) = match place {
         Place::InUse(at) => return Err(format!("That disk is in use at {}", spot(at))),
         Place::Vanished(at) => {
             let (dimension, pos) = at.server_location();
             let dimension = DIMENSIONS.get(dimension as usize).ok_or("no such place")?;
             let stack =
-                release(dimension, pos).ok_or("The disk cannot be released: see the log")?;
+                release(dimension, pos, item).ok_or("The disk cannot be released: see the log")?;
             (stack, format!("Recovered disk {}", short(id)))
         }
         Place::Unloaded(_) | Place::Item => {
             let copy = with_world(|w| w.store.copy_detached(id).map_err(|e| e.to_string()));
             let (copy, ticket) = copy?;
-            let mut stack = ItemStack::of(*ITEM.get().ok_or("no computer item")?);
+            let mut stack = ItemStack::of(item);
             let data = stack.apply_components(&carry(copy, ticket));
             data.map_err(|e| format!("The item cannot be made: {e}"))?;
             let given = format!(
@@ -173,7 +177,7 @@ fn give(
             (stack, given)
         }
     };
-    log::info!("[dev computer] {given}");
+    log::info!("[computer] {given}");
     // If this fails the disk is in the list as one without a computer.
     let done = player.give_stack(host, stack);
     done.map_err(|e| format!("The item cannot be given, try again: {e:?}"))?;

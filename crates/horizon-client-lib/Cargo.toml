@@ -159,7 +159,6 @@ windows-segment-heap = []
 workspace = true
 
 [dev-dependencies]
-finality-vfs = { path = "../finality-vfs" }
 socket2 = "0.5"
 horizon-antidupe = { path = "../horizon-antidupe" }
 horizon-threads = { path = "../horizon-threads", features = ["test-allocation-probe", "test-game-dir"] }

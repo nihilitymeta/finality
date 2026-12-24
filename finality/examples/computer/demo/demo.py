@@ -33,9 +33,9 @@ def use(at):
     ctl('interact', *at); wait(2.5)
     xdo('search', '--name', 'Horizon', 'windowfocus'); xdo('mousemove', 280, 300, 'click', 1); wait(.5)
 def close(): wait(1); xdo('mousemove', 702, 54, 'click', 1); wait(1)
-def items(): return ctl('inventory')['counts'].get('finality_lua:dev_computer', 0)
+def items(): return ctl('inventory')['counts'].get('finality_example_computer:computer', 0)
 def place(at):
-    ctl('select', 'finality_lua:dev_computer'); ctl('place', *at); wait(1)
+    ctl('select', 'finality_example_computer:computer'); ctl('place', *at); wait(1)
 def hold_one(why):
     for _ in range(20):
         if items() == 1: return check(why, True)
@@ -62,7 +62,7 @@ for c in ('gamerule minecraft:advance_time false', 'time set noon', 'fill -9 100
 wait(3); ctl('look-at', 'block', *A, ok=False)
 
 step('1. Place a computer and save a file on it')
-cmd('give @s finality_lua:dev_computer'); wait(1); place(A); use(A)
+cmd('give @s finality_example_computer:computer'); wait(1); place(A); use(A)
 say('echo my homework > homework.txt'); say('cat homework.txt'); close()
 check('the file is on its disk', saved('/homework.txt', 'my homework'))
 
@@ -85,7 +85,7 @@ said = cmd(f'recover {lost}'); wait(1.5)
 check('refused, and told where it is', said == 'That disk is in use at 2 101 4 in overworld', said)
 
 step('6. Another computer: break it and burn the item in lava')
-cmd('give @s finality_lua:dev_computer'); wait(1); place(A); use(A); say('echo hot stuff > burnt.txt'); close()
+cmd('give @s finality_example_computer:computer'); wait(1); place(A); use(A); say('echo hot stuff > burnt.txt'); close()
 check('the file is on its disk', saved('/burnt.txt', 'hot stuff'))
 cmd('setblock %d %d %d air destroy' % A); wait(1); cmd('setblock %d %d %d lava' % A); wait(4)
 cmd('setblock %d %d %d air' % A); cmd('fill -4 101 1 4 101 8 air replace lava'); wait(1.5)

@@ -214,74 +214,46 @@ fn an_empty_table_in_a_panel_is_an_empty_list() {
 }
 
 #[test]
-#[cfg(feature = "dev-terminal")]
-fn developer_terminal_is_per_player_and_does_not_execute_input() {
-    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../finality/examples/terminal_dev");
-    let rt = LuauRuntime::new(vec![ScriptPackage { mod_id: "finality_terminal_dev".into(), path: example }]).unwrap();
-    let id = "finality_terminal_dev:terminal";
-    assert_eq!(rt.command_specs().iter().find(|c| c.usage == "terminaldev").unwrap().perm_level, 4);
-    for name in ["ann", "bo"] { join(&rt, name); }
-    rt.lua().load(r#"horizon.panel.open("finality_terminal_dev:terminal", "ann")"#).exec().unwrap();
-    event(&rt, "ann", id, "canvas_resize", json!({ "width": 600, "height": 240 }));
+fn the_computer_example_shows_and_closes_its_window() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../finality/examples/computer");
+    let rt = LuauRuntime::new(vec![ScriptPackage { mod_id: "finality_example_computer".into(), path }]).unwrap();
+    let id = "finality_example_computer:computer";
+    join(&rt, "ann");
     sent(&rt, "ann");
-    event(&rt, "ann", id, "canvas_text", json!({ "text": "help" }));
-    event(&rt, "ann", id, "canvas_key", json!({ "key": "Enter", "pressed": true }));
-    let ops = sent(&rt, "ann");
-    assert!(of(&ops, "set_canvas").last().unwrap().to_string().contains("help echo cat ls write rm"));
-    event(&rt, "ann", id, "canvas_text", json!({ "text": "say unsafe" }));
-    event(&rt, "ann", id, "canvas_key", json!({ "key": "Enter", "pressed": true }));
-    let ops = sent(&rt, "ann");
-    assert!(of(&ops, "set_canvas").last().unwrap().to_string().contains("unknown command"));
-    event(&rt, "ann", id, "canvas_text", json!({ "text": "echo secret | write /x" }));
-    event(&rt, "ann", id, "canvas_key", json!({ "key": "Enter", "pressed": true }));
-    rt.lua().load(r#"horizon.panel.open("finality_terminal_dev:terminal", "bo")"#).exec().unwrap();
-    event(&rt, "bo", id, "canvas_resize", json!({ "width": 600, "height": 240 }));
-    event(&rt, "bo", id, "canvas_text", json!({ "text": "cat /x", "player": { "uuid": "ann" } }));
-    event(&rt, "bo", id, "canvas_key", json!({ "key": "Enter", "pressed": true, "player": { "uuid": "ann" } }));
-    let shown = format!("{:?}", sent(&rt, "bo"));
-    assert!(shown.contains("NotFound"), "{shown}");
-    assert!(!shown.contains("secret"));
-    event(&rt, "ann", id, "canvas_text", json!({ "text": "cat /x" }));
-    event(&rt, "ann", id, "canvas_key", json!({ "key": "Enter", "pressed": true }));
-    assert!(format!("{:?}", sent(&rt, "ann")).contains("secret"));
-    // Backspace removes a whole codepoint, and byte-limit truncation never
-    // turns a valid UTF-8 paste into invalid input or stalls the callback.
-    event(&rt, "ann", id, "canvas_text", json!({ "text": "echo é" }));
-    event(&rt, "ann", id, "canvas_key", json!({ "key": "Backspace", "pressed": true }));
-    event(&rt, "ann", id, "canvas_text", json!({ "text": "works" }));
-    event(&rt, "ann", id, "canvas_key", json!({ "key": "Enter", "pressed": true }));
-    assert!(format!("{:?}", sent(&rt, "ann")).contains("works"));
-    let long = format!("echo {}é", "a".repeat(250));
-    event(&rt, "ann", id, "canvas_paste", json!({ "text": long }));
-    event(&rt, "ann", id, "canvas_key", json!({ "key": "Enter", "pressed": true }));
-    event(&rt, "ann", id, "canvas_text", json!({ "text": "echo recovered" }));
-    event(&rt, "ann", id, "canvas_key", json!({ "key": "Enter", "pressed": true }));
-    assert!(format!("{:?}", sent(&rt, "ann")).contains("recovered"));
-    assert!(rt.lua().load(r#"horizon.dev_terminal_run("help")"#).exec().is_err());
-    assert!(rt.tick_scheduler(Some(1)).is_empty());
+    let raise = |name: &str, block: &str, screen: Value| {
+        let lua = rt.lua();
+        let player = lua.create_table_from([("uuid", "ann"), ("name", "ann")]).unwrap();
+        let screen = mlua::LuaSerdeExt::to_value(lua, &screen).unwrap();
+        rt.dispatch_event(name, Some(block), (player, screen, block));
+    };
+    raise("computer_use", "other:computer", json!({ "rows": [] }));
+    assert!(sent(&rt, "ann").is_empty());
+    raise("computer_use", id, json!({ "rows": [[{ "at": 0, "width": 2, "text": "$ " }]] }));
+    event(&rt, "ann", id, "canvas_resize", json!({ "width": 656, "height": 426 }));
+    assert!(of(&sent(&rt, "ann"), "set_canvas").last().unwrap().to_string().contains("$ "));
+    // Its keys belong to the computer.
+    event(&rt, "ann", id, "canvas_key", json!({ "key": "a", "pressed": true }));
+    raise("computer_close", id, Value::Null);
+    assert_eq!(of(&sent(&rt, "ann"), "set_open").last().unwrap()["open"], false);
     assert_eq!(rt.bridge().lock().unwrap().last_error, None);
 }
 
 #[test]
-#[cfg(feature = "dev-terminal")]
-fn developer_terminal_recovers_after_bridge_error() {
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../finality/examples/terminal_dev/scripts");
+fn a_computer_must_be_a_block_of_the_mod_itself() {
     let dir = tempfile::tempdir().unwrap();
-    let script = fs::read_to_string(source.join("terminal.luau")).unwrap();
-    let script = script.replace("horizon.dev_terminal_run(input)", "error('injected failure')");
-    write(dir.path(), "scripts/terminal.luau", script);
-    write(dir.path(), "scripts/init.luau", fs::read(source.join("init.luau")).unwrap());
-    let rt = LuauRuntime::new(vec![ScriptPackage { mod_id: "finality_terminal_dev".into(), path: dir.path().into() }]).unwrap();
-    let id = "finality_terminal_dev:terminal";
-    join(&rt, "ann");
-    rt.lua().load(r#"horizon.panel.open("finality_terminal_dev:terminal", "ann")"#).exec().unwrap();
-    event(&rt, "ann", id, "canvas_resize", json!({"width": 600, "height": 240}));
-    event(&rt, "ann", id, "canvas_text", json!({"text": "first"}));
-    event(&rt, "ann", id, "canvas_key", json!({"key": "Enter", "pressed": true}));
-    event(&rt, "ann", id, "canvas_text", json!({"text": "second"}));
-    event(&rt, "ann", id, "canvas_key", json!({"key": "Enter", "pressed": true}));
-    let shown = format!("{:?}", sent(&rt, "ann"));
-    assert!(shown.contains("terminal execution failed"), "{shown}");
-    assert!(shown.contains("> second"), "{shown}");
-    assert!(!shown.contains("> firstsecond"), "{shown}");
+    let script = r#"
+        local win = horizon.ui.window({ id = "demo:w", open = false })
+        local fine = { window = win, cell = { 8, 16 }, inset = { 0, 0, 0, 0 } }
+        horizon.computer("demo:pc", fine)
+        for block, options in {
+            ["minecraft:stone"] = fine, ["other:pc"] = fine, ["pc"] = fine, ["demo:"] = fine,
+            ["demo:a"] = {}, ["demo:b"] = { window = win, cell = { 0, 0 / 0 }, inset = { 0, 0, 0, 0 } },
+            ["demo:c"] = { window = win, cell = { 8, 16 }, inset = { 0 } },
+        } do
+            assert(not pcall(horizon.computer, block, options), block)
+        end
+    "#;
+    write(dir.path(), "scripts/init.luau", script);
+    let rt = LuauRuntime::new(vec![ScriptPackage { mod_id: "demo".into(), path: dir.path().into() }]).unwrap();
+    assert_eq!(rt.bridge().lock().unwrap().last_error, None);
 }

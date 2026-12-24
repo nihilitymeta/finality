@@ -15,10 +15,7 @@ pub mod scripts;
 mod sight;
 mod social;
 pub mod state;
-#[cfg(feature = "dev-terminal")]
-mod dev_terminal;
-#[cfg(feature = "dev-computer-fixture")]
-mod dev_computer;
+mod computer;
 mod ui_net;
 pub mod ui_players;
 pub mod world_api;
@@ -304,16 +301,14 @@ fn complete_target(targets: &[(String, Vec<String>)], prefix: &str) -> Vec<(usiz
 pub struct FinalityLua;
 
 /// A short notice above the hotbar.
-#[cfg(feature = "dev-computer-fixture")]
 fn tell(host: &mut dyn ServerHost, player: u128, text: String) {
     if let Some(player) = host.player(player) {
         let _ = player.action_bar(host, mod_api::Text::literal(text));
     }
 }
 
-/// Tell the terminal mod that a player opened a developer computer, or that its screen changed.
-#[cfg(feature = "dev-computer-fixture")]
-fn computer_event(host: &mut dyn ServerHost, event: &str, uuid: &str, screen: &serde_json::Value) {
+/// Tell scripts that a player uses a computer, or that its screen changed. Filtered by block.
+fn computer_event(host: &mut dyn ServerHost, event: &str, uuid: &str, block: &str, screen: &serde_json::Value) {
     let (Ok(rt), Ok(id)) = (runtime(), uuid::Uuid::parse_str(uuid)) else {
         return;
     };
@@ -325,7 +320,7 @@ fn computer_event(host: &mut dyn ServerHost, event: &str, uuid: &str, screen: &s
         let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
         let screen = state::json_to_lua_value(rt.lua(), screen);
         match (runtime::player_to_lua(rt.lua(), &snap), screen) {
-            (Ok(player), Ok(screen)) => rt.dispatch_event(event, None, (player, screen)),
+            (Ok(player), Ok(screen)) => rt.dispatch_event(event, Some(block), (player, screen, block)),
             _ => Vec::new(),
         }
     };
@@ -336,8 +331,6 @@ fn computer_event(host: &mut dyn ServerHost, event: &str, uuid: &str, screen: &s
 #[mod_api::horizon_mod]
 impl Hooks for FinalityLua {
     fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
-        #[cfg(feature = "dev-computer-fixture")]
-        dev_computer::register(r);
         r.register_command_argument("reload_target", ReloadTarget);
         ui_net::register(r);
         let rt = match runtime() {
@@ -347,7 +340,13 @@ impl Hooks for FinalityLua {
                 return;
             }
         };
-        let kinds = rt.lock().unwrap_or_else(|e| e.into_inner()).entity_kinds();
+        let (kinds, computers) = {
+            let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+            let b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
+            let computers: Vec<_> = b.registry.computers.keys().cloned().collect();
+            (b.registry.entity_kinds(), computers)
+        };
+        computer::register(r, computers);
         for kind in kinds {
             let part = LuauEntityPart {
                 runtime: rt.clone(),
@@ -366,29 +365,22 @@ impl Hooks for FinalityLua {
         }
     }
 
-    #[cfg(feature = "dev-computer-fixture")]
     fn block_drops(
         &self,
         level: &dyn mod_api::LevelHost,
         event: &mut mod_api::BlockDropsEvent<'_>,
     ) -> mod_api::Flow {
-        dev_computer::drops(level, event);
+        computer::drops(level, event);
         mod_api::Flow::Continue
     }
 
     /// Without this the client would show the item in hand as placed.
-    #[cfg(feature = "dev-computer-fixture")]
     fn use_item_on_block(
         &self,
         host: mod_api::HostSide<'_>,
         event: &mut mod_api::UseItemOnBlockEvent<'_>,
     ) -> mod_api::Flow {
-        dev_computer::predict_use(host, event)
-    }
-
-    #[cfg(feature = "dev-computer-fixture")]
-    fn blocks(&self, _: &RegistrationContext, event: &mut mod_api::BlocksEvent<'_>) {
-        dev_computer::blocks(event);
+        computer::predict_use(host, event)
     }
 
     fn server_tick(&self, host: &mut dyn ServerHost, event: &mut ServerTickEvent<'_>) {
@@ -412,14 +404,14 @@ impl Hooks for FinalityLua {
             players.extend(local.iter().cloned());
             populations.push((*level, local, world_api::collect_all_entities(host, *level)));
         }
-        #[cfg(feature = "dev-computer-fixture")]
         let updates = {
             let windows = {
                 let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
                 let b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
-                b.ui.viewers(dev_computer::WINDOW).into_iter().map(|(uuid, _)| uuid).collect()
+                let windows = b.registry.computers.values().map(|c| &c.window);
+                windows.flat_map(|w| b.ui.viewers(w)).map(|(uuid, _)| uuid).collect()
             };
-            dev_computer::poll(&players, &windows)
+            computer::poll(&players, &windows)
         };
 
         let mut commands_changed = false;
@@ -457,14 +449,12 @@ impl Hooks for FinalityLua {
         }
         flush_actions(host, actions);
         flush_dirty_states(host, &rt);
-        #[cfg(feature = "dev-computer-fixture")]
-        for (uuid, update) in updates {
-            match update {
-                dev_computer::Update::Screen(text) => computer_event(host, "computer_screen", &uuid, &text),
-                dev_computer::Update::Close => {
-                    computer_event(host, "computer_close", &uuid, &serde_json::Value::Null);
-                }
-            }
+        for (uuid, block, update) in updates {
+            let (event, screen) = match update {
+                computer::Update::Screen(screen) => ("computer_screen", screen),
+                computer::Update::Close => ("computer_close", serde_json::Value::Null),
+            };
+            computer_event(host, event, &uuid, &block, &screen);
         }
         ui_net::flush(host, &rt);
     }
@@ -491,16 +481,13 @@ impl Hooks for FinalityLua {
             return;
         };
         let snap = world_api::snapshot_player(host, player);
-        #[cfg(feature = "dev-computer-fixture")]
-        dev_computer::leave(&snap.uuid);
+        computer::leave(&snap.uuid);
         let actions = {
             let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
             {
                 let bridge = rt.bridge();
                 let mut b = bridge.lock().unwrap_or_else(|e| e.into_inner());
                 b.ui.leave(&snap.uuid);
-                #[cfg(feature = "dev-terminal")]
-                b.dev_terminal.remove(&snap.uuid);
             }
             match runtime::player_to_lua(rt.lua(), &snap) {
                 Ok(player) => rt.dispatch_event("player_leave", None, player),
@@ -532,24 +519,17 @@ impl Hooks for FinalityLua {
         mod_api::Flow::Continue
     }
 
-    #[cfg(feature = "dev-computer-fixture")]
     fn server_started(&self, host: &mut dyn ServerHost, _: &mut mod_api::ServerStartedEvent) {
-        dev_computer::start(host);
+        computer::start(host);
     }
 
     fn server_stopped(&self, _: &mut dyn ServerHost, _: &mut mod_api::ServerStoppedEvent) {
-        #[cfg(feature = "dev-computer-fixture")]
-        dev_computer::stop();
+        computer::stop();
         if let Ok(rt) = runtime() {
             let rt = rt.lock().unwrap();
             let mut b = rt.bridge().lock().unwrap();
             b.social = Default::default();
             b.ui.clear_players();
-            #[cfg(feature = "dev-terminal")]
-            {
-                b.dev_terminal = Default::default();
-                b.terminal_actor = None;
-            }
             b.entity_states.clear();
             b.dirty_states.clear();
             b.call_context = Default::default();
@@ -568,8 +548,7 @@ impl Hooks for FinalityLua {
 
     fn register_commands(&self, _host: &mut dyn ServerHost, event: &mut RegisterCommandsEvent<'_>) {
         event.commands.push(Command::op("scripts reload [what:finality_lua:reload_target]", 2));
-        #[cfg(feature = "dev-computer-fixture")]
-        event.commands.extend(dev_computer::recovery::commands());
+        event.commands.extend(computer::recovery::commands());
         if let Ok(rt) = runtime() {
             let specs = rt.lock().unwrap_or_else(|e| e.into_inner()).command_specs();
             for spec in specs {
@@ -583,9 +562,8 @@ impl Hooks for FinalityLua {
         host: &mut dyn ServerHost,
         event: &mut RunModCommandEvent<'_>,
     ) -> mod_api::Flow {
-        #[cfg(feature = "dev-computer-fixture")]
-        if event.command.literals.first().is_some_and(|l| l == "recover") {
-            dev_computer::recovery::run(host, event.command);
+        if computer::in_use() && event.command.literals.first().is_some_and(|l| l == "recover") {
+            computer::recovery::run(host, event.command);
             return mod_api::Flow::Cancel;
         }
         if event.command.literals == ["scripts", "reload"] {

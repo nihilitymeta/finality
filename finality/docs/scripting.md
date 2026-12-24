@@ -35,6 +35,7 @@ It stays **headless** (no `egui`, `wgpu`, or `winit` dependency). For the UI/dev
 | `src/state.rs` | `EntityAiState` (`Wire`) and `AI_STATE_ATTACHMENT` (`finality_lua:state`) with native nested NBT <-> JSON <-> Luau conversion |
 | `src/scripts.rs` | Script discovery/loading from mod folders and `.hmod` archives |
 | `src/scheduler.rs` | Persistent `game_time`, `horizon.after(ticks, fn)`, end-of-tick `PendingAction` queue |
+| `src/computer.rs`, `src/computer/recovery.rs` | `horizon.computer`: computer blocks, their disks as world volumes, and `/recover` |
 | `src/commands.rs` | `CommandSpec` parser/matcher bridging mod command syntax to `mod_api::Command` |
 | `tests/smoke.rs` | Unit/smoke tests (`cargo test -p finality-lua`) |
 
@@ -202,31 +203,6 @@ Example: [`finality/examples/custom_ui/`](../examples/custom_ui/README.md).
 - **`horizon.ticks()`:** alias for `horizon.game_time()` backed by persistent world game time. It is already up to date in goals, `on_tick` and `player_tick`, so it goes up by one between ticks.
 - **Player tables** (`mob.nearest_player`, `horizon.players()`, events, commands) have `position` (a vector) and the same position as `x`, `y` and `z`.
 
-### Opt-in developer shell parser inspection
+## Computers
 
-With Cargo feature `finality-lua/dev-shell-parser` only, trusted mod scripts receive
-`horizon.dev_shell_parse(source)`. It returns `{ok = false}` for invalid UTF-8 or syntax,
-or `{ok = true, stages = n, words = n, redirections = n}`. This is pure bounded parsing:
-input is limited by the parser to 8192 bytes and 256 tokens, and the result contains only
-bounded counts. It provides no AST, dispatch, I/O, process execution or player worker.
-The function is absent by default. It is a developer diagnostic, not an authorization or
-player-input API. See `finality/examples/shell_parser_dev/` for a fixed startup fixture and
-`finality/docs/shell-syntax.md` for accepted syntax.
-
-### Opt-in developer terminal bridge
-
-With the `dev-terminal` build feature, `horizon.dev_terminal_run(source)` is
-available solely to `finality_terminal_dev` while handling its authenticated
-terminal panel key event. It accepts no player identity; the server binds the
-sender. It executes only bounded native builtins over a per-player volatile VFS,
-not player scripts or host commands. The fixture requires permission level 4,
-has no rate limit, and is for trusted non-production servers only. Files are
-deleted on player leave or server stop, not persisted; pipeline side effects
-are not rolled back when a later stage fails. See `finality/examples/terminal_dev/README.md`.
-
-With `dev-computer-fixture`, the server raises `computer_use(player, screen)` when a player
-right-clicks a developer computer, `computer_screen(player, screen)` when its screen changes, and
-`computer_close(player)` when the player walked away or the computer is gone. `screen.rows` lists
-rows of `{ at, width, text, color?, background? }` in character cells, and `screen.cursor` is
-`{ row, column }` or nil, all counted from 0. Keys, text, pastes and scrolling in the
-`finality_terminal_dev:computer` window go straight to the computer; scripts do not see them.
+`horizon.computer(block, options)` turns a mod's block into a working computer: see [`computers.md`](computers.md).

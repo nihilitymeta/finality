@@ -1,7 +1,0 @@
-id = "finality_terminal_dev"
-name = "Finality Developer Terminal UI"
-version = "0.1.0"
-description = "Developer-only terminal UI fixture; no shell or computer execution."
-api = "0.2"
-side = "both"
-capabilities = ["registries"]

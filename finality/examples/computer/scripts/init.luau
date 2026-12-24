@@ -1,5 +1,6 @@
--- The screen of the computer block a player right-clicked. The server keeps the screen and takes
--- the keys; this only draws. The cell size and margins are known to `dev_computer.rs` too.
+-- A computer block. The engine runs the computer, keeps its disk and takes the keys; this mod
+-- brings the block (data/) and draws the window.
+local COMPUTER = "finality_example_computer:computer"
 local CELL_W, CELL_H, BAR, PAD = 8, 16, 26, 8
 local GREEN, TEXT = "#52d77b", "#b8f5c9"
 
@@ -7,7 +8,7 @@ local GREEN, TEXT = "#52d77b", "#b8f5c9"
 local screens = {}
 
 local win = horizon.ui.window({
-	id = "finality_terminal_dev:computer",
+	id = COMPUTER,
 	open = false,
 	pos = { 60, 40 },
 	size = { 656, 426 }, -- 80 columns, 24 rows
@@ -59,16 +60,19 @@ local function show(player, screen)
 	screens[player.uuid] = screen
 	win:redraw(player)
 end
+horizon.computer(COMPUTER, {
+	window = win,
+	cell = { CELL_W, CELL_H },
+	inset = { PAD, BAR + PAD, PAD, PAD },
+})
 horizon.on("computer_use", function(player, screen)
 	win:open(player)
 	show(player, screen)
-end)
-horizon.on("computer_screen", show)
+end, COMPUTER)
+horizon.on("computer_screen", show, COMPUTER)
 horizon.on("computer_close", function(player)
 	win:close(player)
-end)
+end, COMPUTER)
 horizon.on("player_leave", function(player)
 	screens[player.uuid] = nil
 end)
-
-return win

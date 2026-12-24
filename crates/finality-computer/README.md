@@ -1,7 +1,7 @@
 # finality-computer: in-game computers
 
 A small Unix-like computer for one player at a time: real programs as sandboxed WebAssembly
-processes over a virtual disk. Used by the `dev-computer-fixture` game feature.
+processes over a virtual disk. Mods add them with `horizon.computer`: see [`computers.md`](../../finality/docs/computers.md).
 
 | Program | What | License |
 |---|---|---|

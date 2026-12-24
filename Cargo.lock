@@ -1945,7 +1945,6 @@ dependencies = [
  "cap-std",
  "finality-computer",
  "finality-nav",
- "finality-shell",
  "finality-vfs",
  "flate2",
  "horizon-core",
@@ -1961,10 +1960,6 @@ dependencies = [
 
 [[package]]
 name = "finality-nav"
-version = "0.1.0"
-
-[[package]]
-name = "finality-shell"
 version = "0.1.0"
 
 [[package]]
@@ -2860,7 +2855,6 @@ dependencies = [
  "crc32fast",
  "dunce",
  "finality-nav",
- "finality-vfs",
  "flate2",
  "fs4",
  "getrandom 0.3.4",

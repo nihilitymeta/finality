@@ -232,6 +232,7 @@ impl LuauRuntime {
         for listeners in registry.panel_listeners.values_mut() {
             keys.extend(listeners.extract_if(.., |(unit, _)| units.contains(unit)).map(|(_, key)| key));
         }
+        registry.computers.retain(|_, c| !units.contains(&c.unit));
         registry.events.retain(|_, l| !l.is_empty());
         registry.panel_listeners.retain(|_, l| !l.is_empty());
         for key in keys {

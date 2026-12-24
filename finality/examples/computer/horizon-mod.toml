@@ -1,0 +1,7 @@
+id = "finality_example_computer"
+name = "Finality Example Computer"
+version = "0.1.0"
+description = "Example mod adding a computer block with a shell, Vim and Luau, through horizon.computer."
+api = "0.2"
+side = "both"
+capabilities = ["registries"]

@@ -1,6 +1,6 @@
-//! Opt-in developer computer block: a small computer whose disk is a world volume that follows
-//! the block's item. The ownership ledger alone says which volume belongs to which place; the
-//! block itself stores nothing.
+//! `horizon.computer`: turns a mod's block into a small computer whose disk is a world volume that
+//! follows the block's item. The ownership ledger alone says which volume belongs to which place;
+//! the block itself stores nothing. Without such a mod, nothing here runs.
 use crate::world_api::PlayerSnapshot;
 use cap_std::{ambient_authority, fs::Dir};
 use finality_computer::{Computers, Input, Screen};
@@ -9,7 +9,7 @@ use finality_vfs::volume::ownership::{OwnerHandle, OwnerKey, TransferTicket};
 use finality_vfs::volume::{VolumeId, VolumeStore};
 use horizon_core::nbt::{Compound, Tag};
 use mod_api::{
-    BlockDropsEvent, BlockPart, BlocksEvent, InteractionResult, ItemDrop, ItemKey, ItemPart,
+    BlockDropsEvent, BlockKey, BlockPart, InteractionResult, ItemDrop, ItemKey, ItemPart,
     ItemStack, LevelDimension, LevelHost, OnBlockPlacedByEvent, OnDestroyedByPlayerEvent,
     Registrar, ServerHost, UseWithoutItemEvent,
 };
@@ -19,15 +19,11 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, OnceLock},
 };
 
-#[path = "dev_computer/recovery.rs"]
 pub(crate) mod recovery;
 
-const BLOCK: &str = "finality_lua:dev_computer";
 const CUSTOM_DATA: &str = "minecraft:custom_data";
 const VOLUME_KEY: &str = "finality_volume";
 const TICKET_KEY: &str = "finality_ticket";
-/// The window of `terminal.luau` that shows a computer.
-pub(crate) const WINDOW: &str = "finality_terminal_dev:computer";
 /// Computers turned on at once.
 const MAX_MACHINES: usize = 64;
 /// Blocks a player may be away from the computer they use.
@@ -36,14 +32,82 @@ const REACH: f64 = 8.0;
 const INPUTS_PER_TICK: usize = 200;
 const TEXT_BYTES: usize = 256;
 const PASTE_BYTES: usize = 16 * 1024;
-/// The window's layout, as `terminal.luau` draws it: a cell, the title bar, the margin.
-const CELL: (f64, f64) = (8.0, 16.0);
-const BAR: f64 = 26.0;
-const PAD: f64 = 8.0;
+
+/// What a script said about a block.
+pub(crate) struct Definition {
+    /// The unit (see `reload.rs`) that declared it.
+    pub unit: String,
+    /// The `horizon.ui` window that shows the computer and has its keyboard.
+    pub window: String,
+    pub layout: Layout,
+}
+/// How the window draws the screen, to know how many rows and columns fit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Layout {
+    /// Width and height of a character.
+    cell: [f64; 2],
+    /// Space left, above, right and below.
+    inset: [f64; 4],
+}
+impl Definition {
+    pub fn read(unit: &str, block: &str, options: &mlua::Table) -> Result<Self, String> {
+        let owner = unit.split('/').next().unwrap_or_default();
+        if !block
+            .split_once(':')
+            .is_some_and(|(mod_id, name)| mod_id == owner && !name.is_empty())
+        {
+            return Err(format!(
+                "horizon.computer: {block:?} is not a block of {owner}"
+            ));
+        }
+        let window = match options.get("window") {
+            Ok(mlua::Value::Table(window)) => window.get("id").ok(),
+            Ok(mlua::Value::String(id)) => id.to_str().ok().map(|id| id.to_owned()),
+            _ => None,
+        };
+        fn numbers<const N: usize>(
+            options: &mlua::Table,
+            name: &str,
+            range: std::ops::RangeInclusive<f64>,
+        ) -> Result<[f64; N], String> {
+            let list: Option<Vec<f64>> = options.get(name).ok();
+            let list = list.filter(|l| l.iter().all(|n| range.contains(n)));
+            let list = list.and_then(|l| l.try_into().ok());
+            list.ok_or_else(|| format!("horizon.computer: {name} needs {N} numbers in {range:?}"))
+        }
+        Ok(Self {
+            unit: unit.into(),
+            window: window.ok_or("horizon.computer: window must be a horizon.ui window")?,
+            layout: Layout {
+                cell: numbers(options, "cell", 1.0..=256.0)?,
+                inset: numbers(options, "inset", 0.0..=4096.0)?,
+            },
+        })
+    }
+}
+/// A block that is a computer, from when the game started.
+struct Kind {
+    name: String,
+    block: BlockKey,
+    item: ItemKey,
+}
+static KINDS: OnceLock<Vec<Kind>> = OnceLock::new();
+fn kinds() -> &'static [Kind] {
+    KINDS.get().map_or(&[], Vec::as_slice)
+}
+/// Whether any mod has computers.
+pub(crate) fn in_use() -> bool {
+    !kinds().is_empty()
+}
+fn is_computer(block: BlockKey) -> bool {
+    kinds().iter().any(|k| k.block == block)
+}
 
 /// Who uses a computer. At most one player per computer.
 struct Session {
     name: String,
+    /// The computer's block.
+    block: String,
     id: VolumeId,
     dimension: String,
     pos: [i32; 3],
@@ -70,13 +134,11 @@ struct World {
     sessions: HashMap<String, Session>,
     /// Rows and columns that fit in each player's window.
     sizes: HashMap<String, (u16, u16)>,
-    /// Players whose computer is gone.
-    closing: Vec<String>,
+    /// Players whose computer is gone, and its block.
+    closing: Vec<(String, String)>,
     store: Arc<VolumeStore>,
 }
 static WORLD: Mutex<Option<World>> = Mutex::new(None);
-static ITEM: OnceLock<ItemKey> = OnceLock::new();
-static BLOCK_KEY: OnceLock<mod_api::BlockKey> = OnceLock::new();
 
 fn world() -> MutexGuard<'static, Option<World>> {
     WORLD.lock().unwrap_or_else(|e| e.into_inner())
@@ -84,6 +146,9 @@ fn world() -> MutexGuard<'static, Option<World>> {
 
 pub(crate) fn start(host: &dyn ServerHost) {
     stop();
+    if !in_use() {
+        return;
+    }
     let result = (|| -> Result<VolumeStore, String> {
         let path = host.world_dir().ok_or("world directory unavailable")?;
         let dir = Dir::open_ambient_dir(path, ambient_authority()).map_err(|e| e.to_string())?;
@@ -93,7 +158,7 @@ pub(crate) fn start(host: &dyn ServerHost) {
     })();
     match result {
         Ok(store) => *world() = Some(World::new(store)),
-        Err(e) => log::warn!("[dev computer] disabled: {e}"),
+        Err(e) => log::warn!("[computer] disabled: {e}"),
     }
 }
 pub(crate) fn stop() {
@@ -171,7 +236,7 @@ impl World {
         if let (Some(machine), Some(shells)) = (self.machines.remove(&id), &mut self.shells)
             && let Err(e) = shells.close(machine.number)
         {
-            log::error!("[dev computer] volume {id}: the last changes may be lost: {e}");
+            log::error!("[computer] volume {id}: the last changes may be lost: {e}");
         }
     }
     /// The same, and send its user away.
@@ -181,7 +246,7 @@ impl World {
         self.sessions.retain(|uuid, session| {
             let keep = session.id != id;
             if !keep {
-                closing.push(uuid.clone());
+                closing.push((uuid.clone(), session.block.clone()));
             }
             keep
         });
@@ -231,22 +296,23 @@ impl World {
         }
         session.inputs = INPUTS_PER_TICK;
         self.sessions.insert(uuid.into(), session);
-        self.closing.retain(|u| u != uuid);
+        self.closing.retain(|(u, _)| u != uuid);
         let screen = self.machines.get(&id).map(|m| m.screen.clone());
         Ok(screen.unwrap_or_default())
     }
 
     /// Something a player's client says happened in the computer's window. Nothing in it is
     /// trusted; what does not fit is dropped.
-    fn act(&mut self, player: &PlayerSnapshot, kind: &str, value: &Value) {
+    fn act(&mut self, player: &PlayerSnapshot, layout: &Layout, kind: &str, value: &Value) {
         let real = |name: &str| {
             let n = value.get(name).and_then(Value::as_f64);
             n.filter(|n| n.is_finite()).unwrap_or(0.0)
         };
         if kind == "canvas_resize" {
             // Saturates; the terminal has its own limits.
-            let cols = (real("width") - 2.0 * PAD) / CELL.0;
-            let rows = (real("height") - BAR - 2.0 * PAD) / CELL.1;
+            let [left, top, right, bottom] = layout.inset;
+            let cols = (real("width") - left - right) / layout.cell[0];
+            let rows = (real("height") - top - bottom) / layout.cell[1];
             let size = (rows as u16, cols as u16);
             self.sizes.insert(player.uuid.clone(), size);
         }
@@ -312,7 +378,7 @@ fn saver(
         Ok(())
     }
 }
-/// A screen for `terminal.luau`: rows of `{column, width, text, color?, background?}`.
+/// A screen for scripts: rows of `{column, width, text, color?, background?}`.
 fn picture(screen: &Screen) -> Value {
     let color = |c: Option<[u8; 3]>| c.map(|[r, g, b]| format!("#{r:02x}{g:02x}{b:02x}"));
     let row = |row: &Vec<finality_computer::Span>| {
@@ -333,15 +399,18 @@ fn picture(screen: &Screen) -> Value {
     })
 }
 
-/// What to tell the terminal mod about a player.
+/// What to tell scripts about a player.
 pub(crate) enum Update {
     Screen(Value),
     /// They walked away, or the computer is gone.
     Close,
 }
 /// Once a tick: who stopped using their computer, and what the others see now. `windows` are the
-/// players with the computer's window open.
-pub(crate) fn poll(players: &[PlayerSnapshot], windows: &HashSet<String>) -> Vec<(String, Update)> {
+/// players with a computer's window open. Answers with the player, the block and the news.
+pub(crate) fn poll(
+    players: &[PlayerSnapshot],
+    windows: &HashSet<String>,
+) -> Vec<(String, String, Update)> {
     let mut guard = world();
     let Some(world) = guard.as_mut() else {
         return Vec::new();
@@ -355,7 +424,7 @@ pub(crate) fn poll(players: &[PlayerSnapshot], windows: &HashSet<String>) -> Vec
         };
         let near = session.reaches(&player.dimension, player.position);
         if !near {
-            closing.push(uuid.clone());
+            closing.push((uuid.clone(), session.block.clone()));
         }
         near
     });
@@ -363,13 +432,14 @@ pub(crate) fn poll(players: &[PlayerSnapshot], windows: &HashSet<String>) -> Vec
     let mut updates: Vec<_> = world
         .closing
         .drain(..)
-        .map(|u| (u, Update::Close))
+        .map(|(u, block)| (u, block, Update::Close))
         .collect();
     for (uuid, session) in &world.sessions {
         if let Some(machine) = world.machines.get_mut(&session.id)
             && std::mem::take(&mut machine.changed)
         {
-            updates.push((uuid.clone(), Update::Screen(machine.screen.clone())));
+            let screen = Update::Screen(machine.screen.clone());
+            updates.push((uuid.clone(), session.block.clone(), screen));
         }
     }
     updates
@@ -433,7 +503,7 @@ fn carry(id: VolumeId, ticket: TransferTicket) -> Compound {
     [(CUSTOM_DATA.into(), Tag::Compound(data))].into()
 }
 
-fn open(host: &mut dyn ServerHost, player: u128, pos: [i32; 3]) -> Result<(), String> {
+fn open(host: &mut dyn ServerHost, player: u128, pos: [i32; 3], block: &str) -> Result<(), String> {
     let dimension = host.dimension().to_owned();
     let at = location(&dimension, pos).ok_or("computers do not work in this dimension")?;
     let player = host.player(player).ok_or("player unavailable")?;
@@ -448,6 +518,7 @@ fn open(host: &mut dyn ServerHost, player: u128, pos: [i32; 3]) -> Result<(), St
         let (id, owner) = bound.ok_or("this computer has no disk: break it and place it again")?;
         let session = Session {
             name: player.name,
+            block: block.into(),
             id,
             dimension,
             pos,
@@ -455,7 +526,7 @@ fn open(host: &mut dyn ServerHost, player: u128, pos: [i32; 3]) -> Result<(), St
         };
         world.enter(&player.uuid, session, owner)?
     };
-    crate::computer_event(host, "computer_use", &player.uuid, &screen);
+    crate::computer_event(host, "computer_use", &player.uuid, block, &screen);
     Ok(())
 }
 pub(crate) fn leave(uuid: &str) {
@@ -464,16 +535,16 @@ pub(crate) fn leave(uuid: &str) {
         world.sizes.remove(uuid);
     }
 }
-pub(crate) fn act(player: &PlayerSnapshot, kind: &str, value: &Value) {
+pub(crate) fn act(player: &PlayerSnapshot, layout: &Layout, kind: &str, value: &Value) {
     if let Some(world) = world().as_mut() {
-        world.act(player, kind, value);
+        world.act(player, layout, kind, value);
     }
 }
 
 /// Detach the volume of the computer at `pos` and make the item that carries it. A blank
-/// computer item if nothing was bound; none if the volume cannot be released.
-fn release(dimension: &str, pos: [i32; 3]) -> Option<ItemStack> {
-    let mut stack = ItemStack::of(*ITEM.get()?);
+/// `item` if nothing was bound; none if the volume cannot be released.
+fn release(dimension: &str, pos: [i32; 3], item: ItemKey) -> Option<ItemStack> {
+    let mut stack = ItemStack::of(item);
     let at = location(dimension, pos)?;
     let detached = {
         let mut guard = world();
@@ -486,20 +557,21 @@ fn release(dimension: &str, pos: [i32; 3]) -> Option<ItemStack> {
     match detached {
         Ok(Some((id, ticket))) => {
             if let Err(e) = stack.apply_components(&carry(id, ticket)) {
-                log::error!("[dev computer] volume {id} orphaned, item data refused: {e}");
+                log::error!("[computer] volume {id} orphaned, item data refused: {e}");
                 return None;
             }
         }
         Ok(None) => {}
         Err(e) => {
-            log::error!("[dev computer] {pos:?}: cannot release volume: {e}");
+            log::error!("[computer] {pos:?}: cannot release volume: {e}");
             return None;
         }
     }
     Some(stack)
 }
 
-struct Computer;
+/// Attached to each computer's block and item.
+struct Computer(&'static Kind);
 #[mod_api::horizon_part]
 impl BlockPart for Computer {
     fn use_without_item(
@@ -508,8 +580,8 @@ impl BlockPart for Computer {
         event: &mut UseWithoutItemEvent<'_>,
     ) -> Option<InteractionResult> {
         let pos = event.click.pos;
-        if let Err(e) = open(host, event.click.player, pos) {
-            log::info!("[dev computer] {pos:?}: cannot open: {e}");
+        if let Err(e) = open(host, event.click.player, pos, &self.0.name) {
+            log::info!("[computer] {pos:?}: cannot open: {e}");
             crate::tell(host, event.click.player, e);
         }
         Some(InteractionResult::Success)
@@ -526,11 +598,11 @@ impl BlockPart for Computer {
             .and_then(|player| player.has_infinite_materials(host));
         if creative == Some(true)
             && let Some(level) = host.level(host.dimension())
-            && let Some(stack) = release(host.dimension(), event.pos)
+            && let Some(stack) = release(host.dimension(), event.pos, self.0.item)
         {
             let [x, y, z] = event.pos.map(|v| f64::from(v) + 0.5);
             if let Err(e) = level.spawn_item(host, x, y, z, stack, 10) {
-                log::warn!("[dev computer] {:?}: item not dropped: {e:?}", event.pos);
+                log::warn!("[computer] {:?}: item not dropped: {e:?}", event.pos);
             }
         }
         None
@@ -562,18 +634,17 @@ impl ItemPart for Computer {
                 e => e.to_string(),
             })?;
             if let Some(orphan) = orphan {
-                log::warn!("[dev computer] orphaned volume {orphan}: its block vanished");
+                log::warn!("[computer] orphaned volume {orphan}: its block vanished");
             }
             Ok::<_, String>(id)
         })();
         let Err(e) = placed else { return };
-        log::warn!("[dev computer] {:?} stays without a disk: {e}", event.pos);
+        log::warn!("[computer] {:?} stays without a disk: {e}", event.pos);
         // The item is used up, but not its disk: hand it back. Copies do no harm.
         if matches!(carried, Ok(Some(_)))
             && let Some(level) = host.level(host.dimension())
-            && let Some(item) = ITEM.get()
         {
-            let mut stack = ItemStack::of(*item);
+            let mut stack = ItemStack::of(self.0.item);
             if let Some(components) = event.stack.components() {
                 let _ = stack.apply_components(components.as_nbt());
             }
@@ -581,7 +652,7 @@ impl ItemPart for Computer {
             let spawned = level.spawn_item(host, x, y + 0.75, z, stack, 10);
             if !matches!(spawned, Ok(Some(_))) {
                 log::error!(
-                    "[dev computer] {:?}: the item could not be handed back",
+                    "[computer] {:?}: the item could not be handed back",
                     event.pos
                 );
             }
@@ -594,9 +665,10 @@ impl ItemPart for Computer {
 
 /// Replace a broken computer's loot with its item, carrying a one-use ticket to its volume.
 pub(crate) fn drops(level: &dyn LevelHost, event: &mut BlockDropsEvent<'_>) {
-    if level.state_block(event.state) != Some(BLOCK) {
+    let block = level.state_block(event.state);
+    let Some(kind) = kinds().iter().find(|k| Some(k.name.as_str()) == block) else {
         return;
-    }
+    };
     let dimension = match event.dimension {
         LevelDimension::Overworld => "minecraft:overworld",
         LevelDimension::Nether => "minecraft:the_nether",
@@ -604,7 +676,7 @@ pub(crate) fn drops(level: &dyn LevelHost, event: &mut BlockDropsEvent<'_>) {
         _ => return,
     };
     let pos = [event.pos.x, event.pos.y, event.pos.z];
-    let Some(stack) = release(dimension, pos) else {
+    let Some(stack) = release(dimension, pos, kind.item) else {
         return;
     };
     let [x, y, z] = pos.map(|v| f64::from(v) + 0.5);
@@ -624,32 +696,34 @@ pub(crate) fn predict_use(
         && event.click.hand == mod_api::Hand::Main
         && let Some(level) = host.level(host.dimension())
         && let Some(block) = level.block(host, event.click.pos)
-        && Some(block) == BLOCK_KEY.get().copied()
+        && is_computer(block)
     {
         *event.cancellation_result = InteractionResult::Success;
         return mod_api::Flow::Cancel;
     }
     mod_api::Flow::Continue
 }
-pub(crate) fn register(r: &mut dyn Registrar) {
-    let item = r.item_key(BLOCK);
-    let _ = ITEM.set(item);
-    r.item_part(item, Computer);
-    let block = r.block_key(BLOCK);
-    let _ = BLOCK_KEY.set(block);
-    r.block_part(block, Computer);
-}
-pub(crate) fn blocks(event: &mut BlocksEvent<'_>) {
-    // Planks, so that breaking by hand still drops the computer.
-    event
-        .blocks
-        .push(mod_api::Block::new(BLOCK, "minecraft:oak_planks"));
+pub(crate) fn register(r: &mut dyn Registrar, blocks: Vec<String>) {
+    let kind = |name: String| Kind {
+        block: r.block_key(&name),
+        item: r.item_key(&name),
+        name,
+    };
+    let _ = KINDS.set(blocks.into_iter().map(kind).collect());
+    for kind in kinds() {
+        r.block_part(kind.block, Computer(kind));
+        r.item_part(kind.item, Computer(kind));
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const LAYOUT: Layout = Layout {
+        cell: [8.0, 16.0],
+        inset: [8.0, 34.0, 8.0, 8.0],
+    };
     const HERE: [i32; 3] = [1, 2, 3];
     pub(super) fn overworld(pos: [i32; 3]) -> OwnerKey {
         location("minecraft:overworld", pos).unwrap()
@@ -663,6 +737,7 @@ mod tests {
     fn session(id: VolumeId, name: &str) -> Session {
         Session {
             name: name.into(),
+            block: "test:computer".into(),
             id,
             dimension: "minecraft:overworld".into(),
             pos: HERE,
@@ -707,9 +782,9 @@ mod tests {
     }
     fn typed(world: &mut World, uuid: &str, line: &str) {
         let text = json!({ "text": line });
-        world.act(&player(uuid, NEAR), "canvas_text", &text);
+        world.act(&player(uuid, NEAR), &LAYOUT, "canvas_text", &text);
         let enter = json!({ "key": "Enter", "pressed": true });
-        world.act(&player(uuid, NEAR), "canvas_key", &enter);
+        world.act(&player(uuid, NEAR), &LAYOUT, "canvas_key", &enter);
     }
 
     #[test]
@@ -729,7 +804,7 @@ mod tests {
         typed(&mut world, "ann", "echo late > /late; while :; do :; done");
         std::thread::sleep(std::time::Duration::from_millis(200));
         world.power_off(id);
-        assert_eq!(world.closing, ["ann"]);
+        assert_eq!(world.closing, [("ann".into(), "test:computer".into())]);
         assert!(world.sessions.is_empty());
         world.enter("ann", session(id, "Ann"), owner).unwrap();
         typed(&mut world, "ann", "cat /d/note /late; echo [$x]");
@@ -757,7 +832,12 @@ mod tests {
         assert_eq!(refused, Err("Ann is using this computer".into()));
         typed(&mut world, "bo", "echo from bo");
         let far = json!({ "text": "echo from afar" });
-        world.act(&player("ann", [30.0, 2.0, 3.0]), "canvas_text", &far);
+        world.act(
+            &player("ann", [30.0, 2.0, 3.0]),
+            &LAYOUT,
+            "canvas_text",
+            &far,
+        );
         // Whatever a client sends.
         for value in [
             json!(null),
@@ -774,11 +854,12 @@ mod tests {
                 "canvas_scroll",
                 "x",
             ] {
-                world.act(&player("ann", NEAR), kind, &value);
+                world.act(&player("ann", NEAR), &LAYOUT, kind, &value);
             }
         }
         world.act(
             &player("ann", NEAR),
+            &LAYOUT,
             "canvas_resize",
             &json!({ "width": 656, "height": 442 }),
         );
@@ -787,7 +868,7 @@ mod tests {
         assert!(!text(&world, id).contains("from bo") && !text(&world, id).contains("afar"));
         // No more than its share per tick.
         for _ in 0..INPUTS_PER_TICK {
-            world.act(&player("ann", NEAR), "x", &json!(null));
+            world.act(&player("ann", NEAR), &LAYOUT, "x", &json!(null));
         }
         typed(&mut world, "ann", "echo too much");
         std::thread::sleep(std::time::Duration::from_millis(100));

@@ -1,7 +1,0 @@
-id = "finality_shell_parser_dev"
-name = "Finality Shell Parser Developer Check"
-version = "0.1.0"
-description = "Trusted startup fixture for the opt-in native shell parser bridge."
-api = "0.2"
-side = "both"
-capabilities = ["registries"]

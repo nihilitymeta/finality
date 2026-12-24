@@ -1,6 +1,6 @@
 # World VFS volume store
 
-`finality-vfs::volume` is a persistence building block, not yet connected to a live computer, NBT codec, or world lifecycle. Open one `VolumeStore` with a trusted capability for the world directory. The fixed `finality-volumes` directory contains one bounded FVFS snapshot per opaque random 128-bit lowercase-hex volume ID; virtual paths never become host paths. Store only the ID string in a block entity's NBT, after successful creation; parse untrusted references strictly. An ID is a locator, not authorization: only server-controlled code may allocate, assign or access volumes. Missing, malformed, unsupported and corrupt snapshots are errors, never empty disks.
+`finality-vfs::volume` is a persistence building block; [computers](computers.md) use it. Open one `VolumeStore` with a trusted capability for the world directory. The fixed `finality-volumes` directory contains one bounded FVFS snapshot per opaque random 128-bit lowercase-hex volume ID; virtual paths never become host paths. Store only the ID string in a block entity's NBT, after successful creation; parse untrusted references strictly. An ID is a locator, not authorization: only server-controlled code may allocate, assign or access volumes. Missing, malformed, unsupported and corrupt snapshots are errors, never empty disks.
 
 Hold the store for the world's lifetime. It takes an exclusive advisory lock; a second cooperating manager fails to open. Saves compare against the caller's previously loaded snapshot under an in-process mutex, rejecting writes when the current content differs. This is content-based optimistic concurrency: an intervening change reverted to identical content (ABA) is not detected; callers needing strict revision ordering must serialize the entire read-modify-write lifecycle externally. All writers must use this API and preserve the expected snapshot; advisory locks cannot stop external programs or uncooperative writers. World directories and their owners must be trusted against malicious mutation, hard links, lock replacement, or moving directories. Capability-relative opens reject symlinks and confine lookups; they do not defend against hostile modification of the storage directory by a privileged local user.
 
@@ -14,4 +14,4 @@ Save writes an exclusively created same-directory temporary file, syncs it, atom
 
 For administration, `owners` lists every entry and `copy_detached` makes a copy with its own ticket, leaving the original as it is.
 
-The developer computer fixture uses it; see `finality/examples/computer_fixture/README.md`.
+`horizon.computer` uses it; see [`computers.md`](computers.md).
