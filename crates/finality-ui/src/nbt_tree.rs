@@ -135,6 +135,14 @@ fn is_editable(tag: &Tag) -> bool {
     )
 }
 
+/// `text` as one line of the tree shows it: a long one is cut, between two characters.
+fn shortened(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.len() <= 140 {
+        return text.into();
+    }
+    format!("{}...", &text[..text.floor_char_boundary(137)]).into()
+}
+
 pub fn show_nbt_tree(ui: &mut Ui, state: &mut NbtTreeState, root: &Tag) -> NbtTreeActions {
     let needle = state.filter.trim().to_ascii_lowercase();
     let mut actions = NbtTreeActions {
@@ -282,12 +290,7 @@ fn show_node(
                         Tag::LongArray(a) => format!("L[{} items]", a.len()),
                         leaf => format_snbt(leaf),
                     };
-                    let shown = if formatted.len() > 140 {
-                        format!("{}...", &formatted[..137])
-                    } else {
-                        formatted.clone()
-                    };
-                    ui.label(RichText::new(shown).monospace().color(Color32::from_rgb(205, 225, 200)));
+                    ui.label(RichText::new(shortened(&formatted)).monospace().color(Color32::from_rgb(205, 225, 200)));
                     if !path.is_empty() && ui.small_button("copy").clicked() {
                         ui.ctx().copy_text(path.to_owned());
                         actions.copied_path = Some(path.to_owned());
@@ -299,6 +302,22 @@ fn show_node(
                     }
                 }
             });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_text_is_cut_between_characters() {
+        assert_eq!(shortened("short"), "short");
+        assert_eq!(shortened(&"a".repeat(140)).len(), 140);
+        assert_eq!(shortened(&"a".repeat(141)), format!("{}...", "a".repeat(137)));
+        for text in ["漢".repeat(60), "a".to_owned() + &"é".repeat(90), "🐄".repeat(50)] {
+            let cut = shortened(&text);
+            assert!(cut.len() <= 140 && text.starts_with(cut.strip_suffix("...").unwrap()), "{cut}");
         }
     }
 }
