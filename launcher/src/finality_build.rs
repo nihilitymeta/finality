@@ -13,7 +13,7 @@ pub const ASSET: &str = "horizon-finality-windows-x64.zip";
 pub const ASSET: &str = "horizon-finality-linux-x86_64.tar.gz";
 
 /// The most a release listing or a build may be.
-pub(crate) const MAX_LIST: u64 = 4 << 20;
+pub(crate) const MAX_LIST: u64 = 16 << 20;
 pub(crate) const MAX_BUILD: u64 = 1 << 30;
 
 /// The most recently published release (tag and https address) that has `asset`, from the releases listing `json`.
@@ -46,6 +46,23 @@ pub(crate) fn newest_release_with(json: &[u8], asset: &str) -> Result<(String, S
         .ok_or_else(|| format!("No Finality release with {asset} was found in {REPO}."))
 }
 
+/// The newest release with `asset`, if it came out after the release `own`. A launcher whose own release is not listed
+/// (far down the list, or withdrawn) takes the newest there is.
+pub(crate) fn newer_release_with(json: &[u8], asset: &str, own: &str) -> Result<Option<(String, String)>, String> {
+    let releases: serde_json::Value = serde_json::from_slice(json)
+        .map_err(|e| format!("GitHub's releases list is unreadable: {e}"))?;
+    let published = |tag: &str| {
+        let releases = releases.as_array().into_iter().flatten();
+        releases.filter(|r| r["draft"].as_bool() != Some(true)).find(|r| r["tag_name"] == tag)?["published_at"].as_str()
+    };
+    let Ok((tag, url)) = newest_release_with(json, asset) else {
+        return Ok(None);
+    };
+    // RFC 3339 in UTC, so the text orders as the time does.
+    let newer = tag != own && published(own).is_none_or(|own| published(&tag) > Some(own));
+    Ok(newer.then_some((tag, url)))
+}
+
 /// The https address of this platform's game build in the newest release that has one.
 fn newest_asset_url(json: &[u8]) -> Result<String, String> {
     newest_release_with(json, ASSET).map(|(_, url)| url)
@@ -53,7 +70,7 @@ fn newest_asset_url(json: &[u8]) -> Result<String, String> {
 
 /// The releases listing of [`REPO`], as GitHub's API gives it.
 pub(crate) fn releases_json() -> Result<Vec<u8>, String> {
-    let list_url = format!("https://api.github.com/repos/{REPO}/releases?per_page=20");
+    let list_url = format!("https://api.github.com/repos/{REPO}/releases?per_page=100");
     let listing = crate::dist::open(&list_url)?.ok_or_else(|| {
         format!("{REPO} has no releases that can be read (is the repository public?).")
     })?;
@@ -79,12 +96,24 @@ fn read_limited(response: ureq::Response, limit: u64, what: &str) -> Result<Vec<
     Ok(bytes)
 }
 
-/// Downloads the newest Finality build for this platform into a scratch folder and returns its path, named as
-/// released (`horizon-finality-…`) so the import shows it as Finality.
+/// Where a downloaded build waits to be imported. In the launcher's own folder: in the shared one for temporary files
+/// someone else could put another build in its place meanwhile.
+fn download_dir() -> PathBuf {
+    crate::backend::data_dir().join("finality-download")
+}
+
+/// Removes a downloaded build, once it is imported or the player said no.
+pub fn discard_download() {
+    let _ = std::fs::remove_dir_all(download_dir());
+}
+
+/// Downloads the newest Finality build for this platform and returns its path, named as released
+/// (`horizon-finality-…`) so the import shows it as Finality. Ends with [`discard_download`].
 pub fn download_latest() -> Result<PathBuf, String> {
     let url = newest_asset_url(&releases_json()?)?;
     let bytes = download_bytes(&url, MAX_BUILD, ASSET)?;
-    let dir = std::env::temp_dir().join(format!("finality-download-{}", std::process::id()));
+    discard_download();
+    let dir = download_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let path = dir.join(ASSET);
     std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -234,6 +263,32 @@ mod tests {
         ]);
         let (tag, _) = newest_release_with(json.to_string().as_bytes(), "a.zip").unwrap();
         assert_eq!(tag, "finality-dev-10");
+    }
+
+    /// Most releases hold only the game, and a launcher must never go back to an older one.
+    #[test]
+    fn a_launcher_only_goes_forward() {
+        let release = |tag: &str, published: &str, asset: &str| {
+            let url = format!("https://github.com/{REPO}/releases/download/{tag}/{asset}");
+            serde_json::json!({ "tag_name": tag, "published_at": published,
+                "assets": [{ "name": asset, "browser_download_url": url }] })
+        };
+        let list = |releases: &[serde_json::Value]| serde_json::to_vec(releases).unwrap();
+        let old = release("old", "2026-12-01T00:00:00Z", "launcher");
+        let own = release("own", "2026-12-10T00:00:00Z", "launcher");
+        let game = release("game", "2026-12-20T00:00:00Z", "game");
+        let new = release("new", "2026-12-24T00:00:00Z", "launcher");
+        let newer = |releases: &[serde_json::Value]| {
+            newer_release_with(&list(releases), "launcher", "own").unwrap().map(|(tag, _)| tag)
+        };
+        assert_eq!(newer(&[old.clone(), own.clone(), game.clone(), new.clone()]).as_deref(), Some("new"));
+        assert_eq!(newer(&[game.clone(), own.clone(), old.clone()]), None);
+        // The files of its own release were taken down.
+        let bare = serde_json::json!({ "tag_name": "own", "published_at": "2026-12-10T00:00:00Z", "assets": [] });
+        assert_eq!(newer(&[bare, old]), None);
+        assert_eq!(newer(&[game]), None, "nothing to update to is no failure");
+        assert_eq!(newer(&[new]).as_deref(), Some("new"));
+        assert!(newer_release_with(b"not json", "launcher", "own").is_err());
     }
 
     #[test]

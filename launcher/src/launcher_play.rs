@@ -277,15 +277,16 @@ impl Launcher {
         self.importing_build = true;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(Msg::Imported(build_import::import_for(
-                &path, None, &instance, true,
-            )));
+            let imported = build_import::import_for(&path, None, &instance, true);
+            horizon_launcher::finality_build::discard_download();
+            let _ = tx.send(Msg::Imported(imported));
         });
         cx.notify();
     }
     /// Cancel and Escape: the build asked about is not imported.
     pub(crate) fn cancel_build_import(&mut self) {
         self.pending_build_import = None;
+        horizon_launcher::finality_build::discard_download();
         self.active_build_import_route = None;
         self.clear_build_import_notice();
         self.resume_deferred_play_after_build();

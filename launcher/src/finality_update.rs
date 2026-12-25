@@ -2,7 +2,7 @@
 //! signed update route (`backend::self_update_allowed`, off in Finality builds) would install upstream's launcher.
 //!
 //! A Finality launcher is built with the release's tag in `FINALITY_LAUNCHER_TAG`. At start, in the background, it
-//! reads the releases list; when the newest release with this platform's launcher archive is not its own tag it
+//! reads the releases list; when a release with this platform's launcher archive came out after its own it
 //! downloads it and puts it in place of this launcher (the running process keeps working; the next start is the new
 //! launcher, `backend::place_staged`). The version line says which build runs and which one waits for a restart.
 //! Unsigned: the archive comes over https from this repository's own release downloads, nothing signs it.
@@ -118,11 +118,10 @@ fn backend_limit() -> u64 {
 pub fn update_now() -> Result<Option<String>, String> {
     let own = own_tag().ok_or("This is not a Finality launcher.")?;
     let release = archive();
-    let (tag, url) =
-        crate::finality_build::newest_release_with(&crate::finality_build::releases_json()?, release.0)?;
-    if tag == own {
+    let releases = crate::finality_build::releases_json()?;
+    let Some((tag, url)) = crate::finality_build::newer_release_with(&releases, release.0, own)? else {
         return Ok(None);
-    }
+    };
     let archive = crate::finality_build::download_bytes(
         &url,
         crate::finality_build::MAX_BUILD,
