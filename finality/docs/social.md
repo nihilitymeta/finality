@@ -173,7 +173,7 @@ actually uses rather than every neighbour every tick.
 
 ## Reproducing the populated goal test
 
-With the [prepared 26.3 environment](navigation.md), run:
+With the [prepared 26.4.1 environment](navigation.md), run:
 
 ```sh
 cargo test --locked --profile fast -p horizon-client --lib finality_social_populated_goals -- --ignored --nocapture

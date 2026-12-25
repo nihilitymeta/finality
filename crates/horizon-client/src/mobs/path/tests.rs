@@ -1001,7 +1001,7 @@ fn a_retained_cache_entry_no_longer_outvotes_the_block_beside_a_cell() {
 }
 
 #[test]
-#[ignore = "requires prepared 26.3 data"]
+#[ignore = "requires prepared vanilla data"]
 fn finality_reachable_area_respects_walls_steps_and_flight() {
     let ran = crate::mobs::world::with_built_test_world(
         &[],

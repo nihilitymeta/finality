@@ -2,16 +2,17 @@
 
 Finality is a standalone public repo sharing Git history with `horizon-rust/horizon`.
 
-- **Current upstream base commit:** `7da7e25` (Minecraft 26.3)
+- **Current upstream base commit:** `0342a42bd8` (Minecraft 26.4.1, protocol 779, data version 5141; 25 December 2026)
 - **Original upstream `AGENTS.md`:** archived at [`UPSTREAM_AGENTS.md`](UPSTREAM_AGENTS.md)
 - **Upstream reference docs:** left untouched in `docs/` to avoid merge conflicts during syncs
 
 ## Disabled upstream GitHub Actions workflows
 
-Policy: **no workflow runs unless the owner asks for one.** Every workflow in `.github/workflows/` is **disabled in the repository's Actions settings** (state `disabled_manually`). The files are unmodified upstream copies, so syncs do not conflict; disabling is a repo setting and survives a sync.
+Policy: **no workflow runs unless the owner asks for one.** Every workflow in `.github/workflows/` is **disabled in the repository's Actions settings** (state `disabled_manually`). The files are upstream's copies (only Dependabot's action versions differ), so syncs do not conflict; disabling is a repo setting and survives a sync.
 
 - Upstream's scheduled and push-triggered automation (release launcher, Mojang republish, parity runs, runner watch, issue/PR housekeeping) failed or idled here and only produced failure emails.
 - **Newly added upstream workflows start enabled.** After each sync, disable any new workflow file: `gh api -X PUT repos/nihilitymeta/finality/actions/workflows/<id>/disable` (ids from `gh api repos/nihilitymeta/finality/actions/workflows`).
+  An upstream workflow is only listed there once it is on `main` or has run. New with 26.4.1: `android-arm64.yml` and `published-mods.yml` (run on a push to `main`, the second on pull requests too), `daily-tests.yml` and `parity-catch-up.yml` (scheduled; they do nothing outside `horizon-rust/horizon`).
 - **To do a run when asked:** enable that one workflow (`.../enable`), run it (`gh workflow run` or the Actions tab; a disabled workflow cannot be dispatched), then disable it again.
 - **Finality's own workflows are the exception:** `finality-*.yml` (`finality-windows.yml`, `finality-linux.yml`) are owned by this repo, stay enabled, and run only by hand (`workflow_dispatch`; both call `finality-programs.yml`); see [`docs/installing.md`](docs/installing.md).
 - **Dependabot Updates** is a dynamic workflow driven by `.github/dependabot.yml` (monthly, `github-actions` ecosystem). It cannot be disabled through the workflows API; turn it off in the repo's Settings, Advanced Security, Dependabot version updates.
@@ -25,14 +26,15 @@ Keep this table up to date whenever a Finality change edits a file outside `crat
 | `Cargo.toml` | Adds `finality-computer`, `finality-lua`, `finality-ui`, `finality-nav`, and `finality-vfs` as workspace members |
 | `Cargo.lock` | Lockfile entries for `finality-computer`, `finality-vfs`, `finality-nav`, `finality-lua` (`mlua`, `luau0-src`, `zip`, `flate2`) and `finality-ui` (`egui`, `egui-winit`, etc.) |
 | `crates/horizon-client-lib/Cargo.toml` | Adds `finality-nav` for bounded reachability |
-| `crates/horizon-client/src/mobs/path.rs` | Shares native neighbor evaluation between A* and reachability; includes 26.3 terrain test |
+| `crates/horizon-client/src/mobs/path.rs` | Shares native neighbor evaluation between A* and reachability |
+| `crates/horizon-client/src/mobs/path/tests.rs` | Terrain test of the reachability search |
 | `crates/horizon-client/src/mobs/nav.rs` | Constructs a read-only finder using the current mob's movement profile |
 | `crates/horizon-client/src/game/modding/native_goal_ticks/mod.rs` | Forwards area reads, bounded cover probes and authoritative rotation pose to goals |
 | `crates/horizon-mod-vocab/src/block/fluid_capability.rs`, `crates/horizon-mod-vocab/src/block/unresolved_fluid.rs` | Hashable fluid resources and identities for generic logistics maps |
 | `crates/horizon-mod-vocab/src/entity/goals.rs` | Adds Finality goal-backend reads for reachability, cover and authoritative rotation pose |
 | `crates/horizon-mod-host/Cargo.toml` | Adds `finality-lua` dependency |
 | `crates/horizon-mod-host/src/lib.rs` | Re-exports `set_inspect_entity_handler`, `set_panel_op_handler`, `dispatch_panel_action_json`, and `read_package_asset` to bridge scripts to the UI without coupling the crates |
-| `crates/horizon-mod-host/src/loading.rs` | Registers `finality_lua` as a built-in mod and calls `finality_lua::register_packages(...)` |
+| `crates/horizon-mod-host/src/loading.rs` | Registers `finality_lua` as a built-in mod and calls `finality_lua::register_packages(...)` once a load attempt stands (upstream retries without a mod that fails) |
 | `crates/horizon-mod-package/src/content.rs` | Adds `horizon:mob`, `horizon:flying_mob`, `horizon:swimming_mob`, and `minecraft:dolphin` to `ENTITY_TEMPLATES` / `LIVING_TEMPLATES` |
 | `crates/horizon-mod-package/src/content/entity_type.rs` | Adds `blank_ai: bool`, `backing_template()`, and `is_blank_ai()` |
 | `crates/horizon-client-input/src/actions.rs` | Adds `Action::FinalityUiFocus` (`key.finality.ui_focus`, default `F8`) |
@@ -43,6 +45,8 @@ Keep this table up to date whenever a Finality change edits a file outside `crat
 | `crates/horizon-client/Cargo.toml` | Adds `finality-ui` dependency and `finality-nav` for bounded cover rays; `finality-lua` is a test dependency |
 | `crates/horizon-client/src/game/modding/native_goal_ticks/finality_navigation_tests.rs` | Integrated server tests of Luau goals selecting native paths and escaping to bounded cover, plus open/wall/gate/glass/unknown raycasts |
 | `crates/horizon-client/src/game/modding/native_goal_ticks/finality_navigation_bench.rs` | Opt-in group navigation and 100/500-mob cover-query benchmarks in the integrated server fixture |
+| `crates/horizon-client/src/game/modding/native_goal_ticks/finality_attack_tests.rs` | Integrated server test of `mob:attack` on a mob, a player and refused targets |
+| `crates/horizon-client/src/game/modding/native_goal_ticks/native_goal_ticks_tests.rs` | Test of the rotation pose; two helpers are visible to the Finality tests beside it |
 | `crates/horizon-client/src/game/modding/native_goal_ticks/finality_social_tests.rs` | Integrated server tests and timing of 100 Luau goals with populated social snapshots and line-of-sight rays |
 | `crates/horizon-client/assets/horizon/lang/en_us.json` | Adds translation string for `key.finality.ui_focus` |
 | `crates/horizon-client/src/lib.rs` | Exposes `request_inspect_entity`, `push_panel_op_json`, `set_panel_action_handler`, `set_ui_asset_loader`, and `emit_panel_action_json` forwarding into `finality-ui` |
@@ -61,8 +65,8 @@ Keep this table up to date whenever a Finality change edits a file outside `crat
 | `crates/horizon-client/src/game/modding/mods/mod.rs` | Passes `t.backing_template().to_owned()` to `tracking::register_templates` |
 | `crates/horizon-game/src/lib.rs` | Registers `request_inspect_entity`, the JSON panel bridges and the UI asset loader between `horizon_client` and `horizon_mod_host` |
 | `launcher/src/backend.rs` | `self_update_allowed()` also honours the compile-time `FINALITY_NO_SELF_UPDATE`, so Finality launchers never replace themselves with upstream's |
-| `launcher/src/build_import.rs` | `label()` shows Finality imports as `Finality · <date>`; adds `is_finality()` |
-| `launcher/src/developer_offline.rs` | `enabled()` also treats imported Finality builds as offline single-player (no sign-in); `FINALITY_ONLINE` opts out |
+| `launcher/src/build_import.rs` | `label()` shows Finality imports as `Finality · <date>`; adds `is_finality()`; an import only takes a base for the Minecraft version its program plays |
+| `launcher/src/developer_offline.rs` | `enabled()` also treats imported Finality builds as offline single-player (no sign-in); `FINALITY_ONLINE` opts out. `require_capability()` also refuses a build on another Minecraft version's game files |
 | `launcher/src/lib.rs` | Registers the Finality-owned `finality_build` and `finality_update` modules |
 | `launcher/src/launcher_play.rs` | `get_finality()`: downloads the newest Finality release and starts the normal import consent |
 | `launcher/src/launcher_setup.rs` | Starts the Finality launcher update check (`finality_update::start_background_update`) beside the startup cleanup |
@@ -71,8 +75,10 @@ Keep this table up to date whenever a Finality change edits a file outside `crat
 
 New Finality-only paths (not present upstream):
 - `crates/finality-lua/`
-- `crates/finality-ui/`
+- `crates/finality-ui/`, `crates/finality-nav/`, `crates/finality-vfs/`, `crates/finality-computer/`
 - `finality/` (docs, upstream tracking, `examples/inspector_stick`)
+- `launcher/src/finality_build.rs`, `launcher/src/finality_update.rs`
+- `.github/workflows/finality-*.yml`, `packaging/flatpak/`, `.rgignore`
 - Root `AGENTS.md` (Finality-owned; upstream copy archived at `finality/UPSTREAM_AGENTS.md`)
 
 ## Sync checklist

@@ -56,7 +56,7 @@ fn report(terrain: &str, case: &str, count: usize, mut ms: Vec<f64>, detail: &st
 }
 
 #[test]
-#[ignore = "manual timing benchmark; requires prepared 26.3 data"]
+#[ignore = "manual timing benchmark; requires prepared vanilla data"]
 fn finality_navigation_groups() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("scripts")).unwrap();
@@ -235,7 +235,7 @@ fn finality_navigation_groups() {
 }
 
 #[test]
-#[ignore = "manual timing benchmark; requires prepared 26.3 data"]
+#[ignore = "manual timing benchmark; requires prepared vanilla data"]
 fn finality_cover_load() {
     println!("NAV,terrain,case,mobs,samples,mean_ms,p50_ms,p95_ms,max_ms,detail");
     with_game(|game| {

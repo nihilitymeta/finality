@@ -2,7 +2,7 @@
 Type=Application
 Name=Finality
 GenericName=Game launcher
-Comment=Install, prepare and play Finality, a Horizon-based Minecraft: Java Edition 26.3 engine in Rust
+Comment=Install, prepare and play Finality, a Horizon-based Minecraft: Java Edition 26.4.1 engine in Rust
 Exec=horizon-launcher
 Icon=io.github.whos_carmen.Finality
 Terminal=false
