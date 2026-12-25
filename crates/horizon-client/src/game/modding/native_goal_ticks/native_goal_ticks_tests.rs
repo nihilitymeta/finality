@@ -150,7 +150,7 @@ fn tick_goals(game: &mut super::super::Game<'_>, index: usize) {
 /// (arismoko/horizon#1077): the real guest's uuid and entity id, never a scan per read. A
 /// lent view with no identity is a fake player's: nothing resolves. Answers the events the tick
 /// left for the game.
-fn tick_goals_as(
+pub(super) fn tick_goals_as(
     game: &mut super::super::Game<'_>,
     index: usize,
     player: Option<horizon_client::mobs::PlayerView>,
@@ -554,7 +554,7 @@ fn mob_of(game: &mut super::super::Game<'_>, id: u32, kind: &str, at: [f64; 3]) 
 
 /// A survival player standing at `at`, as mobs see one (`world::test_player`'s
 /// shape, local to these tests for the crate-split source tree).
-fn view_player(at: [f64; 3]) -> horizon_client::mobs::PlayerView {
+pub(super) fn view_player(at: [f64; 3]) -> horizon_client::mobs::PlayerView {
     use horizon_client::mobs::PlayerView;
     PlayerView {
         position: Vec3::new(at[0], at[1], at[2]),

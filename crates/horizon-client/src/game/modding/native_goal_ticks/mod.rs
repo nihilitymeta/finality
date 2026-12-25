@@ -21,6 +21,8 @@ use mod_api::{
 };
 
 #[cfg(test)]
+mod finality_attack_tests;
+#[cfg(test)]
 mod finality_navigation_bench;
 #[cfg(test)]
 mod finality_navigation_tests;

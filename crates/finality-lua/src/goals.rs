@@ -24,6 +24,7 @@ struct GoalCommands {
     stop_navigation: bool,
     set_delta_movement: Option<[f64; 3]>,
     add_delta_movement: Option<[f64; 3]>,
+    attack: Option<u32>,
 }
 
 /// One live mob goal instance driving a Luau goal table on Horizon's `GoalSelector`.
@@ -362,6 +363,15 @@ impl LuauGoal {
                     )?,
                 )?;
 
+                let c_attack = cmds.clone();
+                mob_table.set(
+                    "attack",
+                    scope.create_function(move |_, (_self, target): (Table, Value)| {
+                        c_attack.lock().unwrap().attack = Some(parse_entity_id(&target)?);
+                        Ok(())
+                    })?,
+                )?;
+
                 Ok(rt.call_isolated(
                     &self.mod_id,
                     &format!("{}::{}.{}", self.entity_kind, self.goal_name, method),
@@ -410,6 +420,13 @@ impl LuauGoal {
         if let Some(d) = pending.add_delta_movement {
             cx.add_delta_movement(d);
         }
+        // The game applies the blow after the goals, so `on_hurt` and `on_death` don't run in here.
+        if let Some(target) = pending.attack {
+            let target = cx.host().entity(target).and_then(|e| cx.host().living(e));
+            if let Some(target) = target {
+                cx.attack(target);
+            }
+        }
 
         result
     }
@@ -453,6 +470,16 @@ fn dist_sq(a: [f64; 3], b: [f64; 3]) -> f64 {
     let dy = a[1] - b[1];
     let dz = a[2] - b[2];
     dx * dx + dy * dy + dz * dz
+}
+
+/// An entity id, or a table that has one: what `mob:nearby()`, `mob.nearest_player` and events give.
+fn parse_entity_id(target: &Value) -> mlua::Result<u32> {
+    let id = match target {
+        Value::Table(t) => t.get::<Value>("id")?,
+        other => other.clone(),
+    };
+    id.as_u32()
+        .ok_or_else(|| mlua::Error::runtime("expected an entity, player or entity id"))
 }
 
 fn parse_pos_args(a: Value, b: Option<f64>, c: Option<f64>) -> mlua::Result<[f64; 3]> {

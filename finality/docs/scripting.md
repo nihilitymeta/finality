@@ -28,7 +28,7 @@ It stays **headless** (no `egui`, `wgpu`, or `winit` dependency). For the UI/dev
 | `src/ui_players.rs` | Which panels each player has and has open, what waits to be sent to them, and what later joiners get |
 | `src/ui_net.rs` | The `finality_lua:ui` payload channel between server scripts and client UI |
 | `src/ui.luau` | `horizon.ui`: window handles, canvas drawing and event callbacks over the panel bridge |
-| `src/goals.rs` | `LuauGoal` implementing `mod_api::Goal`, `mob` proxy (`data`, `jump`, `look_at`, `navigate_to`, `delta_movement`, senses, raycasting) |
+| `src/goals.rs` | `LuauGoal` implementing `mod_api::Goal`, `mob` proxy (`data`, `jump`, `look_at`, `navigate_to`, `delta_movement`, `attack`, senses, raycasting) |
 | `src/navigation.rs` | Goal-only reachability snapshots, bounded cover candidate shortlist and destination scoring through `finality-nav` |
 | `src/sight.rs` | Per-callback ray budget (32) and shared read caches behind `mob:has_line_of_sight`, `mob:raycast_blocks` and `mob:can_see` |
 | `src/world_api.rs` | `WorldView` / `SnapshotWorldView`, `surface_height_at` (world-space Y from `Heightmap::MotionBlocking`), `raycast_blocks` & `has_line_of_sight` over `finality-nav`'s shared DDA |
@@ -65,6 +65,29 @@ M:script_set("panels", "ui/panels")
 - Whatever depends on the reloaded scripts reloads too: sets or mods that `require` one of them, and those scripting the same entity type. Keep one entity type's scripts in one set, and put helpers that several sets use outside the sets.
 - A script that doesn't parse leaves the running version in place. One that fails while running stops its own set (or its mod, outside a set) until it is fixed; this also goes for launch, except that entity types a mod could not register then need a restart. Both are reported once, in chat for the command and in the log for saved files.
 - Saved entity state is kept. New goals attach to mobs that spawn or load afterwards. Commands a reload adds or removes reach players right away.
+
+## Melee attacks
+
+Inside a `modkit.Goal` callback, `mob:attack(target)` deals the mob's own melee blow, as its vanilla melee goal would:
+attack damage, held weapon and enchantments, knockback and the species' extra effects. `target` is an entity id or a
+table with an `id`, such as `mob.nearest_player` or an entry of `mob:nearby()`.
+
+```lua
+tick = function(self, mob)
+    local player = mob.nearest_player
+    if not player then return end
+    mob:navigate_to(player.position, 1.1)
+    if vector.magnitude(player.position - mob.position) < 2 and self:every("bite", 20) then
+        mob:attack(player)
+    end
+end,
+```
+
+- It checks neither reach nor a cooldown and does not swing the arm: the goal decides when a blow is due.
+- The blow lands later in the same tick, once the mob's goals have run; the target's `on_hurt` and `on_death` run then.
+  One callback deals one blow: the last `attack` counts.
+- Nothing happens if the target is gone, is the mob itself, or is one the mob may not attack (a creative player, for
+  example). A player is only found if it is the one the game has this mob look at on that tick.
 
 ## Reachable destinations
 
