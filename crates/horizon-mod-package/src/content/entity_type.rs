@@ -56,6 +56,7 @@ pub struct EntityType {
     /// When `true`, clears the backing template's vanilla goal and target selectors
     /// right before mod `EntityPart` goals attach. Always `true` for the blank
     /// `horizon:mob`, `horizon:flying_mob`, and `horizon:swimming_mob` templates.
+    /// A brain is no goal selector: a villager, warden, breeze or creaking keeps its AI.
     #[serde(default)]
     pub blank_ai: bool,
     /// Whether a living type is always a baby: `Mob.isBaby()` answers true

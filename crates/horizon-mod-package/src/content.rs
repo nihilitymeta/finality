@@ -1342,16 +1342,6 @@ pub const ENTITY_TEMPLATES: [&str; 51] = [
 /// the [`ENTITY_TEMPLATES`] that are living mobs: a type copying one is a mob
 /// of its template's class (NeoForge's `EntityType.Builder.of(Zombie::new,
 /// ...)`), with its own default attributes (`EntityAttributeCreationEvent`).
-///
-/// The three `horizon:*` aliases are blank general-purpose templates whose
-/// vanilla goal selectors are cleared at construction so attached `EntityPart`
-/// goals (native or Luau) own 100% of their AI:
-/// - `horizon:mob` -> ground movement (`minecraft:wandering_trader`)
-/// - `horizon:flying_mob` -> flying movement (`minecraft:parrot`)
-/// - `horizon:swimming_mob` -> swimming movement (`minecraft:dolphin`)
-///
-/// Any vanilla living template can also opt out of vanilla goals with
-/// `"blank_ai": true`.
 /// Every hostile mob template is here — every vanilla `Monster` (`creeper`,
 /// `enderman`, `stray`, `bogged`, `wither_skeleton`, `parched`, zombies,
 /// skeletons, spiders, raiders, guardians and the rest) plus the other hostile
@@ -1360,6 +1350,16 @@ pub const ENTITY_TEMPLATES: [&str; 51] = [
 /// native mod can replace with `register_goals`) and villager (whose is its
 /// brain), and the tameable cat, parrot and wolf (`TamableAnimal`): a type
 /// copying one tames, sits and follows its owner.
+///
+/// Finality: the three `horizon:*` aliases are blank general-purpose templates
+/// whose vanilla goal selectors are cleared at construction so attached
+/// `EntityPart` goals (native or Luau) own 100% of their AI:
+/// - `horizon:mob` -> ground movement (`minecraft:wandering_trader`)
+/// - `horizon:flying_mob` -> flying movement (`minecraft:parrot`)
+/// - `horizon:swimming_mob` -> swimming movement (`minecraft:dolphin`)
+///
+/// `"blank_ai": true` clears the goal selectors of any other living template
+/// too, but not a brain or a species' own steps (finality/docs/mob-templates.md).
 pub const LIVING_TEMPLATES: [&str; 50] = [
     "horizon:mob",
     "horizon:flying_mob",
