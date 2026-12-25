@@ -135,7 +135,11 @@ impl VolumeStore {
         // A prior initialization may have failed after writing a complete but
         // unsynced ledger. Sync its contents before syncing the directory.
         let mut index_options = OpenOptions::new();
-        index_options.read(true).follow(FollowSymlinks::No);
+        // Windows syncs only what may be written.
+        index_options
+            .read(true)
+            .write(true)
+            .follow(FollowSymlinks::No);
         match dir.open_with("owners-v1", &index_options) {
             Ok(index) => {
                 if !index.metadata()?.is_file() {

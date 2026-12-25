@@ -64,6 +64,10 @@ jobs:
         with:
           name: computer-programs
           path: .local/computer/out
+      - name: Computers, their disks and scripts work on Windows
+        env:
+          FINALITY_REQUIRE_PROGRAMS: '1'
+        run: cargo test --release --locked -p finality-vfs -p finality-computer -p finality-lua
       - name: Build the game (horizon-official links horizon-game, which holds Finality), ctl, prepare and server
         env:
           # Fail rather than ship computers without programs.
@@ -71,10 +75,6 @@ jobs:
         run: cargo build --release --locked -p horizon-official --bin horizon-official -p horizon-ctl --bin horizon-ctl -p horizon-prepare --bin horizon-prepare -p horizon-server --bin horizon-server
       - name: The launcher and players know the game as horizon-client
         run: cp -f target/release/horizon-official.exe target/release/horizon-client.exe
-      - name: Computers, their disks and scripts work on Windows
-        env:
-          FINALITY_REQUIRE_PROGRAMS: '1'
-        run: cargo test --release --locked -p finality-vfs -p finality-computer -p finality-lua
       - name: Windows x64 executables, system imports only
         run: |
           set -euo pipefail
