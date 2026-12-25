@@ -30,6 +30,10 @@ const DRAW_TIME: Duration = Duration::from_millis(1);
 const PIECES: usize = 2000;
 /// A program printing faster than the screen is shown waits.
 const UNSEEN_BYTES: usize = 32 * 1024;
+/// How often the emulator may fail before it only gets ASCII, which does not break it, and before it gets nothing more.
+/// Each failure is a panic, which the server's log shows.
+const BREAKS_PLAIN: u8 = 3;
+const BREAKS_OFF: u8 = 10;
 pub const MIN_SIZE: (u16, u16) = (4, 20);
 pub const MAX_SIZE: (u16, u16) = (100, 250);
 
@@ -104,8 +108,17 @@ pub struct Terminal {
     back: usize,
     draft: Vec<char>,
     unseen: usize,
+    /// How often the emulator has failed since the computer was turned on.
+    breaks: u8,
     /// Counts changes of the screen.
     pub changes: u64,
+}
+
+/// `data` with a `?` for each character that is not ASCII. It may begin or end within one.
+fn ascii(data: &[u8]) -> Vec<u8> {
+    let continues = |b: u8| (0x80..0xc0).contains(&b);
+    let bytes = data.iter().filter(|&&b| !continues(b));
+    bytes.map(|&b| if b.is_ascii() { b } else { b'?' }).collect()
 }
 
 fn size(rows: u16, cols: u16) -> (NonZeroU16, NonZeroU16) {
@@ -134,6 +147,7 @@ impl Terminal {
             back: 0,
             draft: Vec::new(),
             unseen: 0,
+            breaks: 0,
             changes: 0,
         }
     }
@@ -146,8 +160,13 @@ impl Terminal {
         if n == 0 {
             return 0;
         }
+        let breaks = self.breaks;
         let n = self.draw(&data[..n], Some(Instant::now() + DRAW_TIME));
         self.unseen += n;
+        if self.breaks != breaks {
+            // One failure for each time the screen is shown.
+            self.unseen = UNSEEN_BYTES;
+        }
         n
     }
     /// Print even if the screen is behind.
@@ -162,6 +181,7 @@ impl Terminal {
             self.show(format!("\x1b[{row};{col}H\x1b[J").as_bytes());
         }
         let mut drawn = 0;
+        let breaks = self.breaks;
         for some in data.chunks(DRAWN_AT_ONCE) {
             if self.mode & NEWLINES == 0 {
                 self.show(some);
@@ -176,7 +196,7 @@ impl Terminal {
                 }
             }
             drawn += some.len();
-            if late.is_some_and(|late| Instant::now() >= late) {
+            if late.is_some_and(|late| Instant::now() >= late || self.breaks != breaks) {
                 break;
             }
         }
@@ -188,15 +208,29 @@ impl Terminal {
         drawn
     }
     fn show(&mut self, data: &[u8]) {
+        self.changes += 1;
+        let plain: Vec<u8>;
+        let data = match self.breaks {
+            BREAKS_OFF.. => return,
+            BREAKS_PLAIN.. => {
+                plain = ascii(data);
+                &plain
+            }
+            _ => data,
+        };
         let parser = AssertUnwindSafe(|| self.parser.process(data));
         if catch_unwind(parser).is_err() {
             // vt100 0.18.1 fails on some wide characters at the edge. Only the screen is lost.
+            self.breaks += 1;
             let (rows, cols) = self.parser.screen().size();
             self.parser = Parser::new(rows, cols, SCROLLBACK);
-            self.parser
-                .process(b"[the screen broke down and was emptied]\r\n");
+            let what: &[u8] = match self.breaks {
+                BREAKS_PLAIN => b"[the screen broke down again: only plain letters until the computer is restarted]\r\n",
+                BREAKS_OFF => b"[the screen is broken until the computer is restarted]\r\n",
+                _ => b"[the screen broke down and was emptied]\r\n",
+            };
+            self.parser.process(what);
         }
-        self.changes += 1;
     }
     /// Bytes of input a read may take now: a whole line, or anything if single keys are wanted.
     fn available(&self) -> Option<usize> {
@@ -232,11 +266,11 @@ impl Terminal {
         if self.mode & LINES != 0 && mode & LINES == 0 {
             // What was typed so far is no longer a line.
             let typed: String = self.line.drain(..).collect();
-            self.input.extend(typed.bytes());
+            self.feed(&typed);
             self.cursor = 0;
             for input in std::mem::take(&mut self.typed) {
                 let bytes = self.encode(input);
-                self.input.extend(bytes);
+                self.take_in(bytes);
             }
         }
         self.mode = mode & COOKED;
@@ -269,9 +303,13 @@ impl Terminal {
 
     /// Text a program reads as if typed, without editing or echo. False if too much is waiting.
     pub fn feed(&mut self, text: &str) -> bool {
-        let fits = self.input.len() + text.len() <= INPUT_BYTES;
+        self.take_in(text.as_bytes().to_vec())
+    }
+    /// Adds input for programs to read, unless too much is waiting already.
+    fn take_in(&mut self, bytes: Vec<u8>) -> bool {
+        let fits = self.input.len() + bytes.len() <= INPUT_BYTES;
         if fits {
-            self.input.extend(text.bytes());
+            self.input.extend(bytes);
         }
         fits
     }
@@ -334,9 +372,7 @@ impl Terminal {
         }
         if self.mode & LINES == 0 {
             let bytes = self.encode(input);
-            if self.input.len() + bytes.len() <= INPUT_BYTES {
-                self.input.extend(bytes);
-            }
+            self.take_in(bytes);
         } else {
             self.enqueue(input);
             self.type_on();
@@ -799,6 +835,40 @@ mod tests {
             alt: false,
         });
     }
+    /// What a program can make fail it can make fail for ever, and each time is written to the server's log.
+    #[test]
+    fn a_screen_only_breaks_down_a_few_times() {
+        let breaking = "\x1b[24;80H\u{2764}\u{fe0f}\x1b[23;80Hx".as_bytes();
+        let mut t = Terminal::new();
+        t.show(breaking);
+        assert_eq!(t.breaks, 1, "vt100 no longer fails on this: try without the detour");
+        let mut t = Terminal::new();
+        for _ in 0..20 {
+            t.write(&breaking.repeat(100));
+            assert!(t.write(b"x") == 0 || t.breaks == BREAKS_PLAIN, "it waits until the screen was seen");
+            t.unseen = 0;
+        }
+        assert_eq!(t.breaks, BREAKS_PLAIN);
+        t.show("\x1b[2J\x1b[Hstill h\u{e9}re \u{2764}".as_bytes());
+        assert_eq!(text(&t), ["still h?re ?"]);
+        assert_eq!(ascii(&"\u{2764}a".as_bytes()[1..]), b"a");
+    }
+
+    #[test]
+    fn what_waits_to_be_read_has_a_limit_however_it_came() {
+        let mut t = Terminal::new();
+        let paste = "a line of text\n".repeat(1000);
+        for _ in 0..50 {
+            t.set_mode(COOKED, 1);
+            for _ in 0..4 {
+                t.handle(Input::Paste(paste.clone()));
+            }
+            t.set_mode(0, 1);
+            assert!(t.input.len() <= INPUT_BYTES, "{}", t.input.len());
+        }
+        assert!(!take(&mut t).is_empty());
+    }
+
     fn typed(t: &mut Terminal, text: &str) {
         t.handle(Input::Text(text.into()));
     }

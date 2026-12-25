@@ -13,6 +13,8 @@ const LEVEL: u8 = 4;
 const PAGE: usize = 8;
 /// How much of a disk's name is shown. The start of a name is enough to pick it.
 const SHOWN: usize = 12;
+/// Stands for all empty ones where an ID is expected. No ID begins like that.
+const EMPTY: &str = "empty";
 /// Characters of file names shown for each.
 const NAMES: usize = 60;
 
@@ -114,8 +116,13 @@ fn list(world: &World, disks: &[(VolumeId, Place)], page: usize) -> String {
             Err(_) => lost.push((id, place, None)),
         }
     }
+    let empty = empty_ones(world, disks).count();
+    let mut note = String::new();
+    if empty > 0 {
+        note = format!("\n{empty} empty, not listed: /recover delete {EMPTY}");
+    }
     if lost.is_empty() {
-        return "No lost disks".into();
+        return "No lost disks".to_owned() + &note;
     }
     lost.sort_by_key(|(.., saved)| Reverse(*saved));
     let pages = lost.len().div_ceil(PAGE);
@@ -125,7 +132,39 @@ fn list(world: &World, disks: &[(VolumeId, Place)], page: usize) -> String {
         text += "\n";
         text += &describe(world, id, place, saved);
     }
-    text + "\nGet one with /recover <id>, or delete it with /recover delete <id>"
+    text + "\nGet one with /recover <id>, or delete it with /recover delete <id>" + &note
+}
+/// Disks without a computer that hold nothing. Those of places that are not loaded may be in use.
+fn empty_ones<'a>(world: &'a World, disks: &'a [(VolumeId, Place)]) -> impl Iterator<Item = (VolumeId, Option<OwnerKey>)> + 'a {
+    disks.iter().filter_map(|&(id, place)| {
+        let at = match place {
+            Place::InUse(_) | Place::Unloaded(_) => return None,
+            Place::Vanished(at) => Some(at),
+            Place::Item => None,
+        };
+        let kept = world.store.access(id).is_ok_and(|access| access.locked);
+        (!kept && world.store.glance(id).is_ok_and(|(_, holds)| !holds)).then_some((id, at))
+    })
+}
+/// Delete all of them.
+fn delete_empty(world: &mut World, disks: &[(VolumeId, Place)], confirm: bool) -> Result<String, String> {
+    let empty: Vec<_> = empty_ones(world, disks).collect();
+    let count = empty.len();
+    if count == 0 {
+        return Err("No empty disks without a computer".into());
+    }
+    if !confirm {
+        return Ok(format!(
+            "{count} empty without a computer. An item that carries one will start with a new one.\n\
+             To delete them for good: /recover delete {EMPTY} confirm"
+        ));
+    }
+    for (id, at) in empty {
+        world.power_off(id);
+        world.store.delete(id, at).map_err(|e| e.to_string())?;
+    }
+    log::info!("[computer] deleted {count} empty disks");
+    Ok(format!("Deleted {count} empty"))
 }
 fn describe(world: &World, id: VolumeId, place: Place, saved: Option<SystemTime>) -> String {
     let short = short(id);
@@ -229,6 +268,10 @@ fn give(
 }
 /// Delete a lost disk for good. Without `confirm` it only says what would go.
 fn delete(host: &dyn ServerHost, name: &str, confirm: bool) -> Result<String, String> {
+    if name == EMPTY {
+        let disks = survey(host)?;
+        return with_world(|w| delete_empty(w, &disks, confirm));
+    }
     let (id, place) = find(&survey(host)?, name)?;
     let at = match place {
         Place::InUse(at) => return Err(in_use_at(at)),
@@ -246,7 +289,7 @@ fn delete(host: &dyn ServerHost, name: &str, confirm: bool) -> Result<String, St
             let saved = w.store.glance(id).ok().map(|(saved, _)| saved);
             let what = describe(w, id, place, saved);
             let item = match place {
-                Place::Item => "\nIf an item with it still exists, that item loses its disk.",
+                Place::Item => "\nIf an item with it still exists, that item starts with an empty one.",
                 _ => "",
             };
             let short = short(id);
@@ -275,7 +318,7 @@ mod tests {
     fn lost_disks_are_listed() {
         let tmp = tempfile::tempdir().unwrap();
         let world = new_world(tmp.path());
-        let store = &world.store;
+        let store = world.store.clone();
         let mut disks = Vec::new();
         for x in 0..12 {
             let at = overworld([x, 0, 0]);
@@ -295,7 +338,9 @@ mod tests {
             first.starts_with("Lost disks: 10 (page 1 of 2)\n"),
             "{first}"
         );
-        assert_eq!(first.lines().count(), PAGE + 2);
+        // The header, the disks, what to do, and a note on the empty one.
+        assert_eq!(first.lines().count(), PAGE + 3);
+        assert!(first.ends_with("\n1 empty, not listed: /recover delete empty"), "{first}");
         let all = first + &list(&world, &disks, 99);
         let want = "1 file, just now, computer gone from 2 0 0 in overworld: note2\n";
         assert!(all.contains(want), "{all}");
@@ -303,8 +348,16 @@ mod tests {
             !all.contains("note1\n") && !all.contains(" 0 0 0 "),
             "{all}"
         );
-        assert_eq!(list(&world, &disks[..2], 1), "No lost disks");
+        assert_eq!(list(&world, &disks[1..2], 1), "No lost disks");
         assert_eq!(find(&disks, &short(disks[3].0)), Ok(disks[3]));
         assert!(find(&disks, "").is_err() && find(&disks, "xyz").is_err());
+
+        let mut world = world;
+        let known = world.store.owners().unwrap().len();
+        assert!(delete_empty(&mut world, &disks, false).unwrap().starts_with("1 empty"));
+        assert_eq!(world.store.owners().unwrap().len(), known);
+        assert_eq!(delete_empty(&mut world, &disks, true), Ok("Deleted 1 empty".into()));
+        assert_eq!(world.store.owners().unwrap().len(), known - 1);
+        assert!(delete_empty(&mut world, &disks[1..], true).is_err());
     }
 }

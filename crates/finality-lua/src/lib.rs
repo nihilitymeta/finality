@@ -308,6 +308,29 @@ fn tell(host: &mut dyn ServerHost, player: u128, text: String) {
 }
 
 /// Tell scripts that a player uses a computer, or that its screen changed. Filtered by block.
+/// Shows players what their computers' screens show now, and ends the use of those they left.
+fn update_computers(host: &mut dyn ServerHost, rt: &Mutex<LuauRuntime>, levels: &[mod_api::LevelRef]) {
+    let windows = {
+        let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+        let b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
+        if b.registry.computers.is_empty() {
+            return;
+        }
+        let windows = b.registry.computers.values().map(|c| &c.window);
+        let viewers = windows.map(|w| (w, b.ui.viewers(w)));
+        let pairs = viewers.flat_map(|(w, v)| v.into_iter().map(move |(uuid, _)| (uuid, w.clone())));
+        pairs.collect()
+    };
+    let players: Vec<_> = levels.iter().flat_map(|level| world_api::collect_players(host, *level)).collect();
+    for (uuid, block, update) in computer::poll(&players, &windows) {
+        let (event, screen) = match update {
+            computer::Update::Screen(screen) => ("computer_screen", screen),
+            computer::Update::Close => ("computer_close", serde_json::Value::Null),
+        };
+        computer_event(host, event, &uuid, &block, &screen);
+    }
+}
+
 fn computer_event(host: &mut dyn ServerHost, event: &str, uuid: &str, block: &str, screen: &serde_json::Value) {
     let (Ok(rt), Ok(id)) = (runtime(), uuid::Uuid::parse_str(uuid)) else {
         return;
@@ -409,12 +432,13 @@ impl Hooks for FinalityLua {
         let Ok(rt) = runtime() else {
             return;
         };
-        // Also under `/tick freeze`: windows go on working in a frozen world.
+        // Also under `/tick freeze`: windows and computers go on working in a frozen world.
         ui_net::next_tick(host, &rt);
+        let levels = host.levels().list_levels();
+        update_computers(host, &rt, &levels);
         if !world_running {
             return;
         }
-        let levels = host.levels().list_levels();
         let live_game_time = levels
             .first()
             .and_then(|lvl| lvl.game_time(host))
@@ -435,18 +459,6 @@ impl Hooks for FinalityLua {
             let entities = ticked.map(|(_, entities)| std::mem::take(entities)).unwrap_or_default();
             populations.push((*level, local, entities));
         }
-        let updates = {
-            let windows = {
-                let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
-                let b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
-                let windows = b.registry.computers.values().map(|c| &c.window);
-                let viewers = windows.map(|w| (w, b.ui.viewers(w)));
-                let pairs = viewers.flat_map(|(w, v)| v.into_iter().map(move |(uuid, _)| (uuid, w.clone())));
-                pairs.collect()
-            };
-            computer::poll(&players, &windows)
-        };
-
         let mut commands_changed = false;
         let actions = {
             let mut rt = rt.lock().unwrap_or_else(|e| e.into_inner());
@@ -485,13 +497,6 @@ impl Hooks for FinalityLua {
         }
         flush_actions(host, actions);
         flush_dirty_states(host, &rt);
-        for (uuid, block, update) in updates {
-            let (event, screen) = match update {
-                computer::Update::Screen(screen) => ("computer_screen", screen),
-                computer::Update::Close => ("computer_close", serde_json::Value::Null),
-            };
-            computer_event(host, event, &uuid, &block, &screen);
-        }
         ui_net::flush(host, &rt);
     }
 
