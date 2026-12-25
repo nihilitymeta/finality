@@ -1,5 +1,6 @@
 //! Embeds the programs of `.local/computer/out`, made by `build-programs.sh`. Without a complete
 //! set the crate still builds, and computers say that their programs are missing.
+use sha2::{Digest, Sha256};
 use std::{env, fs, path::PathBuf};
 const FILES: [&str; 6] = [
     "dash.wasm",
@@ -18,9 +19,23 @@ fn main() {
     println!("cargo::rerun-if-changed={}", manifest.display());
     let listed = fs::read_to_string(&manifest).unwrap_or_default();
     println!("cargo::rerun-if-env-changed=FINALITY_REQUIRE_PROGRAMS");
+    // As `sha256sum` writes it.
+    let intact = |name: &str, data: &[u8]| {
+        let hash: String = Sha256::digest(data)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        listed.lines().any(|l| l == format!("{hash}  {name}"))
+    };
     let read = |name: &&str| {
-        let listed = listed.lines().any(|l| l.ends_with(&format!("  {name}")));
-        fs::read(from.join(name)).ok().filter(|_| listed)
+        let path = from.join(name);
+        println!("cargo::rerun-if-changed={}", path.display());
+        let data = fs::read(path).ok()?;
+        let intact = intact(name, &data);
+        if !intact {
+            println!("cargo::warning={name} is not the one the manifest lists");
+        }
+        intact.then_some(data)
     };
     let files: Option<Vec<_>> = FILES.iter().map(read).collect();
     if files.is_none() {

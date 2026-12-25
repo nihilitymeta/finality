@@ -32,8 +32,11 @@ impl Session {
         let (start, mut out) = (Instant::now(), String::new());
         while start.elapsed() < LONG {
             let turn = self.0.run(Duration::from_millis(5));
-            out += &self.0.output();
+            let new = self.0.output();
+            out += &new;
             match turn {
+                // Taking the output lets programs go on that waited for the screen.
+                Turn::Idle(_) if !new.is_empty() => {}
                 Turn::Idle(None) => return out,
                 Turn::Idle(Some(ms)) => std::thread::sleep(Duration::from_millis(ms.min(20))),
                 Turn::Busy => {}

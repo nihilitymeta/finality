@@ -1,7 +1,7 @@
 # Computer
 
 A block that is a [small Unix-like computer](../../docs/computers.md) with a shell, common tools, Vim and Luau. The
-mod brings the block (a copy of oak planks; its item has no model) and the window in `scripts/init.luau`. Everything
+mod brings the block, which faces whoever places it, its look, and the window in `scripts/init.luau`. Everything
 else is the engine's `horizon.computer`.
 
 1. Run `crates/finality-computer/build-programs.sh` once, then build `horizon-game`.

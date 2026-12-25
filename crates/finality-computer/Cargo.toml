@@ -16,5 +16,8 @@ vt100 = { version = "0.18", default-features = false }
 # Same major version and backend as horizon-mod-wasm.
 wasmtime = { version = "50", default-features = false, features = ["anyhow", "async", "cranelift", "runtime", "std", "parallel-compilation"] }
 
+[build-dependencies]
+sha2 = "0.10"
+
 [lints]
 workspace = true

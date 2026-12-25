@@ -1,0 +1,8 @@
+{
+  "parent": "minecraft:block/orientable",
+  "textures": {
+    "front": "finality_example_computer:block/computer_front",
+    "side": "finality_example_computer:block/computer_side",
+    "top": "finality_example_computer:block/computer_top"
+  }
+}

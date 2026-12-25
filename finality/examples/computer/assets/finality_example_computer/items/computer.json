@@ -1,0 +1,6 @@
+{
+  "model": {
+    "type": "minecraft:model",
+    "model": "finality_example_computer:block/computer"
+  }
+}
