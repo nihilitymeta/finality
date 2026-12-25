@@ -55,7 +55,6 @@ fn build_for_features(
         dedicated_selection(&mut d);
     }
     apply_vanilla_order(&mut d);
-    register_finality_inspect(&mut d, 0);
     d
 }
 /// Commands(CommandSelection.DEDICATED) where it differs from INTEGRATED:
@@ -702,7 +701,6 @@ pub(crate) fn session_tree(
         supervised_commands(&mut tree, 0);
     }
     // Game-session tooling, not part of vanilla's reference/parity dispatcher.
-    register_finality_inspect(&mut tree, 0);
     let profile = tree.literal(0, "modprofile");
     tree.requires(profile, MODPROFILE_PERMISSION.0);
     for (name, id) in MODPROFILE_ACTIONS {

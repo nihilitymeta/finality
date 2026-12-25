@@ -82,6 +82,17 @@ pub struct UiFrameActions {
     pub panel_actions: Vec<PanelAction>,
 }
 
+/// What the game shows behind the windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Behind {
+    /// The world: an attached mouse belongs to the windows, wherever it is, and not to the camera.
+    World,
+    /// A screen of the game, with buttons of its own: the mouse is the windows' only over one of them.
+    Screen,
+    /// The title screen, where the windows are not drawn.
+    Title,
+}
+
 /// Result of routing a `winit` `WindowEvent` through `FinalityUi`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EventOutcome {
@@ -154,6 +165,14 @@ pub struct FinalityUi {
     pass_actions: Vec<PanelAction>,
 }
 
+fn mouse_is_ours(behind: Behind, over_window: bool) -> bool {
+    match behind {
+        Behind::World => true,
+        Behind::Screen => over_window,
+        Behind::Title => false,
+    }
+}
+
 fn window_closed(had: &mut bool, has: bool) -> bool {
     std::mem::replace(had, has) && !has
 }
@@ -164,6 +183,8 @@ impl FinalityUi {
         let mut visuals = egui::Visuals::dark();
         visuals.text_cursor.stroke = egui::Stroke::new(2.0, egui::Color32::WHITE);
         ctx.set_visuals(visuals);
+        // Ctrl and + or - are keys like others to a terminal.
+        ctx.options_mut(|options| options.zoom_with_keyboard = false);
         let winit_state = EguiWinitState::new(
             ctx.clone(),
             ViewportId::ROOT,
@@ -252,8 +273,8 @@ impl FinalityUi {
         std::mem::take(&mut self.pending_actions)
     }
 
-    pub fn handle_window_event(&mut self, window: &Window, event: &WindowEvent) -> EventOutcome {
-        if !self.has_any_open() || !self.mouse_attached {
+    pub fn handle_window_event(&mut self, window: &Window, event: &WindowEvent, behind: Behind) -> EventOutcome {
+        if !self.has_any_open() || !self.mouse_attached || behind == Behind::Title {
             return EventOutcome {
                 consumed: self.held.route(event, false),
                 mouse_attached: false,
@@ -262,11 +283,12 @@ impl FinalityUi {
         let resp = self.winit_state.on_window_event(window, event);
         let wants_pointer = self.ctx.egui_wants_pointer_input();
         let wants_kb = self.ctx.egui_wants_keyboard_input();
-        let consumed = resp.consumed
-            || match event {
+        let consumed = match event {
+                WindowEvent::CursorMoved { .. } if behind == Behind::Screen => false, // the screen follows it too
                 WindowEvent::MouseInput { .. }
                 | WindowEvent::MouseWheel { .. }
-                | WindowEvent::CursorMoved { .. } => true, // while attached, mouse drives UI not camera
+                | WindowEvent::CursorMoved { .. } => mouse_is_ours(behind, wants_pointer),
+                _ if resp.consumed => true,
                 WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_) => wants_kb,
                 _ => wants_pointer && resp.consumed,
             };
@@ -311,8 +333,6 @@ impl FinalityUi {
         if self.mouse_attached {
             raw_input.focused = true;
         }
-        let pixels_per_point = raw_input.viewport().native_pixels_per_point.unwrap_or_else(|| window.scale_factor() as f32);
-
         let ctx = self.ctx.clone();
         let mut full_output = ctx.run_ui(raw_input, |ui| {
             self.build_ui(ui);
@@ -322,9 +342,8 @@ impl FinalityUi {
         self.winit_state
             .handle_platform_output(window, full_output.platform_output);
 
-        let clipped = self
-            .ctx
-            .tessellate(full_output.shapes, full_output.pixels_per_point);
+        let pixels_per_point = full_output.pixels_per_point;
+        let clipped = self.ctx.tessellate(full_output.shapes, pixels_per_point);
 
         if let Some(painter) = &mut self.painter {
             painter.apply_textures(device, queue, &full_output.textures_delta);
@@ -486,6 +505,13 @@ mod tests {
         // A release that never came leaves the next press alone.
         assert!(held.input(walk, Pressed, true));
         assert!(!held.input(walk, Pressed, false) && !held.input(walk, Released, false));
+    }
+
+    #[test]
+    fn a_screen_of_the_game_can_be_clicked_beside_a_window() {
+        assert!(mouse_is_ours(Behind::World, false), "a click beside a window must not hit the world");
+        assert!(mouse_is_ours(Behind::Screen, true) && !mouse_is_ours(Behind::Screen, false));
+        assert!(!mouse_is_ours(Behind::Title, true));
     }
 
     #[test]

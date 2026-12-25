@@ -475,6 +475,10 @@ impl Game<'_> {
                 || screen_keeps_pointer(self.screen, self.native_screen_pointer.grab),
         }
     }
+    /// Finality: whether a screen, dialog or prompt of the game takes the pointer.
+    pub(super) fn screen_has_pointer(&self) -> bool {
+        self.grab_guards(true).keeps_pointer
+    }
     /// Whether `capture(true)` would be refused from the state this game is
     /// in now: windowless fixtures cannot grab, so their `captured` alone
     /// cannot tell a screen guard from no window.

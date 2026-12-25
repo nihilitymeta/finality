@@ -41,7 +41,7 @@ Keep this table up to date whenever a Finality change edits a file outside `crat
 | `crates/horizon-client-input/src/keybinds.rs` | Adds `key.finality.ui_focus` to `HORIZON_MAPPINGS` and updates the 2 fallback-count tests |
 | `crates/horizon-client-render/src/extras.rs` | Persists `finalityUiFocusKey` in `horizon-extras.txt` |
 | `crates/horizon-client-render/src/settings.rs` | Loads/keeps/saves `key.finality.ui_focus` alongside `key.fullbright` |
-| `crates/horizon-client-render/src/gfx.rs` | Adds `Renderer::render_with_overlay` and invokes the optional overlay callback on the final non-sRGB view before present |
+| `crates/horizon-client-render/src/gfx.rs` | `Renderer::finality_overlay`, drawn on the HUD's target before present |
 | `crates/horizon-client/Cargo.toml` | Adds `finality-ui` dependency and `finality-nav` for bounded cover rays; `finality-lua` is a test dependency |
 | `crates/horizon-client/src/game/modding/native_goal_ticks/finality_navigation_tests.rs` | Integrated server tests of Luau goals selecting native paths and escaping to bounded cover, plus open/wall/gate/glass/unknown raycasts |
 | `crates/horizon-client/src/game/modding/native_goal_ticks/finality_navigation_bench.rs` | Opt-in group navigation and 100/500-mob cover-query benchmarks in the integrated server fixture |
@@ -50,12 +50,12 @@ Keep this table up to date whenever a Finality change edits a file outside `crat
 | `crates/horizon-client/src/game/modding/native_goal_ticks/finality_social_tests.rs` | Integrated server tests and timing of 100 Luau goals with populated social snapshots and line-of-sight rays |
 | `crates/horizon-client/assets/horizon/lang/en_us.json` | Adds translation string for `key.finality.ui_focus` |
 | `crates/horizon-client/src/lib.rs` | Exposes `request_inspect_entity`, `push_panel_op_json`, `set_panel_action_handler`, `set_ui_asset_loader`, and `emit_panel_action_json` forwarding into `finality-ui` |
-| `crates/horizon-client/src/game.rs` | Adds `finality_ui` field, window-event intercept, and `render_with_overlay` call |
+| `crates/horizon-client/src/game.rs` | Adds `finality_ui` field, window-event intercept, and gives the renderer the overlay |
 | `crates/horizon-client/src/game/interface/chat.rs` | Dispatches client-side `/inspect` command |
 | `crates/horizon-client/src/game/interface/player_hooks.rs` | Registers `key.finality.ui_focus` (default `F8`, category `misc`) via `horizon_hooks::actions::register` |
-| `crates/horizon-client/src/game/interface/pointer_capture.rs` | Refuses `capture(true)` while a Finality panel holds mouse focus and adds `capture_no_warp(bool)` |
+| `crates/horizon-client/src/game/interface/pointer_capture.rs` | Refuses `capture(true)` while a Finality panel holds mouse focus and adds `capture_no_warp(bool)` and `screen_has_pointer()` |
 | `crates/horizon-client/src/game/network/remote/apply_packet.rs` | Registers `/inspect` into `remote.chat_tree` so chat highlights it valid in multiplayer/integrated sessions |
-| `crates/horizon-command/src/vanilla.rs` | Adds `register_finality_inspect` into `build_for_features`, `session_tree`, and `is_session_tool` |
+| `crates/horizon-command/src/vanilla.rs` | Adds `register_finality_inspect` for the client's chat (servers do not have the command) and names it in `is_session_tool` |
 | `crates/horizon-client/src/game/interface/finality_ui.rs` | Finality-owned `Game` glue for `/inspect`, NBT reads/authoritative `data modify` edits, crosshair lookup, panel op/action sync, and cursor focus toggling |
 | `crates/horizon-client/src/game/administration/commands/mod.rs` | Widens `mod data;` visibility to `pub(in crate::game) mod data;` for `DataRef` reuse |
 | `crates/horizon-client/src/mod_content.rs` | Uses `t.backing_template()` when building `entity_types_json` |

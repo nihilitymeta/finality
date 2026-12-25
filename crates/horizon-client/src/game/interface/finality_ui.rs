@@ -5,7 +5,7 @@
 
 use super::{Game, Screen};
 use crate::game::commands::{Target, data::DataRef};
-use finality_ui::{FinalityUi, InspectTarget, NbtEdit, UiRequest};
+use finality_ui::{Behind, FinalityUi, InspectTarget, NbtEdit, UiRequest};
 use horizon_client::{nbt_path::NbtPath, text::Text};
 use horizon_core::nbt::parse_snbt;
 use winit::event::{ElementState, WindowEvent};
@@ -92,10 +92,16 @@ impl Game<'_> {
             return true;
         }
 
+        let keeps_pointer = self.finality_ui.is_some() && self.screen_has_pointer();
         let (Some(ui), Some(window)) = (self.finality_ui.as_mut(), self.window.as_ref()) else {
             return false;
         };
-        let outcome = ui.handle_window_event(window, event);
+        let behind = match (self.title.is_some(), keeps_pointer) {
+            (true, _) => Behind::Title,
+            (false, true) => Behind::Screen,
+            (false, false) => Behind::World,
+        };
+        let outcome = ui.handle_window_event(window, event, behind);
         outcome.consumed
     }
 
@@ -311,6 +317,12 @@ impl Game<'_> {
             }
         }
 
+        // The inspector looks into a world, and is not drawn without one.
+        if self.title.is_some()
+            && let Some(ui) = self.finality_ui.as_mut().filter(|ui| ui.open)
+        {
+            ui.close();
+        }
         if self.finality_ui.as_mut().is_some_and(FinalityUi::last_window_closed) && self.screen == Screen::Playing {
             self.capture_no_warp(true);
         }
@@ -359,7 +371,13 @@ impl Game<'_> {
                     } else {
                         format!("/{cmd}")
                     };
-                    self.handle_chat_input(&normalized);
+                    // The server chose this command, the player only the button. In someone else's world the game asks
+                    // before one that needs permissions, as for a clicked line of chat.
+                    if self.remote.is_none() || self.has_singleplayer_server() || normalized.starts_with("/inspect") {
+                        self.handle_chat_input(&normalized);
+                    } else {
+                        self.send_unattended_command(&normalized);
+                    }
                 }
                 if let Ok(json) = serde_json::to_string(&pa) {
                     crate::emit_panel_action_json(&json);

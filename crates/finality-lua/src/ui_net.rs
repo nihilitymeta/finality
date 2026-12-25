@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex};
 
 /// Largest compressed message to a client; well inside a packet frame.
 const MAX_OPS_BYTES: usize = 1 << 20;
-/// Largest message a client unpacks.
-const MAX_OPS_JSON: u64 = 64 << 20;
+/// Largest message a client unpacks. Text packs a thousandfold, so this bounds what a server can make a client hold.
+const MAX_OPS_JSON: u64 = 8 << 20;
 /// Largest message from a client; a client sends more in several.
 const MAX_ACTIONS_BYTES: usize = 64 << 10;
 /// UI events a client keeps while it can't send.
@@ -32,11 +32,13 @@ pub(crate) fn register(r: &mut dyn Registrar) {
         .play_bidirectional(channel(), Arc::new(FromClient), Some(Arc::new(FromServer)));
 }
 
+/// Packs `ops` into one message, or None if a client would not take it.
 fn pack(ops: &[Value]) -> Option<Vec<u8>> {
     let mut out = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
     serde_json::to_writer(&mut out, ops).ok()?;
     out.flush().ok()?;
-    out.finish().ok()
+    let fits = out.total_in() <= MAX_OPS_JSON;
+    out.finish().ok().filter(|bytes| fits && bytes.len() <= MAX_OPS_BYTES)
 }
 
 fn unpack(bytes: &[u8]) -> Result<Vec<Value>, String> {
@@ -53,7 +55,7 @@ fn unpack(bytes: &[u8]) -> Result<Vec<Value>, String> {
 /// out with a warning.
 fn messages(ops: &[Value]) -> Vec<Vec<u8>> {
     match pack(ops) {
-        Some(bytes) if bytes.len() <= MAX_OPS_BYTES => vec![bytes],
+        Some(bytes) => vec![bytes],
         _ if ops.len() > 1 => {
             let (a, b) = ops.split_at(ops.len() / 2);
             let mut out = messages(a);
@@ -262,6 +264,12 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn flate2_of(text: &str) -> Vec<u8> {
+        let mut out = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+        serde_json::to_writer(&mut out, text).unwrap();
+        out.finish().unwrap()
+    }
+
     #[test]
     fn operations_survive_the_trip_in_messages_that_fit() {
         let ops: Vec<Value> = (0..6u64)
@@ -282,6 +290,13 @@ mod tests {
         let received: Vec<Value> = sent.iter().flat_map(|m| unpack(m).unwrap()).collect();
         assert_eq!(received, ops);
         assert!(unpack(b"not deflate").is_err());
+        // Well packed text is split by what it unpacks to.
+        let ops: Vec<Value> = (0..5).map(|n| json!({ "id": n.to_string(), "text": "a".repeat(3 << 20) })).collect();
+        let sent = messages(&ops);
+        assert!(sent.len() > 1 && sent[0].len() < 100_000);
+        assert_eq!(sent.iter().flat_map(|m| unpack(m).unwrap()).collect::<Vec<Value>>(), ops);
+        let huge = flate2_of(&"a".repeat(9 << 20));
+        assert!(huge.len() < 100_000 && unpack(&huge).unwrap_err() == "too large");
     }
 
     #[test]
