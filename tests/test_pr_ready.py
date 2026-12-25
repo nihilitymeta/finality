@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import shlex
+import socket
 import subprocess
 import sys
 import tempfile
@@ -253,6 +254,21 @@ class PrReadyTests(unittest.TestCase):
                          ["cargo", "test", "--manifest-path", "a/Cargo.toml", "--locked"])
         self.assertEqual(popen.call_args.kwargs["env"]["CARGO_BUILD_JOBS"], "4")
         self.assertEqual(step.status, "pass")
+
+    def test_windows_cargo_tests_default_to_the_fixture_stack_size(self):
+        probe = "import os; print(os.getenv('RUST_MIN_STACK'), os.getenv('HORIZON_TEST_RESOURCES'))"
+        for supplied, expected in ((None, "16777216"), ("33554432", "33554432")):
+            with self.subTest(supplied=supplied):
+                env = os.environ.copy()
+                env["HORIZON_TEST_RESOURCES"] = "prepared"
+                env.pop("RUST_MIN_STACK", None)
+                if supplied is not None:
+                    env["RUST_MIN_STACK"] = supplied
+                step = pr_ready.Step("tests: horizon-client", shlex.join([sys.executable, "-c", probe]))
+                pr_ready.run_windows([step], verbose=False, environment=env)
+                self.assertEqual(step.status, "pass", step.output)
+                self.assertEqual(step.output.strip(), expected + " prepared")
+                self.assertEqual(env.get("RUST_MIN_STACK"), supplied)
 
     def test_paths_map_to_the_crates_that_own_them(self):
         self.assertEqual(pr_ready.touched_crates({"crates/horizon-core/src/jmath.rs", "crates/horizon-client/build.rs",
@@ -652,6 +668,23 @@ class PrReadyTests(unittest.TestCase):
         self.assertEqual(libraries, {"core"})
         self.assertEqual(pr_ready.dependent_crates(["core"], dependencies), ["build", "core", "dev", "optional"])
 
+    def test_cargo_metadata_is_read_as_utf8_whatever_the_code_page(self):
+        # Cargo prints UTF-8; without an encoding, Windows decodes it with the code page (cp1251 here).
+        root = pr_ready.ROOT / "Проекты"
+        metadata = {"workspace_members": ["core"], "target_directory": str(root / "target"), "packages": [
+            {"id": "core", "name": "core", "manifest_path": str(root / "crates/core/Cargo.toml"),
+             "targets": [{"kind": ["lib"]}], "dependencies": []}]}
+
+        def run(command, **kwargs):
+            out = json.dumps(metadata, ensure_ascii=False).encode("utf-8")
+            return mock.Mock(stdout=out.decode(kwargs.get("encoding") or "cp1251"))
+
+        with mock.patch.object(pr_ready, "ROOT", root), mock.patch.object(pr_ready.subprocess, "run", side_effect=run):
+            with self.subTest("packages"):
+                self.assertEqual(pr_ready.packages(), ({"core": "crates/core"}, {"core"}, {"core": set()}))
+            with self.subTest("timings"), mock.patch.object(pr_ready, "timings_workspace", return_value=""):
+                self.assertEqual(pr_ready.timings_target_dir(None, {}), root / "target")
+
     def test_scope_warns_on_size_and_mixed_areas(self):
         self.assertEqual(pr_ready.scope_warnings({"crates/horizon-client/src/game.rs", "tools/test_food_parity.py",
                                                   "mods/horizon/src/test/java/dev/horizonlab/parity/X.java",
@@ -663,13 +696,16 @@ class PrReadyTests(unittest.TestCase):
         self.assertIn("3200 lines of code: over 3000", warnings[0])
         self.assertEqual(warnings[1], "mixes CI, game, launcher")
 
-    def test_documentation_and_tests_are_not_counted_in_the_size(self):
+    def test_documentation_tests_and_translations_are_not_counted_in_the_size(self):
         self.assertTrue(pr_ready.reviewed("tools/pr_ready.py"))
         self.assertTrue(pr_ready.reviewed("crates/horizon-client/src/game.rs"))
         self.assertFalse(pr_ready.reviewed("CONTRIBUTING.md"))
         self.assertFalse(pr_ready.reviewed("tests/test_pr_ready.py"))
         self.assertFalse(pr_ready.reviewed("tools/test_food_parity.py"))
         self.assertFalse(pr_ready.reviewed("crates/horizon-core/tests/jmath.rs"))
+        self.assertFalse(pr_ready.reviewed("launcher/lang/zh.json"))
+        self.assertFalse(pr_ready.reviewed("crates/horizon-client/assets/horizon/lang/en_us.json"))
+        self.assertTrue(pr_ready.reviewed("crates/horizon-client-core/src/lang/plural.rs"))
 
     def size_skipped(self, before, after):
         """(moved, inline tests) for files given as {path: text} before and after, through a -U0 diff."""
@@ -892,7 +928,7 @@ class PrReadyTests(unittest.TestCase):
         cargo_started = threading.Event()
         runs = []
 
-        def run_script(group, host, verbose):
+        def run_script(group, host, verbose, python_processes=None):
             names = [step.name for step in group]
             if "Python tests" in names:
                 # Waits for cargo: running them first, alone, would time out here.
@@ -983,6 +1019,116 @@ class PrReadyTests(unittest.TestCase):
             self.assertIn("=== tests/test_alpha.py ===", verbose_stderr.getvalue())
             self.assertIn("Failed files: tests/test_gamma.py", verbose_stderr.getvalue())
 
+    def test_parallel_python_tests_interrupt_stops_the_tree_and_skips_queued_files(self):
+        for verbose in (False, True):
+            with self.subTest(verbose=verbose):
+                self.check_parallel_python_interrupt(verbose)
+
+    def test_interrupt_during_python_check_thread_start_stops_the_tests(self):
+        self.check_parallel_python_interrupt(verbose=False, interrupt_at="thread start")
+
+    def test_interrupt_during_python_process_registration_stops_the_tree(self):
+        self.check_parallel_python_interrupt(verbose=False, interrupt_at="process startup")
+
+    def test_interrupt_during_a_leading_local_check_stops_its_tree(self):
+        self.check_parallel_python_interrupt(verbose=False, interrupt_at="leading check")
+
+    def check_parallel_python_interrupt(self, verbose, interrupt_at="running test"):
+        with tempfile.TemporaryDirectory() as directory, socket.socket() as listener, contextlib.ExitStack() as cleanup:
+            root = Path(directory)
+            tests_dir = root / "tests"
+            tests_dir.mkdir()
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.settimeout(10)
+            finished = tests_dir / "child-finished"
+            queued = tests_dir / "queued-started"
+            # The descendant inherits stdout. Its connection synchronizes the interrupt, and the timeout
+            # lets the fixture finish and record a failure if the runner leaves the descendant alive.
+            child = (
+                "from pathlib import Path\n"
+                "import socket\n"
+                f"with socket.create_connection({listener.getsockname()!r}, timeout=10) as channel:\n"
+                "    try:\n"
+                "        channel.recv(1)\n"
+                "    finally:\n"
+                f"        Path({str(finished)!r}).touch()\n"
+            )
+            (tests_dir / "test_active.py").write_text(
+                "import subprocess, sys\n"
+                f"subprocess.run([sys.executable, '-c', {child!r}], check=True)\n", encoding="utf-8",
+            )
+            (tests_dir / "test_queued.py").write_text(
+                f"from pathlib import Path\nPath({str(queued)!r}).touch()\n", encoding="utf-8",
+            )
+
+            def interrupt():
+                connection, _ = listener.accept()
+                cleanup.enter_context(connection)
+                raise KeyboardInterrupt
+
+            checks = pr_ready.run_script
+            python_step = pr_ready.Step("Python tests", "python3 -m unittest discover -s tests", where="here")
+            host_step = pr_ready.Step("host check")
+            steps = [python_step, host_step]
+            leading = root / "leading-started"
+            if interrupt_at in {"thread start", "leading check"}:
+                command = root / "leading.py"
+                command.write_text(
+                    "from pathlib import Path\nimport runpy\n"
+                    f"Path({str(leading)!r}).touch()\n"
+                    f"runpy.run_path({str(tests_dir / 'test_active.py')!r})\n", encoding="utf-8",
+                )
+                steps.insert(0, pr_ready.Step("leading check", shlex.join([sys.executable, str(command)]), where="here"))
+
+            def interrupt_host(steps, *args):
+                if steps == [host_step]:
+                    interrupt()
+                return checks(steps, *args)
+
+            background_threads = []
+            registrations_during_stop = []
+            if interrupt_at == "thread start":
+                start = threading.Thread.start
+
+                def interrupt_thread_start(thread):
+                    start(thread)
+                    if threading.current_thread() is threading.main_thread():
+                        background_threads.append(thread)
+                        raise KeyboardInterrupt
+
+                cleanup.enter_context(mock.patch.object(threading.Thread, "start", interrupt_thread_start))
+            elif verbose:
+                cleanup.enter_context(mock.patch.object(pr_ready.concurrent.futures, "as_completed",
+                                                        side_effect=lambda _: interrupt()))
+            else:
+                cleanup.enter_context(mock.patch.object(pr_ready, "run_script", side_effect=interrupt_host))
+
+            if interrupt_at == "process startup":
+                processes = pr_ready.CheckProcesses()
+                popen = pr_ready.process_tree.popen
+
+                def wait_to_register(command, **options):
+                    process = popen(command, **options)
+                    if command[-1] == "test_active.py":
+                        registrations_during_stop.append(processes.stopping.wait(10))
+                    return process
+
+                cleanup.enter_context(mock.patch.object(pr_ready, "CheckProcesses", return_value=processes))
+                cleanup.enter_context(mock.patch.object(pr_ready.process_tree, "popen", side_effect=wait_to_register))
+
+            with mock.patch.object(pr_ready, "ROOT", root), mock.patch.object(pr_ready, "PYTHON_TEST_MAX_WORKERS", 1), \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(KeyboardInterrupt):
+                pr_ready.run_checks(steps, "local", verbose)
+
+            for thread in background_threads:
+                thread.join(12)
+                self.assertFalse(thread.is_alive())
+            if interrupt_at == "process startup":
+                self.assertEqual(registrations_during_stop, [True])
+            self.assertEqual(leading.exists(), interrupt_at == "leading check")
+            self.assertEqual([path.name for path in (finished, queued) if path.exists()], [])
+
     def test_serial_python_tests_flag_uses_single_process_discovery(self):
         with mock.patch.object(pr_ready, "affected_here", return_value=[]):
             parallel_steps = pr_ready.plan(args(), "origin/main", {"README.md"}, PACKAGES, LIBRARIES, DEPENDENCIES)
@@ -995,7 +1141,7 @@ class PrReadyTests(unittest.TestCase):
 
         parallel_calls = []
         with mock.patch.object(pr_ready, "run_python_tests",
-                               side_effect=lambda step, verbose, env=None: parallel_calls.append(step.name)):
+                               side_effect=lambda step, *args, **kwargs: parallel_calls.append(step.name)):
             pr_ready.run_script([parallel_step], "local", verbose=False)
         self.assertEqual(parallel_calls, ["Python tests"])
 
@@ -1099,21 +1245,28 @@ class PrReadyTests(unittest.TestCase):
             # A stale report from an earlier run must not be summarised as this step's.
             (report_dir / "cargo-timing.html").write_text("const UNIT_DATA = [];\n")
             html = f"<script>\nconst UNIT_DATA = {json.dumps(units)};\n</script>\n"
+            stale = f"const UNIT_DATA = {json.dumps([{**units[0], 'duration': 17.0}])};\n"
+            other_reports = [report_dir / f"cargo-timing-tests-{crate}.html"
+                             for crate in ("horizon-game-discovery", "horizon-gameplay")]
+            for other in other_reports:
+                other.write_text(stale)
             cargo = Path(fake_bin / "cargo")
             cargo.write_text("#!/bin/sh\n"
                              "mkdir -p \"$CARGO_TARGET_DIR/cargo-timings\"\n"
                              f"printf '%s' {shlex.quote(html)} > \"$CARGO_TARGET_DIR/cargo-timings/cargo-timing.html\"\n"
                              "echo built\n")
             cargo.chmod(0o755)
-            step = pr_ready.Step("tests: horizon-core", "cargo test --timings --locked")
-            step.timings, step.timings_slug = True, "tests-horizon-core"
+            step = pr_ready.Step("tests: horizon-game", "cargo test --timings --locked")
+            step.timings, step.timings_slug = True, "tests-horizon-game"
             env = {"PATH": str(fake_bin) + os.pathsep + os.environ["PATH"], "CARGO_TARGET_DIR": str(target)}
             with patched_environment(env), contextlib.redirect_stderr(io.StringIO()):
                 pr_ready.run_script([step], "local", verbose=False)
             self.assertEqual(step.status, "pass")
             self.assertEqual(step.timings_lines[0], "units=2 wall=9.0s summed=10.0s")
             self.assertIn("slow lib (build)", step.timings_lines[1])
-            self.assertTrue((report_dir / "cargo-timing-tests-horizon-core.html").is_file())
+            self.assertTrue((report_dir / "cargo-timing-tests-horizon-game.html").is_file())
+            for other in other_reports:
+                self.assertEqual(other.read_text(), stale)
             self.assertNotIn("@@pr_ready:timings", step.output)
 
     @unittest.skipUnless(POSIX_BASH and os.name != "nt", "executes the POSIX self-check")
@@ -1150,10 +1303,10 @@ class PrReadyTests(unittest.TestCase):
             with patched_environment(env), contextlib.redirect_stderr(io.StringIO()):
                 pr_ready.run_script([step], "local", verbose=False)
             self.assertEqual(step.status, "pass")
-            self.assertEqual(step.timings_lines[0], "units=2 wall=5.0s summed=8.0s")
+            self.assertEqual(step.timings_lines[0], "units=2 wall=8.0s summed=8.0s")
             self.assertIn("first lib (build)", step.timings_lines[1])
             self.assertIn("second lib (build)", step.timings_lines[2])
-            self.assertTrue((report_dir / "cargo-timing-clippy-1.html").is_file())
+            self.assertTrue((report_dir / "cargo-timing-clippy--1.html").is_file())
             self.assertTrue((report_dir / "cargo-timing-clippy.html").is_file())
 
     def test_collect_timings_copies_and_summarises_a_report(self):
@@ -1172,6 +1325,21 @@ class PrReadyTests(unittest.TestCase):
                 self.assertTrue((report_dir / "cargo-timing-tests-horizon-core.html").is_file())
                 (report_dir / "cargo-timing.html").unlink()
                 self.assertEqual(pr_ready.collect_timings(step, {}), [])
+
+
+class GpuSkipRow(unittest.TestCase):
+    def test_a_testbox_without_a_gpu_says_its_gpu_tests_were_skipped(self):
+        step = pr_ready.Step("tests: horizon-client", "true")
+        step.status = "pass"
+        with tempfile.TemporaryDirectory() as home, patched_environment(CARGO_HOME=home):
+            os.environ.pop("WGPU_BACKEND", None)
+            def block():
+                with mock.patch.object(pr_ready.sys, "platform", "linux"):
+                    return pr_ready.block(args(), "origin/main", "abcdef123", [], {}, [step], "skip-release", 0,
+                                          ("abc", "", ""))
+            self.assertNotIn("| GPU tests |", block())
+            Path(home, "config.toml").write_text('[env]\nWGPU_BACKEND = "dx12"\n', encoding="utf-8")
+            self.assertIn("| GPU tests | skipped", block())
 
 
 if __name__ == "__main__":

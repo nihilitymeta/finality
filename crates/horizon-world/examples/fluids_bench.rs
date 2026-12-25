@@ -461,7 +461,7 @@ fn end_hash(f: &Fixture, built: &Built) -> (String, serde_json::Value) {
         for cz in -CHUNKS..CHUNKS {
             let chunk = ChunkPos::new(cx, cz);
             if let Some(c) = built.ticks.blocks.chunk(chunk) {
-                for t in c.queued() {
+                for t in c.queued().iter() {
                     pending.push((
                         0,
                         i64::from(t.pos.x),
@@ -474,7 +474,7 @@ fn end_hash(f: &Fixture, built: &Built) -> (String, serde_json::Value) {
                 }
             }
             if let Some(c) = built.ticks.fluids.chunk(chunk) {
-                for t in c.queued() {
+                for t in c.queued().iter() {
                     pending.push((
                         1,
                         i64::from(t.pos.x),
@@ -526,7 +526,6 @@ fn count_named(f: &Fixture, level: &Cells, short: &str) -> usize {
 
 /// Cells with block `short` inside an inclusive box, so each site's outcome
 /// is checked at that site and cannot be satisfied by another site's result.
-#[allow(clippy::too_many_arguments)]
 fn count_named_in(
     f: &Fixture,
     level: &Cells,

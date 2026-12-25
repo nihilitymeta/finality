@@ -34,6 +34,17 @@ pub struct OwnProvider {
     pub(crate) handler: Arc<str>,
 }
 
+impl OwnProvider {
+    /// What a mod whose SDK has no such handler type gets: no lookup takes it.
+    #[cold]
+    fn unknown(handler: &str) -> Self {
+        Self {
+            provider: crate::wire::Unsupported::shared(),
+            handler: handler.into(),
+        }
+    }
+}
+
 /// The registrar's table, as the game reads it.
 pub(crate) struct InstalledProviders {
     _identity: u8,
@@ -250,9 +261,12 @@ pub(crate) fn installed_block_providers(
 /// continuing to the next candidate.
 pub(crate) fn ask_block_providers_ref<T: ?Sized + 'static>(
     host: &mut dyn ServerHost,
-    entity_parts: &[CapabilityPart<BlockProviderOf>],
-    block_parts: &[CapabilityPart<BlockProviderOf>],
+    (entity_parts, block_parts): (
+        &[CapabilityPart<BlockProviderOf>],
+        &[CapabilityPart<BlockProviderOf>],
+    ),
     at: BlockSide,
+    crossing: Option<&super::BlockCrossing<T>>,
     game: impl FnOnce(&mut dyn ServerHost) -> bool,
 ) -> Answer<T> {
     let mut game = Some(game);
@@ -264,7 +278,7 @@ pub(crate) fn ask_block_providers_ref<T: ?Sized + 'static>(
         {
             return Answer::Game;
         }
-        let Some(provider) = part.provider.get::<T>() else {
+        let Some(provider) = part.provider.get::<T>(crossing) else {
             continue;
         };
         let _guard = crate::mark_mod(part.mod_id, "block_capability");
@@ -299,7 +313,6 @@ pub(crate) fn ask_block_providers_ref<T: ?Sized + 'static>(
 /// Providers are asked in [`LevelRef::capability`]'s exact order (`before_game`, then `builtin`,
 /// then regular). Each provider runs under its owning mod's crash mark inside a recovery scope;
 /// a panicking provider registration is disabled for the session and lookup continues.
-#[allow(clippy::too_many_arguments)]
 pub fn has_block_capability<T: ?Sized + 'static>(
     key: &CapabilityKey<T>,
     level: &dyn crate::LevelHost,
@@ -333,7 +346,7 @@ pub fn has_block_capability<T: ?Sized + 'static>(
         let Some(provider) = &part.discovery else {
             continue;
         };
-        if part.provider.get::<T>().is_none() {
+        if part.provider.get::<T>(key.crossing.as_ref()).is_none() {
             continue;
         }
         let _guard = crate::mark_mod(part.mod_id, "block_capability");
@@ -482,3 +495,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "capabilities/revision_tests.rs"]
+mod revision_tests;

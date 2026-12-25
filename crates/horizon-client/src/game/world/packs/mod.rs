@@ -402,6 +402,9 @@ impl Game<'_> {
             self.pack.context.clone(),
         );
         let (unicode, japanese) = (self.settings.force_unicode, self.settings.japanese_glyphs);
+        // Resource staging runs on a worker, whose hook TLS starts at the host seat. Carry the
+        // requesting game's seat explicitly so its per-seat LabPBR maps are read.
+        let seat = horizon_hooks::seat();
         // The reload's mod listeners register here, on the thread that owns
         // the game, before the staging worker starts: each listener keeps its
         // registering mod for crash attribution.
@@ -410,6 +413,7 @@ impl Game<'_> {
         let texture_atlases = super::client_reload::collect_texture_atlases();
         super::mods::register_fluid_models(self.options.execution_role);
         let stage = move |progress: &crate::game::Progress| {
+            horizon_hooks::engine::set_seat(seat);
             stage_pack(
                 &vanilla,
                 &selected,
@@ -601,20 +605,13 @@ impl Game<'_> {
         self.gui.atlas.dynamic_sprites = dynamic_sprites;
         self.standalone_geometry = standalone_geometry;
         self.instance_groups.borrow_mut().clear();
-        self.prepared_world_texts.borrow_mut().clear();
-        // The new atlas's skin and map slots are blank: players and maps
-        // upload into it again instead of naming sprites it does not have.
-        self.skin_slots.forget();
+        self.forget_atlas_slots();
         self.skin_downloads
             .borrow_mut()
             .set_resource_root(self.pack.source.clone());
-        self.maps.slots.forget();
-        self.map_patches.clear();
-        self.text_patches.get_mut().clear();
-        // Kept mod block entities name the old atlas's sprites, and their view distances the old
-        // registry's states.
-        self.kept_block_entities.get_mut().clear();
+        // A kept scene names the old atlas's sprites and the old registry's states.
         self.live_scenes.get_mut().clear();
+        self.scene_world_cache.get_mut().clear();
         self.mod_view_distances.take();
         // The atlas's sprites moved: the particle engine re-reads every rect
         // and the packs' sprite sets, or every particle draws a stale region.
@@ -623,7 +620,6 @@ impl Game<'_> {
             &self.gui.atlas.sprites,
             &self.gui.atlas.translucent,
         );
-        horizon_client::ui_theme::reset_atlas();
         // Villager hats come from the pack's texture metadata (shared data, swapped in place).
         *self
             .res
@@ -698,9 +694,7 @@ impl Game<'_> {
                 // above returned with the old renderer keeping its work.
                 renderer.adopt_screenshot_work(old);
             }
-            self.dynamic_textures
-                .set_max_side(renderer.max_texture_side());
-            self.renderer = Some(renderer);
+            self.install_renderer(renderer, false);
             self.apply_ui_settings();
         }
         // Horizon's own shader pack is built again: its sprite tags name the old atlas's
@@ -822,7 +816,7 @@ pub(super) fn stage_pack(
     let frame_models = super::frames::bake_frames(&source);
     let mut creative = Creative::load(&root)?;
     creative
-        .set_pack_modifiers(horizon_client::polytone_creative_tabs::TabModifier::read_all(&root));
+        .set_pack_modifiers(horizon_client::pack_hooks::formats().creative_tab_modifiers(&root));
     progress.set(3);
     Ok(StagedPack {
         root,
@@ -1004,6 +998,48 @@ mod tests {
 
     #[test]
     #[ignore = "daily"]
+    fn reloading_a_pack_keeps_tall_columns_cut_out_of_far_terrain() {
+        use crate::game::native_entity_refs::tests::{run_fresh_cases, with_client_game};
+        use horizon_client::{chunk::LevelShape, mesher::SectionMesh};
+
+        if run_fresh_cases(
+            "game::packs::tests::reloading_a_pack_keeps_tall_columns_cut_out_of_far_terrain",
+            "HORIZON_TALL_RELOAD_CHILD",
+            &["reload"],
+        ) {
+            return;
+        }
+        let (_event_loop, window) = crate::game::set_pointer_tests::hidden_window([320, 240]);
+        with_client_game(|game| {
+            game.options.offscreen = true;
+            game.world.shape = LevelShape::new(-64, 816, 816, true, false).unwrap();
+            let mut renderer = game.new_renderer(window.clone()).unwrap();
+            renderer.clear_sections(game.world.layout());
+            game.window = Some(window);
+            game.renderer = Some(renderer);
+
+            game.spawn_pack_reload(ReloadKind::Selection).unwrap();
+            let mut pending = game.pack_reload.take().unwrap();
+            let staged = pending.handle.take().unwrap().join().unwrap().unwrap();
+            game.apply_staged_pack(staged).unwrap();
+
+            // Even empty sections count as meshed. A vanilla column ends at 24,
+            // but this world's column is only complete after all 51 sections.
+            let renderer = game.renderer.as_mut().unwrap();
+            let mesh = SectionMesh::default();
+            for y in 0..51 {
+                assert!(
+                    renderer.lod_detail_columns().next().is_none(),
+                    "covered after only {y} sections"
+                );
+                renderer.upload((0, y, 0), &mesh);
+            }
+            assert!(renderer.lod_detail_columns().eq([(0, 0)]));
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
     fn fluid_models_reload_recollects_before_baking() {
         // Concurrent resource loads replace the process-wide fluid looks and models.
         if super::super::native_entity_refs::tests::run_fresh_cases(
@@ -1115,7 +1151,7 @@ mod tests {
     fn resource_pack_overrides_mod_and_vanilla() {
         use std::fs;
         let vanilla =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.3");
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.4.1");
         assert!(
             vanilla.join("facts.json").is_file(),
             "prepared vanilla data required"
@@ -1292,7 +1328,7 @@ mod tests {
         wait_for_worker(&reload);
         let start = Instant::now();
         assert!(reload.finished(Some(start)).is_none());
-        reload.overlay.frame(start, 1.0);
+        reload.overlay.frame(start, 1.0, 0.0);
         let before = start + Duration::from_millis(999);
         assert!(reload.finished(Some(before)).is_none());
         let ready = start + Duration::from_secs(1);

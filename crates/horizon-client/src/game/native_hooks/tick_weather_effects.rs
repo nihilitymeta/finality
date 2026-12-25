@@ -83,9 +83,15 @@ mod tests {
                     .registry
                     .default_state("minecraft:stone")
                     .unwrap();
-                game.world
-                    .chunks
-                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                // An empty chunk's biome is the first of the registry, where it need not rain.
+                let plains = world_biomes!(game).id("minecraft:plains");
+                let mut chunk = Chunk::empty(0, 0);
+                for qy in 0..96 {
+                    for (qx, qz) in (0..16).map(|q| (q & 3, q >> 2)) {
+                        chunk.set_biome_cell(qx, qy, qz, plains);
+                    }
+                }
+                game.world.chunks.insert((0, 0), Arc::new(chunk));
                 for x in 0..16 {
                     for z in 0..16 {
                         game.world.set(x, 63, z, stone).unwrap();

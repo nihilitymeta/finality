@@ -16,6 +16,7 @@ use horizon_core::{
     position::BlockPos,
 };
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 mod part_color;
@@ -47,6 +48,13 @@ pub(super) struct Decoration {
     pub rot: u8,
     pub name: Option<Tag>,
     pub key: Key,
+}
+
+/// A revision no map has had in this run of the game, so one that a mod saw before a map
+/// was remade (another world or server, the same id) never comes back for other pixels.
+fn next_revision() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 /// `MapBanner`: a banner a map marks, as `banners` saves it.
@@ -224,6 +232,8 @@ pub(super) struct MapData {
     pub tracking: bool,
     pub unlimited: bool,
     pub colors: Vec<u8>,
+    /// `next_revision` of when `colors` or `locked` last changed, or the map was made.
+    pub revision: u64,
     pub decorations: Vec<Decoration>,
     /// `bannerMarkers` and `frameMarkers` (`banners`, `frames` when saved).
     pub banners: Vec<MapBanner>,
@@ -252,6 +262,7 @@ impl MapData {
             tracking: true,
             unlimited: false,
             colors: vec![0; 128 * 128],
+            revision: next_revision(),
             decorations: Vec::new(),
             banners: Vec::new(),
             frames: Vec::new(),
@@ -266,6 +277,7 @@ impl MapData {
     pub(super) fn set_locked(&mut self, locked: bool) {
         if self.locked != locked {
             self.locked = locked;
+            self.revision = next_revision();
             self.dirty = true;
         }
     }
@@ -360,6 +372,7 @@ impl MapData {
             return false;
         }
         self.colors[i] = color;
+        self.revision = next_revision();
         self.dirty = true;
         self.texture_dirty = true;
         // setColorsDirty: every holder's next packet carries it.
@@ -415,7 +428,6 @@ impl MapData {
     /// (a player's turns into an off-map arrow, then nothing past 320 without
     /// unlimited tracking) and removes what the key had. `game_time` is the
     /// level's: without a level the Nether's spinning rotation is not used.
-    #[allow(clippy::too_many_arguments)]
     fn add_decoration(
         &mut self,
         sprite: &'static str,
@@ -713,7 +725,7 @@ impl MapData {
         }
         Tag::compound([
             ("data", Tag::compound(data)),
-            ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
+            ("DataVersion", Tag::Int(horizon_world::WORLD_DATA_VERSION)),
         ])
     }
     fn from_nbt(tag: &Tag) -> Option<Self> {
@@ -744,6 +756,7 @@ impl MapData {
             tracking: int("trackingPosition").unwrap_or(1) != 0,
             unlimited: int("unlimitedTracking").unwrap_or(0) != 0,
             colors,
+            revision: next_revision(),
             decorations: Vec::new(),
             banners: list("banners")
                 .iter()
@@ -818,6 +831,15 @@ impl Default for Maps {
             missing: Default::default(),
             bad_color_warned: HashSet::new(),
         }
+    }
+}
+impl Maps {
+    /// A login makes a new `ClientLevel`, which holds no map yet: what the last
+    /// world or server sent goes, and the atlas slots showing it.
+    pub(super) fn forget_level(&mut self) {
+        self.data = Default::default();
+        self.missing.clear();
+        self.slots.forget();
     }
 }
 /// `MapColor.getColorFromPackedId` as RGBA bytes (NONE is transparent).
@@ -1087,7 +1109,7 @@ impl Game<'_> {
         let Some(mut map) = self.maps.data.get_mut(p.map_id) else {
             return;
         };
-        map.locked = p.locked;
+        map.set_locked(p.locked);
         if let Some(decorations) = decorations {
             map.decorations = decorations;
         }
@@ -1593,29 +1615,24 @@ impl Game<'_> {
                 self.inventory[i] = Some(item);
             }
         }
-        let held: Vec<i32> = [Some(self.selected), Some(super::shield::OFFHAND_SLOT)]
-            .into_iter()
-            .flatten()
-            .filter_map(|i| self.stack_in(i).and_then(map_id))
-            .collect();
-        let carried: Vec<(i32, Vec<StaticDecoration>)> = self
-            .inventory
-            .iter()
-            .chain(std::iter::once(&self.offhand))
-            .flatten()
-            .filter_map(|s| Some((map_id(s)?, static_decorations(s))))
-            .collect();
-        // No map carried or held: nothing below has anything to do, and the tag lookup for the map
-        // invisibility (a hash of its name) is for the carried maps alone.
-        if carried.is_empty() && held.is_empty() {
-            return;
-        }
+        let held =
+            [self.selected, super::shield::OFFHAND_SLOT].map(|i| self.stack_in(i).and_then(map_id));
         let (yaw, dim) = (self.yaw, self.dimension_id());
         let game_time = self.world.game_time;
-        let invisible = self.map_invisibility_worn(&self.armor);
         // The guest whose turn it is, else the host.
         let me = self.lan_acting.unwrap_or(HOST);
-        for (id, targets) in carried {
+        // The tag lookup is for carried maps alone; do it once on the first one, not on idle ticks.
+        let mut invisible = None;
+        // Map updates do not change the inventory. Read one stack at a time (offhand last),
+        // ending its borrow before loading the map, rather than collecting a temporary list.
+        for slot in 0..=self.inventory.len() {
+            let Some(stack) = self.inventory.get(slot).unwrap_or(&self.offhand).as_ref() else {
+                continue;
+            };
+            let Some(id) = map_id(stack) else { continue };
+            let targets = static_decorations(stack);
+            let invisible =
+                *invisible.get_or_insert_with(|| self.map_invisibility_worn(&self.armor));
             let Some(mut m) = self.map(id) else { continue };
             let h = m.holder(me);
             h.carried = game_time;
@@ -1638,7 +1655,7 @@ impl Game<'_> {
             m.hide_invisible(me);
             m.add_item_decorations(targets, game_time);
         }
-        for id in held {
+        for id in held.into_iter().flatten() {
             self.update_map(id);
         }
     }
@@ -1960,7 +1977,7 @@ impl Game<'_> {
         if let Some(last) = self.maps.last_id {
             let tag = Tag::compound([
                 ("data", Tag::compound([("map", Tag::Int(last))])),
-                ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
+                ("DataVersion", Tag::Int(horizon_world::WORLD_DATA_VERSION)),
             ]);
             if let Err(e) = horizon_client::save::write_dat(
                 &self.world_root.join("data/minecraft/maps/last_id.dat"),
@@ -2028,7 +2045,6 @@ impl Game<'_> {
                     layer: 0,
                     color: 0xFFFF_FFFF,
                     light,
-
                     glint_uv: [0.0, 0.0],
                 });
             }
@@ -2049,53 +2065,31 @@ impl Game<'_> {
             ],
             out,
         );
-        let decorations = self
-            .maps
-            .data
-            .get(id)
-            .map(|m| m.decorations.clone())
-            .unwrap_or_default();
-        let mut count = 0;
-        for d in &decorations {
-            if show_only_frame && !shown_on_frame(d.sprite) {
-                continue;
-            }
-            let Some(s) = self.gui.atlas.gui_lookup(d.sprite) else {
-                continue;
-            };
-            let dm = decoration_pose(d, -0.02 - count as f32 * 0.001);
+        let icon = |dm: glam::Mat4, s: Rect, out: &mut Vec<Vertex>| {
             let p = |x: f32, y: f32| dm.transform_point3(glam::Vec3::new(x, y, 0.0)).to_array();
-            let mut q = |corners: [[f32; 3]; 4], uv: [[f32; 2]; 4]| {
-                for (c, uv) in corners.into_iter().zip(uv) {
-                    out.push(Vertex {
-                        normal: [0; 4],
-                        pos: m.transform_point3(glam::Vec3::from_array(c)).to_array(),
-                        uv,
-                        layer: 0,
-                        color: 0xFFFF_FFFF,
-                        light,
-
-                        glint_uv: [0.0, 0.0],
-                    });
-                }
-            };
-            q(
+            quad(
                 [p(-1.0, 1.0), p(1.0, 1.0), p(1.0, -1.0), p(-1.0, -1.0)],
                 [[s.u0, s.v0], [s.u1, s.v0], [s.u1, s.v1], [s.u0, s.v1]],
+                out,
             );
-            if let Some(name) = &d.name {
-                // `MapRenderer` draws the component with its own style.
-                let text = horizon_client::component::name_text(name);
-                let f = self.gui.atlas.font.width_text(&text);
+        };
+        // `MapRenderer` draws the component with its own style.
+        let label =
+            |game: &mut Self,
+             x: i8,
+             y: i8,
+             text: &horizon_client::text::Text,
+             out: &mut Vec<Vertex>| {
+                let f = game.gui.atlas.font.width_text(text);
                 if f > 0.0 {
                     let f1 = (25.0 / f).clamp(0.0, 6.0 / 9.0);
                     let mut text_batch = HudBatch::scratch([1, 1]);
                     let behind =
-                        text_batch.name_tag(&self.gui.atlas, &text, 0.0, 0xFFFF_FFFF, 0x8000_0000);
-                    self.map_patches.append(&mut text_batch.patches);
+                        text_batch.name_tag(&game.gui.atlas, text, 0.0, 0xFFFF_FFFF, 0x8000_0000);
+                    game.map_patches.append(&mut text_batch.patches);
                     let tm = glam::Mat4::from_translation(glam::Vec3::new(
-                        f32::from(d.x) / 2.0 + 64.0,
-                        f32::from(d.y) / 2.0 + 64.0 + 4.0,
+                        f32::from(x) / 2.0 + 64.0,
+                        f32::from(y) / 2.0 + 64.0 + 4.0,
                         // MapRenderer translates by -0.025, then flips Z and
                         // translates by 0.1 in text space: -0.025 - 0.1.
                         -0.125,
@@ -2119,6 +2113,26 @@ impl Game<'_> {
                         }
                     }
                 }
+            };
+        let decorations = self
+            .maps
+            .data
+            .get(id)
+            .map(|m| m.decorations.clone())
+            .unwrap_or_default();
+        let mut count = 0;
+        for d in &decorations {
+            if show_only_frame && !shown_on_frame(d.sprite) {
+                continue;
+            }
+            let Some(s) = self.gui.atlas.gui_lookup(d.sprite) else {
+                continue;
+            };
+            let dm = decoration_pose(d, -0.02 - count as f32 * 0.001);
+            icon(dm, s, out);
+            if let Some(name) = &d.name {
+                let text = horizon_client::component::name_text(name);
+                label(self, d.x, d.y, &text, out);
             }
             count += 1;
         }
@@ -2128,54 +2142,11 @@ impl Game<'_> {
                 continue;
             };
             let dm = decoration_pose_at(d.x, d.y, d.rot, -0.02 - count as f32 * 0.001);
-            let p = |x: f32, y: f32| dm.transform_point3(glam::Vec3::new(x, y, 0.0)).to_array();
-            let corners = [p(-1.0, 1.0), p(1.0, 1.0), p(1.0, -1.0), p(-1.0, -1.0)];
-            let uvs = [[s.u0, s.v0], [s.u1, s.v0], [s.u1, s.v1], [s.u0, s.v1]];
-            for (c, uv) in corners.into_iter().zip(uvs) {
-                out.push(Vertex {
-                    normal: [0; 4],
-                    pos: m.transform_point3(glam::Vec3::from_array(c)).to_array(),
-                    uv,
-                    layer: 0,
-                    color: 0xFFFF_FFFF,
-                    light,
-                    glint_uv: [0.0, 0.0],
-                });
-            }
+            icon(dm, s, out);
             if let Some(name) = &d.name
                 && let Ok(text) = horizon_client::api_text::to_engine(name)
             {
-                let f = self.gui.atlas.font.width_text(&text);
-                if f > 0.0 {
-                    let f1 = (25.0 / f).clamp(0.0, 6.0 / 9.0);
-                    let mut text_batch = HudBatch::scratch([1, 1]);
-                    let behind =
-                        text_batch.name_tag(&self.gui.atlas, &text, 0.0, 0xFFFF_FFFF, 0x8000_0000);
-                    self.map_patches.append(&mut text_batch.patches);
-                    let tm = glam::Mat4::from_translation(glam::Vec3::new(
-                        f32::from(d.x) / 2.0 + 64.0,
-                        f32::from(d.y) / 2.0 + 64.0 + 4.0,
-                        -0.125,
-                    )) * glam::Mat4::from_scale(glam::Vec3::new(f1, f1, 1.0));
-                    for (i, quad) in text_batch.vertices.as_chunks::<6>().0.iter().enumerate() {
-                        let z_shift = if i * 6 < behind { 0.0005 } else { -0.0005 };
-                        for v in [quad[5], quad[2], quad[1], quad[0]] {
-                            out.push(Vertex {
-                                normal: [0; 4],
-                                pos: m
-                                    .transform_point3(tm.transform_point3(glam::Vec3::new(
-                                        v.pos[0], v.pos[1], z_shift,
-                                    )))
-                                    .to_array(),
-                                uv: v.uv,
-                                layer: 0,
-                                color: v.color,
-                                light,
-                                glint_uv: [0.0, 0.0],
-                            });
-                        }
-                    }
-                }
+                label(self, d.x, d.y, &text, out);
             }
             count += 1;
         }
@@ -2184,15 +2155,18 @@ impl Game<'_> {
     /// (`frame`: in an item frame or on a screen, which show only what
     /// `shown_on_frame` allows).
     pub(super) fn mod_map_decorations(&self, id: i32, frame: bool) -> Vec<mod_api::MapDecoration> {
-        let Some(map) = self.maps.data.get(id) else {
-            return Vec::new();
+        let (center, scale, dimension, locked) = {
+            let Some(map) = self.maps.data.get(id) else {
+                return Vec::new();
+            };
+            (map.center, map.scale, map.dimension.clone(), map.locked)
         };
         let info = mod_api::MapInfo {
             id,
-            center: map.center,
-            scale: map.scale,
-            dimension: &map.dimension,
-            locked: map.locked,
+            center,
+            scale,
+            dimension: &dimension,
+            locked,
             in_frame: frame,
         };
         let mut decorations = Vec::new();
@@ -2285,18 +2259,113 @@ mod tests {
         map.dirty = false;
         map.texture_dirty = false;
         let mut colors = vec![0; 128 * 128];
+        let initial = map.revision;
         assert_eq!(
             map.paint(&colors),
             Some(false),
             "an unchanged map stays clean"
         );
+        assert_eq!(map.revision, initial, "an unchanged map keeps its revision");
         assert!(!map.dirty && !map.texture_dirty);
         // x 5, z 2: index 5 + 2 * 128, as the map's rows run.
         colors[5 + 2 * 128] = 34;
         assert_eq!(map.paint(&colors), Some(true));
         assert_eq!(map.colors[5 + 2 * 128], 34);
+        assert!(map.revision > initial, "a changed map has a new revision");
         assert!(map.dirty && map.texture_dirty, "saved and redrawn");
         assert_eq!(map.paint(&colors[..100]), None);
+    }
+
+    #[test]
+    fn map_revision_changes_only_for_pixel_and_flag_changes() {
+        let mut map = MapData::fresh(0.0, 0.0, 0, "minecraft:overworld");
+        let made = map.revision;
+        map.set_locked(true);
+        let locked = map.revision;
+        assert!(locked > made, "a locked-flag change bumps the revision");
+        map.set_locked(true);
+        assert_eq!(map.revision, locked, "the same flag keeps the revision");
+        assert!(map.update_color(3, 4, 34));
+        let painted = map.revision;
+        assert!(painted > locked, "a pixel change bumps the revision");
+        assert!(!map.update_color(3, 4, 34));
+        assert_eq!(map.revision, painted, "the same pixel keeps the revision");
+        assert!(map.update_color(3, 4, 52));
+        let repainted = map.revision;
+        assert!(repainted > painted);
+        map.set_locked(false);
+        assert!(map.revision > repainted, "unlocking bumps the revision");
+        let reloaded = MapData::from_nbt(&map.to_nbt()).expect("round-trip nbt");
+        assert!(
+            reloaded.revision > map.revision,
+            "a map made again never repeats a revision"
+        );
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn map_revision_tracks_created_and_patched_client_maps() {
+        use crate::game::native_entity_refs::tests::with_client_game;
+        use horizon_protocol::packets::play::{MapItemData, MapPatch};
+        use mod_api::prelude::ClientViewClientHost;
+        with_client_game(|game| {
+            let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::Setup);
+            let id = 12;
+            assert_eq!(ClientViewClientHost::map_revision(game, id), None);
+
+            let mut map = MapData::fresh(0.0, 0.0, 0, "minecraft:overworld");
+            map.locked = true;
+            game.maps.data.insert(id, map);
+            let created = ClientViewClientHost::map_revision(game, id).expect("created map");
+            assert_eq!(ClientViewClientHost::map_revision(game, id + 1), None);
+
+            let patch = |color| MapItemData {
+                map_id: id,
+                scale: 0,
+                locked: true,
+                decorations: None,
+                patch: Some(MapPatch {
+                    start_x: 3,
+                    start_y: 4,
+                    width: 1,
+                    height: 1,
+                    colors: vec![color],
+                }),
+            };
+            game.remote_map_item_data(&patch(34));
+            let patched = ClientViewClientHost::map_revision(game, id).unwrap();
+            assert!(patched > created);
+            assert_eq!(
+                ClientViewClientHost::map_data(game, id).unwrap().colors[3 + 4 * 128],
+                34
+            );
+            game.remote_map_item_data(&patch(34));
+            assert_eq!(
+                ClientViewClientHost::map_revision(game, id),
+                Some(patched),
+                "the same pixel does not change the revision"
+            );
+            game.remote_map_item_data(&patch(52));
+            let repainted = ClientViewClientHost::map_revision(game, id).unwrap();
+            assert!(repainted > patched);
+
+            let locked = |locked| MapItemData {
+                map_id: id,
+                scale: 0,
+                locked,
+                decorations: None,
+                patch: None,
+            };
+            game.remote_map_item_data(&locked(false));
+            let unlocked = ClientViewClientHost::map_revision(game, id).unwrap();
+            assert!(unlocked > repainted, "a flag change changes the revision");
+            game.remote_map_item_data(&locked(false));
+            assert_eq!(
+                ClientViewClientHost::map_revision(game, id),
+                Some(unlocked),
+                "the same flag does not change the revision"
+            );
+        });
     }
 
     #[test]
@@ -2409,7 +2478,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn map_on_banner_in_adventure_mode_honours_can_place_on() {
-        use crate::game::{Audio, Game, Options, Progress, Settings, load_resources};
         use horizon_client::{chunk::Chunk, command::args::GameMode};
         use std::sync::Arc;
 
@@ -2417,35 +2485,12 @@ mod tests {
             return;
         };
         let root = std::path::PathBuf::from(root);
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            std::time::Instant::now(),
-            false,
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::loaded_game(
+            &mut resources,
+            root,
             crate::game::execution_role::ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
+        );
 
         let pos = [0, 64, 0];
         game.world

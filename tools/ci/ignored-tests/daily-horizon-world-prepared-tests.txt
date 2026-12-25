@@ -15,6 +15,8 @@ horizon-world level::fire_tests::a_level_hears_each_block_fire_burns lib daily r
 horizon-world level::fire_tests::lava_queries_exact_positions_and_faces_in_both_random_tick_branches lib daily resources
 horizon-world level::piston_carry_tests::a_block_stuck_to_honey_takes_its_block_entity_along lib daily resources
 horizon-world level::piston_carry_tests::a_block_stuck_to_slime_takes_its_block_entity_along lib daily resources
+horizon-world level::piston_carry_tests::a_push_only_block_whose_entity_cannot_be_carried_stays_refused lib daily resources
+horizon-world level::piston_carry_tests::a_push_only_block_with_a_block_entity_moves_only_in_line lib daily resources
 horizon-world level::piston_carry_tests::a_refusal_holds_a_block_at_its_position_only lib daily resources
 horizon-world level::piston_carry_tests::an_allowed_block_entity_moves_with_its_block_and_back lib daily resources
 horizon-world level::piston_carry_tests::power_lost_mid_extension_leaves_one_block_entity_where_its_block_ends lib daily resources
@@ -23,6 +25,7 @@ horizon-world level::piston_carry_tests::without_an_answer_a_block_entity_keeps_
 horizon-world level::state_change_tests::a_state_change_is_heard_after_the_neighbours_settled_and_only_when_the_write_held lib daily resources
 horizon-world level::survive_tests::a_soils_answer_comes_before_the_plants_may_place_on lib daily resources
 horizon-world level::survive_tests::declared_growing_plant_pairs_survive_and_pop_in_both_directions lib daily resources
+horizon-world level::removal::spill_tests::pre_remove_matches_vanilla_container_and_entity_classes lib daily resources
 horizon-world level::tests::a_barrel_recounts_its_openers_on_its_scheduled_tick lib daily resources
 horizon-world level::tests::a_bucket_replaces_a_bubble_column_and_breaks_a_flower lib daily resources
 horizon-world level::tests::a_client_keeps_the_head_of_a_piston_the_server_turned lib daily resources
@@ -33,6 +36,7 @@ horizon-world level::tests::a_client_wire_keeps_the_servers_power_when_a_neighbo
 horizon-world level::tests::a_client_wire_removed_leaves_its_neighbours_alone lib daily resources
 horizon-world level::tests::a_dried_ghast_reports_the_hydration_it_left lib daily resources
 horizon-world level::tests::a_dripstone_tip_grows_only_under_a_water_source lib daily resources
+horizon-world level::tests::a_falling_anvil_carries_its_distance_damage_and_sand_does_not lib daily resources
 horizon-world level::tests::a_fence_gate_plays_the_open_and_close_sound_of_its_data lib daily resources
 horizon-world level::tests::a_handled_block_event_reaches_the_clients lib daily resources
 horizon-world level::tests::a_hatching_turtle_egg_reports_its_states lib daily resources
@@ -127,7 +131,7 @@ horizon-world level::tests::pistons_push_and_sticky_pistons_pull lib daily resou
 horizon-world level::tests::placement_merges_slabs_and_stacks lib daily resources
 horizon-world level::tests::placement_orients_blocks lib daily resources
 horizon-world level::tests::placing_and_breaking_report_the_affected_state lib daily resources
-horizon-world level::tests::player_breaks_fire_with_extinguish_not_generic_break_event lib daily resources
+horizon-world level::tests::player_breaks_fire_with_generic_break_event_like_any_block lib daily resources
 horizon-world level::tests::portals::a_portal_frame_holds_2_to_21_by_3_to_21_blocks lib daily resources
 horizon-world level::tests::random_tick_hook_can_change_the_block_and_skip_its_own_tick lib daily resources
 horizon-world level::tests::redstone::a_client_neither_bends_nor_drops_a_rail_on_its_own lib daily resources

@@ -82,6 +82,13 @@ impl Game<'_> {
     ) -> bool {
         let facts = self.res.facts().get(state);
         let name = facts.name.as_ref();
+        // ShulkerBoxBlock: suffocating while closed; a box seen open here is rare
+        // enough to count as closed. Asked of the class before the name-suffix
+        // arms below, so a content block of a shulker box's template counts even
+        // if its id ends in `_leaves`, `glass`, or `copper_grate`.
+        if self.res.behaviours().is_shulker_box(state) {
+            return true;
+        }
         // Blocks' explicit predicates, then the default causes_suffocation/full-shape rule.
         match name {
             "minecraft:dirt_path"
@@ -101,9 +108,6 @@ impl Game<'_> {
             {
                 false
             }
-            // ShulkerBoxBlock: suffocating while closed; a box seen open
-            // here is rare enough to count as closed.
-            _ if name.ends_with("shulker_box") => true,
             _ => {
                 facts.full_collision
                     && self
@@ -152,8 +156,9 @@ impl Game<'_> {
         let (eye, dir) = self.aim()?;
         let reach: f64 = self.entity_interaction_range();
         let mut best: Option<(usize, f64, [f64; 3])> = None;
+        let in_chain = self.camera_chain();
         for (i, c) in self.cushions.iter().enumerate() {
-            if self.same_camera_vehicle_chain(c.id) {
+            if in_chain(c.id) {
                 continue;
             }
             let Some(d) = ray_box(eye, dir, reach, aabb(c.bounds())) else {
@@ -813,12 +818,6 @@ impl Game<'_> {
             if culling.hides_entity() {
                 return;
             }
-            let entity_start = out.len();
-            let p = glam::DVec3::new(c.position.x, c.position.y, c.position.z) - camera;
-            let base = glam::Mat4::from_translation(p.as_vec3())
-                * glam::Mat4::from_rotation_y((180.0 - snap_yaw(c.yaw)).to_radians())
-                * glam::Mat4::from_rotation_x(std::f32::consts::PI)
-                * glam::Mat4::from_translation(glam::Vec3::new(0.0, -0.25, 0.0));
             // `EntityRenderer.getPackedLightCoords` probes at the eye height.
             let l = self.world.light(
                 c.position.x.floor() as i32,
@@ -826,6 +825,28 @@ impl Game<'_> {
                 c.position.z.floor() as i32,
             );
             let packed = (u32::from(l >> 4) * 16) | ((u32::from(l & 15) * 16) << 8);
+            if !self.mod_entity_pre(camera, out, || {
+                let at = super::entity_culling::at(c.position);
+                super::native_thing_draw::Thing::new(
+                    c.id,
+                    "minecraft:cushion",
+                    self.frame_partial_ticks().0,
+                    at,
+                    at,
+                )
+                .turned(None, [c.yaw, 0.0])
+                .lit(packed)
+                .culled(culling)
+                .in_run()
+            }) {
+                return;
+            }
+            let entity_start = out.len();
+            let p = glam::DVec3::new(c.position.x, c.position.y, c.position.z) - camera;
+            let base = glam::Mat4::from_translation(p.as_vec3())
+                * glam::Mat4::from_rotation_y((180.0 - snap_yaw(c.yaw)).to_radians())
+                * glam::Mat4::from_rotation_x(std::f32::consts::PI)
+                * glam::Mat4::from_translation(glam::Vec3::new(0.0, -0.25, 0.0));
             horizon_client::mobs::render::draw(
                 model,
                 base,

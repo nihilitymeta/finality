@@ -111,6 +111,8 @@ fn with_parts(test: impl FnOnce(&mut Game<'_>, &Answers)) {
         crate::game::api_values::install_parts(&mods).unwrap();
         crate::game::native_entity_refs::tests::with_game(|game| {
             game.options.dedicated = Some(Vec::new());
+            // The fixture resolved the parts once already.
+            *answers.primary_asked.lock().unwrap() = 0;
             game.resolve_parts().unwrap();
             test(game, &answers);
             // The resources may be shared with the next test's game: retire the answers.

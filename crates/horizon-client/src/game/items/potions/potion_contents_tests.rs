@@ -8,12 +8,16 @@ use horizon_client::motion::PlayerMotion;
 /// A server's game with a player standing at the origin's block.
 fn player_game(resources: &mut Option<std::sync::Arc<crate::game::Resources>>) -> Game<'_> {
     let mut game = server_game(resources);
+    add_player(&mut game);
+    game
+}
+
+fn add_player(game: &mut Game<'_>) {
     game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
     // A fixed name: no generated horizon-player.txt in the working directory.
     game.options.player_name = Some("PotionContents".into());
     game.build_registries();
     game.set_allow_commands(true);
-    game
 }
 
 /// A stack with `custom_effects` of `(effect, duration, amplifier)` on top of
@@ -330,71 +334,81 @@ fn a_lingering_cloud_skips_a_player_no_effect_can_affect() {
         }
     }
 
-    let mut resources = None;
-    let mut game = player_game(&mut resources);
-    game.mode = horizon_client::command::args::GameMode::Survival;
-    let stack =
-        ItemStack::new("minecraft:lingering_potion", 1).with_potion("minecraft:night_vision");
-    game.splash(
-        &stack,
-        Vec3::new(0.5, 64.0, 0.5),
-        None,
-        None,
-        0,
-        &PotionOwner::default(),
-        true,
-        Vec3::ZERO,
-    );
-    assert_eq!(game.breath_clouds.len(), 1, "the lingering cloud");
-    let radius = |game: &Game<'_>| game.breath_clouds[0].radius;
-    let shrink = game.breath_clouds[0]
-        .potion
-        .as_ref()
-        .unwrap()
-        .radius_per_tick;
-    let start = radius(&game);
-    let kind = game
-        .res
-        .mob_types()
-        .get("minecraft:zombie")
-        .unwrap()
-        .clone();
-    game.mobs
-        .push(Mob::new(9001, kind, Vec3::new(1.5, 64.0, 0.5), 0.0));
-    let player_id = game.player.as_ref().unwrap().entity_id;
-    let mods: mod_api::Mods = vec![ModEntry::new(
-        "deny-cloud-player",
-        Box::new(DenyPlayer(player_id)),
-    )]
-    .into();
-    // The first dose falls at age 10, the end of the cloud's wait.
-    mod_platform::testing::with_mods(mods, || {
-        for _ in 0..LINGERING_WAIT {
-            game.tick_potion_clouds();
-        }
+    // Mods are asked by effect key, which `server_game` does not resolve.
+    crate::game::native_entity_refs::tests::with_game(|game| {
+        add_player(game);
+        game.world.chunks.insert(
+            (0, 0),
+            std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+        );
+        game.mode = horizon_client::command::args::GameMode::Survival;
+        let stack =
+            ItemStack::new("minecraft:lingering_potion", 1).with_potion("minecraft:night_vision");
+        game.splash(
+            &stack,
+            Vec3::new(0.5, 64.0, 0.5),
+            None,
+            None,
+            0,
+            &PotionOwner::default(),
+            true,
+            Vec3::ZERO,
+        );
+        assert_eq!(game.breath_clouds.len(), 1, "the lingering cloud");
+        let radius = |game: &Game<'_>| game.breath_clouds[0].radius;
+        let shrink = game.breath_clouds[0]
+            .potion
+            .as_ref()
+            .unwrap()
+            .radius_per_tick;
+        let start = radius(game);
+        let kind = game
+            .res
+            .mob_types()
+            .get("minecraft:zombie")
+            .unwrap()
+            .clone();
+        game.mobs
+            .push(Mob::new(9001, kind, Vec3::new(1.5, 64.0, 0.5), 0.0));
+        let player_id = game.player.as_ref().unwrap().entity_id;
+        let mods: mod_api::Mods = vec![ModEntry::new(
+            "deny-cloud-player",
+            Box::new(DenyPlayer(player_id)),
+        )]
+        .into();
+        // The first dose falls at age 10, the end of the cloud's wait.
+        mod_platform::testing::with_mods(mods, || {
+            for _ in 0..LINGERING_WAIT {
+                game.tick_potion_clouds();
+            }
+        });
+        assert!(
+            game.potions.effects.get("night_vision").is_none(),
+            "the denied player gets no effect"
+        );
+        assert!(
+            game.mobs[0].has_effect(mob_effect_id("night_vision").unwrap()),
+            "the mob is dosed"
+        );
+        let victims = &game.breath_clouds[0].potion.as_ref().unwrap().victims;
+        assert_eq!(
+            victims.len(),
+            1,
+            "only one victim takes a reapplication slot"
+        );
+        assert!(
+            matches!(victims[0].0, Victim::Mob(9001)),
+            "the mob is the victim, not the denied player"
+        );
+        // Age 10 is the cloud's first tick of `radiusPerTick`, and the mob's
+        // dose costs `radiusOnUse`; the denied player costs nothing.
+        let ticked = start + shrink - 0.5;
+        assert!(
+            (radius(game) - ticked).abs() < 1.0e-4,
+            "only the mob's dose costs radiusOnUse: {} vs {ticked}",
+            radius(game)
+        );
     });
-    assert!(
-        game.potions.effects.get("night_vision").is_none(),
-        "the denied player gets no effect"
-    );
-    assert!(
-        game.mobs[0].has_effect(mob_effect_id("night_vision").unwrap()),
-        "the mob is dosed"
-    );
-    let victims = &game.breath_clouds[0].potion.as_ref().unwrap().victims;
-    assert_eq!(victims.len(), 1, "only one victim takes a reapplication slot");
-    assert!(
-        matches!(victims[0].0, Victim::Mob(9001)),
-        "the mob is the victim, not the denied player"
-    );
-    // Age 10 is the cloud's first tick of `radiusPerTick`, and the mob's
-    // dose costs `radiusOnUse`; the denied player costs nothing.
-    let ticked = start + shrink - 0.5;
-    assert!(
-        (radius(&game) - ticked).abs() < 1.0e-4,
-        "only the mob's dose costs radiusOnUse: {} vs {ticked}",
-        radius(&game)
-    );
 }
 
 /// A stack whose `custom_effects` carry `MobEffectInstance.Details`' flags:
@@ -450,6 +464,31 @@ fn a_drunk_potion_keeps_its_custom_effects_flags() {
     assert_eq!(flags(&game, "speed"), Some((false, false, false, 600)));
     assert_eq!(flags(&game, "haste"), Some((true, true, false, 600)));
     assert_eq!(flags(&game, "jump_boost"), Some((false, true, true, 600)));
+}
+
+/// `Consumable.startConsuming`: a drink that takes no time is drunk by the click itself, with its
+/// own effects, and no use begins.
+#[test]
+#[ignore = "daily"]
+fn a_drink_that_takes_no_time_is_drunk_by_the_click() {
+    let mut resources = None;
+    let mut game = player_game(&mut resources);
+    for (item, effect, left) in [
+        ("minecraft:potion", "speed", Some("minecraft:glass_bottle")),
+        ("minecraft:ominous_bottle", "bad_omen", None),
+    ] {
+        let mut stack = with_flagged_effects(ItemStack::new(item, 1), &[("speed", 600, &[])]);
+        let seconds = Tag::Float(0.0_f32.to_bits());
+        stack.data_mut().set_other(
+            "minecraft:consumable",
+            Some(Tag::compound([("consume_seconds", seconds)])),
+        );
+        *game.held_mut() = Some(stack.clone());
+        assert!(game.use_potion_item(&stack).unwrap(), "{item}");
+        assert_eq!(game.using, None, "{item}");
+        assert!(flags(&game, effect).is_some(), "{item}");
+        assert_eq!(game.held().map(|stack| &*stack.item), left, "{item}");
+    }
 }
 
 /// `Arrow.doPostHurtEffects` gives `PotionContents.forEachEffect`'s scaled copies: a tipped

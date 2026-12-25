@@ -30,6 +30,8 @@ impl Game<'_> {
                 .as_ref()
                 .map(|p| [p.position.x, p.position.y, p.position.z]);
             e.vehicle = g.vehicle_loot_entity(g.riding).map(Box::new);
+            // `Entity.get(CUSTOM_DATA)` of the player, as `custom_data_of` answers it (empty without one).
+            e.custom_data = g.custom_data_of(super::super::commands::Target::Player);
             let slots = [
                 ("mainhand", g.stack_in(g.selected)),
                 ("offhand", g.stack_in(crate::game::shield::OFFHAND_SLOT)),
@@ -90,14 +92,31 @@ impl Game<'_> {
         &self,
         mount: Option<u32>,
     ) -> Option<horizon_world::loot::LootEntity> {
-        resolve_vehicle_loot_entity(
+        let mut e = resolve_vehicle_loot_entity(
             mount,
             &self.mobs,
             &self.boats,
             &self.carts,
             |id| self.cart_loaded_on_fire(id),
             |m| self.raid_at_mob(m),
-        )
+        )?;
+        // Any vehicle carries its saved `data` compound (`Entity.get(
+        // CUSTOM_DATA)`): a mob as `mob_loot_entity` fills it, a boat or
+        // cart as `custom_data_of` answers for those targets — empty when
+        // it has none, so an empty-data predicate still matches.
+        if let Some(id) = mount {
+            e.custom_data = Some(horizon_core::nbt::Tag::Compound(
+                self.persist
+                    .raw
+                    .get(&id)
+                    .and_then(|raw| match raw.get("data") {
+                        Some(horizon_core::nbt::Tag::Compound(data)) => Some(data.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default(),
+            ));
+        }
+        Some(e)
     }
 }
 
@@ -183,6 +202,7 @@ mod vehicle_loot_tests {
             armor_toughness: 0.0,
             knockback_resistance: 0.0,
             jump_strength: 0.42,
+            spawn_reinforcements: 0.0,
             attributes: Default::default(),
             item_stack_limits: Default::default(),
             attribute_bounds: Default::default(),
@@ -193,6 +213,8 @@ mod vehicle_loot_tests {
             water_slowdown: 0.8,
             air_speed: 0.02,
             baby_scale: 0.5,
+            always_baby: false,
+            experience_multiplier: 1.0,
             head_rot_speed: 10.0,
             max_head_x_rot: 40.0,
             max_head_y_rot: 75.0,

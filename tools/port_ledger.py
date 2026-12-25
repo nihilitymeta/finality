@@ -300,8 +300,11 @@ def line_of(starts, offset):
     return lo + 1
 
 
-def number_token(raw):
-    """A numeric literal's value as a canonical token, or None for a trivial one."""
+def number_token(raw, argb=True):
+    """A numeric literal's value as a canonical token, or None for a trivial one.
+
+    `argb` folds an int in 2**31..2**32 to its signed form (a colour constant);
+    a float or double constant is no colour, however large."""
     s = raw.replace("_", "")
     if re.match(r"-?0[xX]", s):
         s = re.sub(r"(i32|i64|u8|u16|u32|u64|usize|isize|L)$", "", s)
@@ -311,6 +314,9 @@ def number_token(raw):
             return None
         s = str(int(v))
     else:
+        # A floating literal (a point, an exponent or a float suffix) is no colour, from either side's source.
+        if re.search(r"[.eE]|(f32|f64|[fFdD])$", s):
+            argb = False
         s = re.sub(r"(f32|f64|i32|i64|u8|u16|u32|u64|usize|isize|[fFdDL])$", "", s)
     try:
         v = float(s)
@@ -318,7 +324,7 @@ def number_token(raw):
         return None
     if not math.isfinite(v) or abs(v) >= 1e9 and not v.is_integer():
         return None  # NaN, infinities, Float.MAX_VALUE
-    if v.is_integer() and 2 ** 31 <= v < 2 ** 32:
+    if argb and v.is_integer() and 2 ** 31 <= v < 2 ** 32:
         v -= 2 ** 32  # an ARGB colour: Java's int is Rust's u32 (0xFF000000 is -16777216)
         s = str(int(v))
     if not v.is_integer() and any(abs(v * k / math.pi - round(v * k / math.pi)) < 1e-5 and round(v * k / math.pi) != 0
@@ -712,7 +718,7 @@ def parse_class_bytes(item):
                 elif rest.startswith("f:"):
                     import struct as _s
                     v = _s.unpack(">f", bytes.fromhex(rest[2:]))[0]
-                    t2 = number_token(canonical_float(v))
+                    t2 = number_token(canonical_float(v), argb=False)
                     if t2:
                         m["tokens"].add(t2)
                 elif rest.startswith("d:"):
@@ -727,7 +733,7 @@ def parse_class_bytes(item):
                                        if _s.unpack(">f", _s.pack(">f", float(t)))[0] == v)
                         if float(spelled) != v:
                             m["promoted"].add(canonical_float(float(spelled)).lstrip("-"))  # `y - 0.04`: no sign
-                    t2 = number_token(canonical_float(v))
+                    t2 = number_token(canonical_float(v), argb=False)
                     if t2:
                         m["tokens"].add(t2)
                 elif rest.startswith(("i:", "l:")):
@@ -763,8 +769,15 @@ def default_jars():
 # ---- Rust ---------------------------------------------------------------------------------------------
 
 
+def rust_path(path, root=None):
+    """Keep ledger paths as UTF-8 strings; round-trip Git's bytes for POSIX file access."""
+    if os.name != "nt":
+        path = os.fsdecode(path.encode("utf-8", errors="surrogateescape"))
+    return (ROOT if root is None else Path(root)) / path
+
+
 def parse_rust(path):
-    text = (ROOT / path).read_text(encoding="utf-8", errors="replace")
+    text = rust_path(path).read_text(encoding="utf-8", errors="replace")
     code, comments, strings = blank_rust(text)
     starts = line_starts(text)
     lines_raw = text.split("\n")
@@ -1004,8 +1017,9 @@ def parse_rust(path):
 
 
 def rust_files():
-    out = subprocess.run(["git", "ls-files", "crates/*.rs", "launcher/*.rs"], cwd=ROOT, capture_output=True, text=True).stdout
-    return [f for f in out.split() if f.endswith(".rs")]
+    out = subprocess.run(["git", "ls-files", "-z", "crates/*.rs", "launcher/*.rs"],
+                         cwd=ROOT, capture_output=True, encoding="utf-8", errors="surrogateescape").stdout
+    return [f for f in out.split("\0") if f.endswith(".rs")]
 
 
 # ---- Build --------------------------------------------------------------------------------------------
@@ -1342,7 +1356,7 @@ def build(sources, jars, jobs):
                     if not cp:
                         # Only the pinned version can call a citation stale. An unknown class is no evidence
                         # of a rename: Java's Math/Number/UUID, JOML's Matrix4f/Quaternion, authlib and
-                        # Horizon's own types (Ranges, Game, its snake_case helpers) are not vanilla 26.3
+                        # Horizon's own types (Ranges, Game, its snake_case helpers) are not vanilla
                         # classes, so citing one says nothing about whether vanilla had it. When its class
                         # is in the index but the method is not, the method is a real rename candidate.
                         continue
@@ -1660,7 +1674,7 @@ def build(sources, jars, jobs):
         verdict = row["verdict"]
         if verdict == "home":
             files_ = [f.strip() for f in row["where"].split(",") if f.strip()]
-            bad = [f for f in files_ if not (ROOT / f).is_file()]
+            bad = [f for f in files_ if not rust_path(f).is_file()]
             if bad:
                 map_problems.append({**row, "problem": "no file " + ", ".join(bad)})
             map_homes[cp] += [f for f in files_ if f not in bad]
@@ -2715,25 +2729,27 @@ def changed_ranges(base):
     mb = subprocess.run(["git", "merge-base", base, "HEAD"], cwd=ROOT, capture_output=True, text=True)
     if mb.returncode:
         sys.exit(f"No merge base with {base}: {mb.stderr.strip()}")
-    diff = subprocess.run(["git", "diff", "-U0", mb.stdout.strip(), "--", "crates", "launcher"],
-                          cwd=ROOT, capture_output=True, text=True).stdout
+    diff = subprocess.run(
+        ["git", "-c", "core.quotePath=false", "diff", "-U0", mb.stdout.strip(), "--", "crates", "launcher"],
+        cwd=ROOT, capture_output=True, encoding="utf-8", errors="replace",
+    ).stdout
     ranges, path = defaultdict(list), None
-    for line in diff.splitlines():
+    for line in diff.split("\n"):
         if line.startswith("+++ "):
-            path = line[6:] if line.startswith("+++ b/") else None
+            path = line[6:].removesuffix("\t") if line.startswith("+++ b/") else None
         elif line.startswith("@@") and path and path.endswith(".rs"):
             m = re.search(r"\+(\d+)(?:,(\d+))?", line)
             start, n = int(m.group(1)), int(m.group(2) or 1)
             ranges[path].append((start, start + max(n, 1) - 1))
     # A brand-new, untracked source file is uncommitted work too: cover the whole file so cmd_check
     # sees every fn in it. Keep the same crates/launcher scope as the diff above.
-    new = subprocess.run(["git", "ls-files", "--others", "--exclude-standard", "*.rs"],
-                         cwd=ROOT, capture_output=True, text=True).stdout
-    for path in new.splitlines():
+    new = subprocess.run(["git", "ls-files", "-z", "--others", "--exclude-standard", "*.rs"],
+                         cwd=ROOT, capture_output=True, encoding="utf-8", errors="surrogateescape").stdout
+    for path in new.split("\0"):
         if not path.endswith(".rs") or not (path.startswith("crates/") or path.startswith("launcher/")):
             continue
         try:
-            count = len((ROOT / path).read_text(encoding="utf-8").splitlines())
+            count = len(rust_path(path).read_text(encoding="utf-8").splitlines())
         except OSError:
             continue
         ranges[path].append((1, max(count, 1)))
@@ -2761,7 +2777,7 @@ def build_at(rev, led):
 def cmd_check(led, base, compare, as_json):
     mb, ranges = changed_ranges(base)
     changed = {p for p in ranges}
-    newest = max(((ROOT / p).stat().st_mtime for p in changed if (ROOT / p).exists()), default=0)
+    newest = max((p.stat().st_mtime for p in map(rust_path, changed) if p.exists()), default=0)
     if newest > LEDGER.stat().st_mtime:
         print("The ledger is older than your changes; rebuilding...", file=sys.stderr)
         led = build(led["sources"], led.get("jars", []), os.cpu_count())
@@ -2922,7 +2938,7 @@ def _parse_rust_decls_at(root_and_path):
     target type and trait name for `impl Trait for Type` blocks so either owner spelling matches.
     """
     root_str, rel_path = root_and_path
-    text = (Path(root_str) / rel_path).read_text(encoding="utf-8", errors="replace")
+    text = rust_path(rel_path, root_str).read_text(encoding="utf-8", errors="replace")
     code, _, _ = blank_rust(text)
     decls = set()
     scopes = []
@@ -3016,7 +3032,7 @@ def check_port_map_rust(paths=None, baseline_path=None, jobs=None):
             parsed_rows.append((src_file, n, vanilla, verdict, where))
             if verdict in ("port", "inline"):
                 file_, sep, rest = where.partition("::")
-                if sep and file_ and rest and (ROOT / file_).is_file():
+                if sep and file_ and rest and rust_path(file_).is_file():
                     files_needed.add(file_)
 
     decls_by_file = {}
@@ -3059,7 +3075,7 @@ def check_port_map_rust(paths=None, baseline_path=None, jobs=None):
             if not files_:
                 record(src_file, n, vanilla, where, "empty home file list")
                 continue
-            bad = [f for f in files_ if not (ROOT / f).is_file()]
+            bad = [f for f in files_ if not rust_path(f).is_file()]
             if bad:
                 record(src_file, n, vanilla, where, "missing file " + ", ".join(bad))
             continue
@@ -3073,7 +3089,7 @@ def check_port_map_rust(paths=None, baseline_path=None, jobs=None):
         if not fname:
             record(src_file, n, vanilla, where, f"malformed where {where!r}")
             continue
-        if not (ROOT / file_).is_file():
+        if not rust_path(file_).is_file():
             record(src_file, n, vanilla, where, f"missing file {file_}")
             continue
         decls = decls_by_file.get(file_, set())

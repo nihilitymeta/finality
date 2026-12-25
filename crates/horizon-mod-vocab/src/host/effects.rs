@@ -49,6 +49,14 @@ pub trait EffectsClientHost {
     #[access(WorldOnly)]
     fn flame_particle(&mut self, at: [f64; 3], soul: bool);
     /// Side: client.
+    /// Plays the item activation animation with `stack`, the one a totem of undying shows when it
+    /// saves the player (`GameRenderer.displayItemActivation`): the item spins up to the screen
+    /// and back for 40 ticks, replacing one already showing. Only the animation: no particles,
+    /// sound or rumble, and `item_activation` is not asked. False, with nothing shown, on a
+    /// server, with no local player, or for an empty stack.
+    #[access(WorldOnly)]
+    fn show_item_activation(&mut self, stack: &ItemStack) -> bool;
+    /// Side: client.
     /// Plays `sound` for this player only (`SoundPlay`'s event: `minecraft:ui.button.click`,
     /// or a mod's own from its `assets/<id>/sounds.json`): nothing is sent to the server, and
     /// other players don't hear it. It takes `&self`, so a screen, key or mouse hook can play
@@ -137,6 +145,19 @@ pub trait EffectsClientHost {
     #[access(WorldOnly)]
     fn add_particle(&mut self, options: &ParticleOptions, at: [f64; 3], velocity: [f64; 3])
     -> bool;
+    /// Side: client.
+    /// `add_particle` for a mod's own particle type (`options` names it) with four numbers of
+    /// its own: a provider reads them as `ModParticle::state` when the particle spawns. False
+    /// for a type that is not a mod's, and for a non-finite number, as for what `add_particle`
+    /// refuses.
+    #[access(WorldOnly)]
+    fn add_particle_data(
+        &mut self,
+        options: &ParticleOptions,
+        data: [f32; 4],
+        at: [f64; 3],
+        velocity: [f64; 3],
+    ) -> bool;
     /// Side: client.
     /// `ClientLevel.createFireworks`: draws a firework's explosions in this client's world as a
     /// bursting rocket draws them (`FireworkParticles.Starter`): each explosion's shape, colours,

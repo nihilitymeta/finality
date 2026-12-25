@@ -51,7 +51,11 @@ impl Game<'_> {
             if self.remote.is_none() {
                 // the cooldown of ItemStack.use's applyAfterUseComponentSideEffects.
                 self.apply_use_cooldown(&stack);
-                self.finish_consuming(info, &consumable, &stack);
+                if super::potions::is_drink(&stack) {
+                    self.drink(self.held_slot(), &stack);
+                } else {
+                    self.finish_consuming(info, &consumable, &stack);
+                }
             }
             return true;
         }
@@ -143,12 +147,20 @@ impl Game<'_> {
         if self.creative {
             return;
         }
-        let cell = self.stack_in_mut(slot);
-        if let Some(s) = cell.as_mut() {
-            s.count = s.count.saturating_sub(1);
-            if s.count == 0 {
-                *cell = None;
+        let shrink = |cell: &mut Option<ItemStack>| {
+            if let Some(s) = cell.as_mut() {
+                s.count = s.count.saturating_sub(1);
+                if s.count == 0 {
+                    *cell = None;
+                }
             }
+        };
+        shrink(self.stack_in_mut(slot));
+        // `any_block_use` reads the same stack object the placement shrank.
+        if let Some((hand, original)) = self.block_use_original.last_mut()
+            && *hand == self.hand
+        {
+            shrink(original);
         }
     }
     pub(super) fn tick_using(&mut self) {
@@ -394,12 +406,7 @@ impl Game<'_> {
             }
             "minecraft:trident" if release => self.release_trident(self.ticks_held(stack, ticks)),
             "minecraft:spyglass" if spyglass => self.stop_spyglass(),
-            id if release
-                && self
-                    .items()
-                    .get(id)
-                    .is_some_and(|i| i.is("minecraft:bow")) =>
-            {
+            id if release && self.items().get(id).is_some_and(|i| i.is("minecraft:bow")) => {
                 self.release_bow(stack, self.ticks_held(stack, ticks))
             }
             _ => {}
@@ -603,9 +610,10 @@ mod tests {
     fn a_pack_defined_horn_is_held_up_for_its_use_duration() {
         with_game("minecraft:goat_horn", |game| {
             let mut stack = ItemStack::new("minecraft:goat_horn", 1);
-            stack
-                .data_mut()
-                .set_other("minecraft:instrument", Some(Tag::String("test:horn".into())));
+            stack.data_mut().set_other(
+                "minecraft:instrument",
+                Some(Tag::String("test:horn".into())),
+            );
             assert!(
                 game.res.items().instrument(&stack).is_none(),
                 "the base table has no test:horn instrument"
@@ -618,6 +626,7 @@ mod tests {
                     use_duration: 1.0,
                     range: 64.0,
                     durability_damage: 0,
+                    description: None,
                 },
             );
             game.server_items = Some(std::sync::Arc::new(items));
@@ -716,6 +725,7 @@ mod tests {
                     use_duration: 3.0,
                     range: 32.0,
                     durability_damage: 0,
+                    description: None,
                 },
             );
             items.instruments.insert(
@@ -725,6 +735,7 @@ mod tests {
                     use_duration: 5.0,
                     range: 48.0,
                     durability_damage: 0,
+                    description: None,
                 },
             );
             game.server_items = Some(std::sync::Arc::new(items));
@@ -789,6 +800,7 @@ mod tests {
                     use_duration: 3.0,
                     range: 32.0,
                     durability_damage: 0,
+                    description: None,
                 },
             );
             items.instruments.insert(
@@ -798,6 +810,7 @@ mod tests {
                     use_duration: 5.0,
                     range: 48.0,
                     durability_damage: 0,
+                    description: None,
                 },
             );
             game.server_items = Some(std::sync::Arc::new(items));

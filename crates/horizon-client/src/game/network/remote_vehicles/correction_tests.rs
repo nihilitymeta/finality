@@ -43,10 +43,8 @@ fn with_driven_horse(test: impl FnOnce(&mut Game<'_>, &mut ConnReader)) {
             spawn: play::SpawnInfo {
                 dimension_type: 0,
                 dimension: "minecraft:overworld".into(),
-                seed: 1,
                 game_type: 0,
                 previous_game_type: None,
-                debug: false,
                 flat: false,
                 last_death: None,
                 portal_cooldown: 0,
@@ -347,6 +345,7 @@ fn driven_mount_tracks_relative_targets_through_corrections() {
             path: play::PositionPath::Linear([27.5, 65.0, 0.5]),
             yaw: 80.0,
             pitch: 0.0,
+            head_yaw: 80.0,
             on_ground: true,
         }))
         .unwrap();
@@ -365,7 +364,9 @@ fn driven_mount_tracks_relative_targets_through_corrections() {
         );
         assert_eq!(game.mobs[0].position.x, 0.5);
         game.remote_ride(Keys::default(), 7).unwrap();
-        assert!((game.mobs[0].position.x - 1.5).abs() < 1.0e-6);
+        // `InterpolationData.advance`: two three-tick steps left over three ticks walk two of the
+        // first step's three, 0.5 + 3.0 * 2 / 3.
+        assert!((game.mobs[0].position.x - 2.5).abs() < 1.0e-6);
         // A far teleport calls setPos, not interpolation.cancel(). The
         // immediate reply still carries the outstanding destination.
         game.handle_packet(teleport(65.0, 0.0, 0.0)).unwrap();
@@ -405,6 +406,7 @@ fn a_reused_mount_id_does_not_inherit_the_previous_riders_travel() {
             path: play::PositionPath::Linear([12.5, 64.0, 0.5]),
             yaw: 0.0,
             pitch: 0.0,
+            head_yaw: 0.0,
             on_ground: true,
         }))
         .unwrap();

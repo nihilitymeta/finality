@@ -320,7 +320,7 @@ mod tests {
                 read["stats"].get("minecraft:mined").is_none(),
                 "empty types are left out"
             );
-            assert_eq!(read["DataVersion"], horizon_world::DATA_VERSION);
+            assert_eq!(read["DataVersion"], horizon_world::WORLD_DATA_VERSION);
             // An older file is upgraded as it is read: 1.16.5's `play_one_minute` (2586) is
             // 1.17's `play_time` (V2710).
             std::fs::write(
@@ -338,12 +338,19 @@ mod tests {
                 "the old key is upgraded away: {read}"
             );
             assert_eq!(game.offline_player_statistics(8), None, "another UUID");
+            // The current version: an older file's broken `stats` is dropped by the upgrade.
+            let current = |rest: &str| {
+                format!(
+                    r#"{{"DataVersion":{}{rest}}}"#,
+                    horizon_world::WORLD_DATA_VERSION
+                )
+            };
             for bad in [
                 "not json",
                 "[]",
-                r#"{"DataVersion":1}"#,
-                r#"{"stats":{"minecraft:custom":{"minecraft:jump":"x"}}}"#,
-                r#"{"stats":{"minecraft:custom":{"minecraft:jump":4294967297}}}"#,
+                &current(""),
+                &current(r#","stats":{"minecraft:custom":{"minecraft:jump":"x"}}"#),
+                &current(r#","stats":{"minecraft:custom":{"minecraft:jump":4294967297}}"#),
             ] {
                 std::fs::write(&path, bad).unwrap();
                 assert_eq!(game.offline_player_statistics(7), None, "{bad}");
@@ -371,7 +378,7 @@ mod tests {
             let read: serde_json::Value =
                 serde_json::from_str(&game.player_statistics(b).unwrap()).unwrap();
             assert_eq!(read["stats"]["minecraft:custom"]["minecraft:jump"], 7);
-            assert_eq!(read["DataVersion"], horizon_world::DATA_VERSION);
+            assert_eq!(read["DataVersion"], horizon_world::WORLD_DATA_VERSION);
             let json = r#"{"stats":{"minecraft:custom":{"minecraft:jump":9},"minecraft:killed":{"minecraft:zombie":1}},"DataVersion":4000}"#;
             assert!(game.player_set_statistics(b, json));
             assert_eq!(game.player_stat(b, StatType::Custom, "jump"), Some(9));

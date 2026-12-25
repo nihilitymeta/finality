@@ -37,6 +37,7 @@ fn finality_cover_visibility_distinguishes_open_wall_gate_glass_and_unknown() {
         {
             let world = game.mob_world_base(&[]);
             let cx = GoalCx {
+                blows: None,
                 m: &mut cow,
                 w: &world,
                 host: game,
@@ -58,6 +59,7 @@ fn finality_cover_visibility_distinguishes_open_wall_gate_glass_and_unknown() {
         {
             let world = game.mob_world_base(&[]);
             let cx = GoalCx {
+                blows: None,
                 m: &mut cow,
                 w: &world,
                 host: game,
@@ -75,6 +77,7 @@ fn finality_cover_visibility_distinguishes_open_wall_gate_glass_and_unknown() {
         {
             let world = game.mob_world_base(&[]);
             let cx = GoalCx {
+                blows: None,
                 m: &mut cow,
                 w: &world,
                 host: game,
@@ -94,6 +97,7 @@ fn finality_cover_visibility_distinguishes_open_wall_gate_glass_and_unknown() {
         {
             let world = game.mob_world_base(&[]);
             let cx = GoalCx {
+                blows: None,
                 m: &mut cow,
                 w: &world,
                 host: game,
@@ -108,6 +112,7 @@ fn finality_cover_visibility_distinguishes_open_wall_gate_glass_and_unknown() {
         {
             let world = game.mob_world_base(&[]);
             let cx = GoalCx {
+                blows: None,
                 m: &mut cow,
                 w: &world,
                 host: game,
@@ -195,6 +200,7 @@ fn finality_luau_goal_escapes_to_reachable_cover() {
         let mut world = game.mob_world_base(&[]);
         world.goal_host = Some(game);
         let mut backend = GoalCx {
+            blows: None,
             m: &mut cow,
             w: &world,
             host: game,
@@ -261,6 +267,7 @@ fn finality_hears_server_step() {
             let mut world = game.mob_world_base(&[]);
             world.goal_host = Some(game);
             let mut backend = GoalCx {
+                blows: None,
                 m: &mut cow,
                 w: &world,
                 host: game,
@@ -360,6 +367,7 @@ fn finality_luau_goal_chooses_a_reachable_destination() {
         let mut world = game.mob_world_base(&[]);
         world.goal_host = Some(game);
         let mut backend = GoalCx {
+            blows: None,
             m: &mut cow,
             w: &world,
             host: game,

@@ -51,6 +51,7 @@ mod content {
 struct BlockEntityDraw(Vec<u32>);
 use serde_json::{Map, Value};
 use stubs::*;
+#[derive(Clone)]
 struct Text;
 struct ScreenshotImage;
 struct LogicalSide;
@@ -126,7 +127,7 @@ mod generated {
         // The generated standalone-model dispatch builds the stub `Answered` and names the type through this path.
         pub(super) use super::super::Answered;
         pub(super) use super::super::{
-            Command, Config, Dispensed, InteractionResult, MapDecoration, MapInfo, Minimap, Screen,
+            Command, Config, Dispensed, InteractionResult, MapDecoration, MapInfo, Minimap, MinimapMarker, Screen,
             Zoom,
         };
         pub struct FluidModel;
@@ -181,6 +182,9 @@ fn listened(hook: HookId) -> bool {
 fn receives_cancelled(hook: HookId) -> bool {
     MODS.get()
         .is_some_and(|installed| installed.subscribers.receives_cancelled(hook as usize))
+}
+fn packet_filter_matches(_: &ModEntry, _: &ClientPacket) -> bool {
+    true
 }
 fn contain_listener_refusal(f: impl FnOnce() -> bool) -> bool {
     f()

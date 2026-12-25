@@ -253,7 +253,7 @@ fn variant(m: &Mob, v: &mut Vec<String>) {
     }
     if matches!(
         s,
-        S::Zombie | S::Husk | S::Drowned | S::ZombieVillager | S::ZombifiedPiglin
+        S::Zombie | S::Husk | S::Drowned | S::Frostbite | S::ZombieVillager | S::ZombifiedPiglin
     ) {
         v.push(format!("doors={}", m.extra.can_break_doors));
     }

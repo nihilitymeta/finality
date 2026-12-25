@@ -17,8 +17,8 @@
 //! does not fit, 2 error.
 //!
 //! `horizon-stage surface-diff OLD NEW [--calls OLD_CALLS NEW_CALLS [--layouts OLD_LAYOUTS NEW_LAYOUTS]]
-//! [--historical SURFACE] [--historical-calls CALLS] [--notes DIR] [--base-notes DIR]
-//! [--json OUT] [--gate]`: print what changed between two surface exports, breaking changes first.
+//! [--historical SURFACE] [--historical-calls CALLS] [--allow-shape ID]... [--published NAME SURFACE]... [--notes DIR] [--base-notes DIR]
+//! [--json OUT] [--gate] [--since-sdk]`: print what changed between two surface exports, breaking changes first.
 //! `--calls` adds the changes to the calls and core both builds' wasm mods are checked by;
 //! `--historical` supplies the previous published SDK's surface so a note for a change already
 //! in the base can be checked against that SDK;
@@ -26,7 +26,9 @@
 //! for the changes the source does not show. `--notes` attaches
 //! the change notes of DIR (`crates/horizon-mod-vocab/changes`) whose file names are not in
 //! `--base-notes` (the base tree's folder; required with `--notes`). Exits 1 when a new note
-//! names an id that did not change, or with `--gate` when a breaking change has no note; 2 when
+//! names an id that did not change (`--since-sdk`, where OLD is the previous SDK, only says so:
+//! a change can be taken back before the next SDK, and each note was checked with its own
+//! pull request), or with `--gate` when a breaking change has no note; 2 when
 //! an input cannot be read or the options are wrong.
 use horizon_mod_api_gen::staging::{self, Mode};
 use horizon_mod_package::scan::{attach_game_code, read_mod_input};
@@ -219,17 +221,24 @@ fn surface_diff(args: &[PathBuf]) -> ! {
     use horizon_mod_api_gen::surface::notes;
     let [old, new, options @ ..] = args else {
         fail(
-            "usage: horizon-stage surface-diff OLD NEW [--calls OLD_CALLS NEW_CALLS [--layouts OLD_LAYOUTS NEW_LAYOUTS]] [--historical SURFACE] [--historical-calls CALLS] [--notes DIR] [--base-notes DIR] [--json OUT] [--gate]",
+            "usage: horizon-stage surface-diff OLD NEW [--calls OLD_CALLS NEW_CALLS [--layouts OLD_LAYOUTS NEW_LAYOUTS]] [--historical SURFACE] [--historical-calls CALLS] [--allow-shape ID]... [--published NAME SURFACE]... [--notes DIR] [--base-notes DIR] [--json OUT] [--gate] [--since-sdk]",
         )
     };
+    let mut since_sdk = false;
     let (mut notes_dir, mut base_notes, mut historical, mut historical_calls, mut json, mut gate) =
         (None, None, None, None, None, false);
     let (mut calls, mut layouts) = (None, None);
+    let mut allowed = Vec::new();
+    let mut published = Vec::new();
     let mut options = options.iter();
     while let Some(option) = options.next() {
         let slot = match option.to_str() {
             Some("--gate") => {
                 gate = true;
+                continue;
+            }
+            Some("--since-sdk") => {
+                since_sdk = true;
                 continue;
             }
             Some("--calls") => {
@@ -244,6 +253,18 @@ fn surface_diff(args: &[PathBuf]) -> ! {
                     fail("--layouts needs OLD_LAYOUTS and NEW_LAYOUTS")
                 };
                 layouts = Some((old, new));
+                continue;
+            }
+            Some("--allow-shape") => {
+                let id = options.next().and_then(|id| id.to_str());
+                allowed.push(id.unwrap_or_else(|| fail("--allow-shape needs an ID")));
+                continue;
+            }
+            Some("--published") => {
+                let (Some(name), Some(surface)) = (options.next(), options.next()) else {
+                    fail("--published needs NAME and SURFACE")
+                };
+                published.push((name.display().to_string(), surface));
                 continue;
             }
             Some("--historical") => &mut historical,
@@ -293,15 +314,24 @@ fn surface_diff(args: &[PathBuf]) -> ! {
     if historical_calls.is_some() && historical.is_none() {
         fail("--historical-calls needs --historical")
     }
+    let historical_calls = historical_calls.map(|path| {
+        mod_surface::boundary::Boundary::read(&bytes(path))
+            .unwrap_or_else(|e| fail(format!("{}: {e}", path.display())))
+    });
+    let late = match (&historical_calls, &current_calls) {
+        (Some(published), Some((_, new))) => {
+            mod_surface::boundary::grown_in_a_published_revision(published, new)
+        }
+        _ => Default::default(),
+    };
+    let broken_shapes = historical.as_ref().map_or_else(Vec::new, |published| {
+        mod_surface::published::broken_shapes(published, &new)
+    });
     let historical_changes = historical.map(|previous| {
         let mut changes = mod_surface::diff(&previous, &old);
-        if let (Some(previous_calls), Some((_, base_calls))) = (
-            historical_calls.map(|path| {
-                mod_surface::boundary::Boundary::read(&bytes(path))
-                    .unwrap_or_else(|e| fail(format!("{}: {e}", path.display())))
-            }),
-            current_calls.as_ref(),
-        ) {
+        if let (Some(previous_calls), Some((_, base_calls))) =
+            (historical_calls, current_calls.as_ref())
+        {
             mod_surface::boundary::apply(
                 &mut changes,
                 &previous,
@@ -314,11 +344,16 @@ fn surface_diff(args: &[PathBuf]) -> ! {
         changes
     });
     let mut stale = Vec::new();
+    let mut explained = std::collections::BTreeSet::new();
     if let Some(dir) = notes_dir {
         // Without the base's notes every older note would read as new, and stale.
         let base = base_notes.unwrap_or_else(|| fail("--notes needs --base-notes"));
         let found = notes::read(dir, base).unwrap_or_else(|e| fail(e));
         for file in found {
+            let why = file.note.breaks_published.as_deref();
+            if why.is_some_and(|why| !why.trim().is_empty()) {
+                explained.extend(file.ids.iter().cloned());
+            }
             for id in diff.attach(&file.note, &file.ids) {
                 let changed_since_previous = historical_changes.as_ref().is_some_and(|changes| {
                     changes
@@ -340,17 +375,94 @@ fn surface_diff(args: &[PathBuf]) -> ! {
         let text = serde_json::to_string_pretty(&diff).expect("a diff serializes") + "\n";
         std::fs::write(out, text).unwrap_or_else(|e| fail(format!("{}: {e}", out.display())));
     }
-    let mut failed = !stale.is_empty();
+    let mut failed = !stale.is_empty() && !since_sdk;
     for line in stale {
         eprintln!("{line}");
     }
     if gate {
+        for path in late {
+            eprintln!(
+                "{path} grew, and the last published SDK has this wire revision already: raise \
+                 `REVISION` in crates/horizon-mod-vocab/src/wire/mod.rs and mark what is new \
+                 `since` that"
+            );
+            failed = true;
+        }
+        for (id, what) in broken_shapes {
+            if !allowed.contains(&id.as_str()) {
+                eprintln!(
+                    "{id} {what}, and the last published SDK lets mods write this type out in full, so \
+                     their literals or matches would stop compiling: keep the type as that SDK has it and \
+                     give what is new its own call or a new `#[non_exhaustive]` type \
+                     (docs/design/mod-api/struct-kinds.md)"
+                );
+                failed = true;
+            }
+        }
+        let mut broken = newly_broken(&published, &old, &new);
+        broken.retain(|broken, _| {
+            !mod_surface::published::explained(&explained, &broken.id, &old, &new)
+        });
+        for (broken, (what, sdks)) in &broken {
+            eprintln!("{}: {what} (published SDK {})", broken.id, sdks.join(", "));
+        }
+        if !broken.is_empty() {
+            eprintln!(
+                "Published mods use the items above as those SDKs had them, and would stop \
+                 compiling. Keep the old form and add the new one beside it. If that can't be \
+                 done, list the items under `ids` in a change note in \
+                 crates/horizon-mod-vocab/changes/ and say why there: \
+                 `breaks_published = \"...\"`."
+            );
+            failed = true;
+        }
         for change in diff.undeclared() {
-            eprintln!("breaking change without a change note: {}", change.id);
+            match change.refuses_wasm {
+                true => eprintln!(
+                    "{} makes the game refuse the wasm mods built before it: mark a new field or enum case \
+                     `#[wire(since = N, absent = ...)]` (crates/horizon-mod-vocab/src/wire/mod.rs), keep the \
+                     published signature and add a new name, or, where neither can serve them, say why in the \
+                     change note's `refuses_wasm`",
+                    change.id
+                ),
+                false => eprintln!("breaking change without a change note: {}", change.id),
+            }
             failed = true;
         }
     }
     std::process::exit(i32::from(failed))
+}
+
+/// What the head breaks of each of the `published` SDKs (name, surface file) that the base kept:
+/// what happened to it, and the SDKs.
+fn newly_broken(
+    published: &[(String, &PathBuf)],
+    old: &Surface,
+    new: &Surface,
+) -> std::collections::BTreeMap<mod_surface::published::Break, (String, Vec<String>)> {
+    let found: Vec<_> = std::thread::scope(|scope| {
+        let one = |path| mod_surface::published::newly_broken(&read_surface(path), old, new);
+        let runs = published
+            .iter()
+            .map(|(name, path)| (name, scope.spawn(move || one(path))));
+        let runs: Vec<_> = runs.collect();
+        runs.into_iter()
+            .map(|(name, run)| {
+                (
+                    name,
+                    run.join().unwrap_or_else(|_| fail("a comparison panicked")),
+                )
+            })
+            .collect()
+    });
+    let mut broken = std::collections::BTreeMap::new();
+    for (name, ids) in found {
+        for (id, what) in ids {
+            let entry = broken.entry(id).or_insert_with(|| (what, Vec::new()));
+            entry.1.push(name.clone());
+        }
+    }
+    broken
 }
 
 fn main() {
@@ -372,7 +484,7 @@ fn main() {
     }
     let usage = || {
         eprintln!(
-            "usage: horizon-stage ROOT POINTS_JSON INTERNALS_JSON COMMIT [--sync-internals]\n       horizon-stage surface ROOT OUT [--calls CALLS]\n       horizon-stage surface-diff OLD NEW [--calls OLD_CALLS NEW_CALLS] [--historical SURFACE] [--historical-calls CALLS] [--notes DIR] [--base-notes DIR] [--json OUT] [--gate]\n       horizon-stage uses SURFACE MOD_DIR [--build-data DIR] [--json OUT --made-for BUILD]\n       horizon-stage fits USES_JSON TARGET_SURFACE [--build-data DIR]"
+            "usage: horizon-stage ROOT POINTS_JSON INTERNALS_JSON COMMIT [--sync-internals]\n       horizon-stage surface ROOT OUT [--calls CALLS]\n       horizon-stage surface-diff OLD NEW [--calls OLD_CALLS NEW_CALLS] [--historical SURFACE] [--historical-calls CALLS] [--allow-shape ID]... [--published NAME SURFACE]... [--notes DIR] [--base-notes DIR] [--json OUT] [--gate] [--since-sdk]\n       horizon-stage uses SURFACE MOD_DIR [--build-data DIR] [--json OUT --made-for BUILD]\n       horizon-stage fits USES_JSON TARGET_SURFACE [--build-data DIR]"
         );
         std::process::exit(2)
     };

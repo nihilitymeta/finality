@@ -1,6 +1,7 @@
 """parity-fuzz.yml, and game-build.yml's exporters and smoke test, handle the vanilla data by parity-hosted.yml's rules:
 the step that holds a secret is that file's, line for line, and what it leaves out stays out (no cache read or written,
 no Cargo build beside the data, no secret or data in the build job; for parity-fuzz, no other trigger)."""
+import json
 import os
 import re
 import subprocess
@@ -14,11 +15,18 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools/ci/vendor/pyyaml-6.0.3.zip"))
 import yaml
 
+if __package__:
+    from .environment import bash_at_least, bash_runs
+else:
+    from environment import bash_at_least, bash_runs
+
 FUZZ = ROOT / ".github/workflows/parity-fuzz.yml"
 HOSTED = ROOT / ".github/workflows/parity-hosted.yml"
-SECRET = re.compile(r"secrets\.[A-Z_]+")
+SECRET = re.compile(r"secrets\.[A-Z0-9_]+")
 GIT_BASH = Path("C:/Program Files/Git/bin/bash.exe")
 BASH = str(GIT_BASH) if os.name == "nt" and GIT_BASH.exists() else "bash"
+EMPTY_ARRAYS = (bash_at_least(BASH, 4, 4), "the step expands an empty array under set -u: needs bash 4.4")
+GNU_STAT = (bash_runs(BASH, "stat -c %h ."), "the step counts a file's links with GNU stat, which macOS lacks")
 
 
 def steps(workflow, job):
@@ -65,6 +73,13 @@ class ParityFuzzWorkflowTests(unittest.TestCase):
             needs = self.fuzz["jobs"][job]["needs"]
             self.assertIn("plan", [needs] if isinstance(needs, str) else needs)
 
+    def test_dataset_matches_the_locked_game(self):
+        version = json.loads((ROOT / "research-lock.json").read_text(encoding="utf-8"))["minecraft"]["version"]
+        for workflow, job in ((self.hosted, "run"), (self.fuzz, "fuzz")):
+            self.assertEqual(workflow["jobs"][job]["env"]["DATASET"], f"{version}-linux-x64", job)
+            fetch = named(workflow, job, "Fetch the vanilla data")
+            self.assertEqual(fetch["env"]["VANILLA_DATA_PASSPHRASE"], "${{ secrets.VANILLA_DATA_PASSPHRASE_26_4_1 }}")
+
     def test_the_fetch_step_is_hosted_paritys(self):
         for name in ("Folders for the data, outside the checkout", "Fetch the vanilla data"):
             self.assertEqual(named(self.fuzz, "fuzz", name), named(self.hosted, "run", name), name)
@@ -76,7 +91,7 @@ class ParityFuzzWorkflowTests(unittest.TestCase):
                 found = set(SECRET.findall(yaml.safe_dump(step)))
                 if found:
                     holders[(job, step.get("name"))] = found
-        key, passphrase = "secrets.VANILLA_DATA_DEPLOY_KEY", "secrets.VANILLA_DATA_PASSPHRASE"
+        key, passphrase = "secrets.VANILLA_DATA_DEPLOY_KEY", "secrets.VANILLA_DATA_PASSPHRASE_26_4_1"
         self.assertEqual(holders, {
             ("plan", "Access to the vanilla data"): {key, passphrase},  # only whether they are set
             ("fuzz", "Fetch the vanilla data"): {key, passphrase},
@@ -126,6 +141,7 @@ class ParityFuzzWorkflowTests(unittest.TestCase):
         self.assertLess(given, script.index("cargo build --release --locked -p horizon-prepare"))
         self.assertIn('resource-export "$RUNNER_TEMP/prepare.log" "$preparer"', script)
 
+    @unittest.skipUnless(*GNU_STAT)
     def test_only_the_slices_staged_results_are_uploaded(self):
         fuzz = steps(self.fuzz, "fuzz")
         names = [step.get("name") for step in fuzz]
@@ -219,6 +235,7 @@ class ParityFuzzWorkflowTests(unittest.TestCase):
         except OSError:
             self.skipTest("this account cannot make links")
 
+    @unittest.skipUnless(*EMPTY_ARRAYS)
     def test_the_summary_fails_for_a_download_that_failed_or_a_planned_slice_without_a_result(self):
         self.assertEqual(self.fuzz["jobs"]["plan"]["outputs"]["slices"], "${{ steps.slices.outputs.slices }}")
         summary = steps(self.fuzz, "summary")
@@ -265,6 +282,7 @@ class ParityFuzzWorkflowTests(unittest.TestCase):
             for step in steps(self.fuzz, job):
                 self.assertNotIn("${{", step.get("run", ""), step.get("name"))
 
+    @unittest.skipUnless(*EMPTY_ARRAYS)
     def test_the_plan_takes_inputs_only_in_their_shapes_and_a_seed_once(self):
         run = named(self.fuzz, "plan", "The slices, by runner")["run"]
         base = {"FAMILY": "commands", "SEED": "08", "COUNT": "200", "RUNNERS": "2", "SEEDS": "", "SHRINK": "0"}
@@ -333,16 +351,16 @@ class GameBuildDataTests(unittest.TestCase):
                 found = set(SECRET.findall(yaml.safe_dump(step)))
                 if found:
                     holders[(job, step.get("name"))] = found
-        both = {"secrets.VANILLA_DATA_DEPLOY_KEY", "secrets.VANILLA_DATA_PASSPHRASE"}
+        both = {"secrets.VANILLA_DATA_DEPLOY_KEY", "secrets.VANILLA_DATA_PASSPHRASE_26_4_1"}
         self.assertEqual(holders, {("plan", "Access to the vanilla data"): both,
                                    ("exporters", "Fetch the vanilla data"): both,
                                    ("smoke", "Fetch the vanilla data"): both})
         self.assertEqual(len(SECRET.findall(self.text)), 6)
         self.assertEqual(set(self.game[True]["workflow_call"]["secrets"]),
-                         {"VANILLA_DATA_DEPLOY_KEY", "VANILLA_DATA_PASSPHRASE"})
+                         {"VANILLA_DATA_DEPLOY_KEY", "VANILLA_DATA_PASSPHRASE_26_4_1"})
         caller = yaml.safe_load(NIGHTLY_BUILD.read_text(encoding="utf-8"))["jobs"]["build"]
         self.assertEqual(caller["secrets"], {name: f"${{{{ secrets.{name} }}}}" for name in
-                                             ("VANILLA_DATA_DEPLOY_KEY", "VANILLA_DATA_PASSPHRASE")})
+                                             ("VANILLA_DATA_DEPLOY_KEY", "VANILLA_DATA_PASSPHRASE_26_4_1")})
         self.assertNotIn("secrets: inherit", self.text + NIGHTLY_BUILD.read_text(encoding="utf-8"))
 
     def test_before_the_secret_the_runner_has_only_pinned_actions_work(self):

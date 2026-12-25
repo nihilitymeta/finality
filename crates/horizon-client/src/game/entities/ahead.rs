@@ -211,7 +211,13 @@ fn move_alone(
         );
     }
     let mut bubble_surfaces = Vec::new();
-    let alive = tables.settle_item(item, no_physics, step, &mut |s| splashes.push(s), &mut bubble_surfaces);
+    let alive = tables.settle_item(
+        item,
+        no_physics,
+        step,
+        &mut |s| splashes.push(s),
+        &mut bubble_surfaces,
+    );
     (
         no_physics,
         alive,
@@ -499,11 +505,17 @@ mod tests {
             // Independently advance just the escaping items' starting randoms.
             // The helper copy must consume exactly one float and return that
             // state at the turn; ordinary moves must consume none of it.
+            let mut splashed = 0;
             for item in game.dropped.iter() {
                 let before = items.iter().find(|i| i.id == item.id).unwrap();
                 let mut expected = before.random.clone();
                 if escaping.contains(&item.id) {
                     expected.next_float();
+                }
+                // `doWaterSplashEffect` draws from the random of an item that got wet.
+                if item.was_touching_water && !before.was_touching_water {
+                    splashed += 1;
+                    continue;
                 }
                 assert_eq!(
                     item.random.clone().next_int(),
@@ -512,11 +524,20 @@ mod tests {
                     item.id
                 );
             }
+            assert!(splashed > 0 && splashed < game.dropped.len());
             let landed = game.dropped.iter().find(|i| i.id == landing).unwrap();
             assert_eq!(landed.position.y, boat_top);
             assert!(landed.on_ground);
-            assert_eq!(format!("{:?}", game.world.random), format!("{random:?}"));
-            let left: Vec<String> = game.dropped.iter().map(|i| format!("{i:?}")).collect();
+            // The section order counts on from run to run.
+            let left: Vec<String> = game
+                .dropped
+                .iter()
+                .map(|i| {
+                    let mut i = i.clone();
+                    i.section_order = 0;
+                    format!("{i:?}")
+                })
+                .collect();
             runs.push((
                 left,
                 format!("{:?}", game.world.random),

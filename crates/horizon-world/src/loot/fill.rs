@@ -80,15 +80,17 @@ impl LootData {
             enchanted_level: None,
             origin,
             enchant_level: 0,
+            thrown: false,
         };
         let mut items = Vec::new();
+        let mut roll = || {
+            c.table_raw(table, json, &mut |c, stack| c.data.split(stack, &mut items));
+            c.finish_root(Some(table), &mut items);
+        };
         match context.place {
-            Some(place) => with_native_loot_place(place.clone(), || {
-                c.table_raw(table, json, &mut |c, stack| c.data.split(stack, &mut items))
-            }),
-            None => c.table_raw(table, json, &mut |c, stack| c.data.split(stack, &mut items)),
+            Some(place) => with_native_loot_place(place.clone(), roll),
+            None => roll(),
         }
-        c.query.finish(Some(table));
         *random = c.random;
         Some(items)
     }

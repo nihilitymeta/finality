@@ -16,7 +16,7 @@ use horizon_core::{
     position::BlockPos,
 };
 use horizon_protocol::{
-    attachment_sync, head_rotation_sync,
+    attachment_sync, exhaustion_sync, head_rotation_sync,
     item::Stack,
     packets::{
         configuration::{ClientInformation, CustomPayload},
@@ -77,6 +77,8 @@ pub struct SavedBody {
     /// `Entity.tickCount`: lived ticks of the player body (carried in memory
     /// across swaps; defaults to 0 when loaded from a player file).
     pub tick_count: i32,
+    /// `NoGravity`: the body never falls (`LivingEntity.getDefaultGravity`).
+    pub no_gravity: bool,
     /// `Invulnerable` and its `invulnerableTime` window (arismoko/horizon#916), the same
     /// tags the host's own save keeps.
     pub invulnerable: bool,
@@ -103,6 +105,7 @@ impl SavedBody {
             food_tick_timer: motion.health.food.timer,
             ticks_frozen: motion.ticks_frozen,
             tick_count: motion.health.tick_count,
+            no_gravity: motion.no_gravity,
             invulnerable: motion.health.permanently_invulnerable,
             invulnerable_time: motion.health.invulnerable_time,
             impulse: motion.impulse,
@@ -120,6 +123,7 @@ impl SavedBody {
         motion.health.food.timer = self.food_tick_timer;
         motion.ticks_frozen = self.ticks_frozen;
         motion.health.tick_count = self.tick_count;
+        motion.no_gravity = self.no_gravity;
         motion.health.permanently_invulnerable = self.invulnerable;
         motion.health.invulnerable_time = self.invulnerable_time;
         motion.impulse = self.impulse;
@@ -177,6 +181,9 @@ const GLIDE_LANDING: u8 = 20;
 pub enum GuestKind {
     Network,
     Fake,
+    /// Dedicated-server console virtual operator: hidden from players/simulation/tab/list/sleep/mobs,
+    /// captures outbound chat/actionbar/title/menu packets into an in-memory ring buffer.
+    VirtualOperator,
 }
 
 struct GuestInit {
@@ -202,7 +209,7 @@ pub enum InboxItem {
     ),
     Raw(
         Box<crate::raw_payloads::Delivery>,
-        crate::net::ingress::ReceiveLease<super::NetEvent>,
+        Option<crate::net::ingress::ReceiveLease<super::NetEvent>>,
     ),
     /// An acknowledgement retained while the player was frozen in a handover: the engine
     /// handles it without asking the `serverbound_packet` listeners, which never hear it.
@@ -235,6 +242,8 @@ pub struct GuestMove {
     /// The packet's `horizontalCollision` claim (flags bit 1), for the server
     /// body's `setOnGroundWithMovement`.
     pub horizontal_collision: bool,
+    pub vertical_collision: bool,
+    pub vertical_collision_below: bool,
     pub rests_on_ground: bool,
     pub boundary: Option<MoveBoundary>,
 }
@@ -249,6 +258,9 @@ impl GuestMove {
 pub(super) struct MoveOrigin {
     pub(super) boundary: Option<MoveBoundary>,
     pub(super) teleport: i32,
+    pub(super) horizontal_collision: bool,
+    pub(super) vertical_collision: bool,
+    pub(super) vertical_collision_below: bool,
     pub(super) rests_on_ground: bool,
 }
 
@@ -256,6 +268,16 @@ pub(super) struct MoveOrigin {
 pub fn trace_movement() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("HORIZON_TRACE_MOVEMENT").is_some_and(|v| v == "1"))
+}
+
+/// The server's distances, as a client was told them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Distances {
+    /// The view distance, which the client's own is held to.
+    pub view: i32,
+    /// The chunk radius: the view, or the far ring's.
+    pub radius: i32,
+    pub simulation: i32,
 }
 
 pub struct Guest {
@@ -276,6 +298,9 @@ pub struct Guest {
     pub chain: horizon_protocol::secure_chat::Chain,
     pub last_seen: horizon_protocol::secure_chat::LastSeenValidator,
     pub signatures: horizon_protocol::secure_chat::SignatureCache,
+    /// The message command (`/say`, `/me`, `/msg`) this player's packet left
+    /// for the hub to send (`super::hub::chat::PendingChat`).
+    pub chat: Option<super::hub::chat::PendingChat>,
     /// The hub tick the player was placed on: chunks go out from the tick
     /// after next, behind the first doTick's packets, as vanilla's do.
     pub placed_at: u64,
@@ -309,12 +334,21 @@ pub struct Guest {
     /// A mod's personal sidebar is on this client (`Game::native_sidebar`); it is gone with the
     /// connection.
     pub personal_sidebar: bool,
+    /// The number of the last personal sidebar sent or taken away, 0 before the first
+    /// (`Game::sidebar_send`).
+    pub personal_sidebar_number: u64,
     /// A mod's one-shot sidebar objective is on this client (`Game::native_send_sidebar`),
     /// apart from the personal one; it is gone with the connection.
     pub sent_sidebar_exists: bool,
+    /// As `personal_sidebar_number`, of the one-shot sidebar.
+    pub sent_sidebar_number: u64,
     /// The one-shot sidebar uses slot 1 or is waiting for the managed sidebar to clear.
     /// A world write to slot 1 ends that claim without removing the objective.
     pub sent_sidebar_claims_slot: bool,
+    /// The display slots whose per-viewer objective (`set_display_score`) this client already holds,
+    /// each with the holders that have a score on it.
+    /// It follows the connection across a hub hand-off and is gone when the connection ends.
+    pub display_objectives: crate::fast_hash::FxHashMap<u8, crate::fast_hash::FxHashSet<String>>,
     pub uuid: u128,
     pub name: String,
     /// The properties the player logged in with (`ServerPlayer.getGameProfile`).
@@ -340,6 +374,9 @@ pub struct Guest {
     pub recipe_sync: super::recipes::PlayerRecipeSync,
     /// The chunk radius this client is sent.
     pub view_distance: i32,
+    /// The server's distances this client knows, from Login on: how a hub that takes the player over sees that
+    /// they changed on the way.
+    pub(super) distances_told: Option<Distances>,
     pub position: [f64; 3],
     /// Where the player's chunk tickets stay while they are not at `position`.
     /// `None`: they are at `position`'s chunk. `Some(chunk)`: a teleport sent
@@ -357,6 +394,12 @@ pub struct Guest {
     /// `LivingEntity.yBodyRot`: the server player's stored body yaw.
     pub body_yaw: f32,
     pub on_ground: bool,
+    /// `Entity.horizontalCollision` from the last accepted move packet or server move.
+    pub horizontal_collision: bool,
+    /// `Entity.verticalCollision` from the last accepted move that checked vertical motion.
+    pub vertical_collision: bool,
+    /// `Entity.verticalCollisionBelow` from the last accepted move that checked vertical motion.
+    pub vertical_collision_below: bool,
     pub game_mode: i32,
     /// `previousPlayerGameType`: the mode left last, which the game mode
     /// switcher goes back to; none until the mode first changes.
@@ -406,6 +449,11 @@ pub struct Guest {
     /// Pending ClientboundPlayerPositionPacket id; movement is ignored until
     /// the client accepts it (ServerGamePacketListenerImpl.awaitingPositionFromClient).
     pub awaiting_teleport: Option<(i32, [f64; 3])>,
+    /// The first tick-end `Ping` sent strictly *after* the currently awaited
+    /// `Clientbound::PlayerPosition` packet. Over FIFO TCP, clients process `Ping` in
+    /// order after `PlayerPosition`; until `record.seen() >= Some(barrier)`, the teleport
+    /// has not round-tripped yet and resending with a rotated id would livelock it.
+    pub teleport_barrier_ping: Option<u64>,
     /// Whether a teleport was awaited when each `UseItemOn` still in the game's queue was read: the acceptance behind
     /// it in the same batch clears `awaiting_teleport` before the game handles the use, which vanilla judges in
     /// packet order (`handleUseItemOn`).
@@ -501,12 +549,13 @@ pub struct Guest {
     pub changes: std::sync::Mutex<Vec<(Change, Option<Worn>)>>,
     /// The pings sent to it that its client has not answered (`player_pong` hears only those).
     pub pings: std::sync::Mutex<super::ping_ledger::PingLedger>,
+    /// A Login or Respawn went out since the anticheat's `packets` last looked: the client's player is new.
+    pub new_player: std::sync::atomic::AtomicBool,
     /// It accepted a move since the last entity range checks
     /// (ServerChunkCache.move), which then check all of its pairs again.
     pub moved: bool,
-    /// The players a native mod hid from it (`Hub::hidden`) that its player
-    /// list no longer has.
-    pub tab_hidden: crate::fast_hash::FxHashSet<u128>,
+    /// Its client's player list (`Hub::sync_tab_list`).
+    pub(super) tab: super::hub::TabState,
     /// The client finished loading terrain (ServerboundPlayerLoadedPacket).
     pub loaded: bool,
     /// Since it joined or respawned, the client hasn't said it loaded the level
@@ -517,6 +566,7 @@ pub struct Guest {
     /// (ServerGamePacketListenerImpl.clientLoadedTimeoutTimer): 60 at join and
     /// after a respawn, 0 once it comes.
     pub load_timeout: u8,
+    pub(super) restart_grace: Option<std::sync::Arc<super::restart::Grace>>,
     /// The hub tick until which `loading` excuses a hovering move from floating: set at a join and
     /// a respawn, and moved by nothing else.
     pub loading_exempt_until: u64,
@@ -528,6 +578,9 @@ pub struct Guest {
     pub sent_chunks: crate::fast_hash::FxHashSet<(i32, i32)>,
     /// Sent as far-ring columns and needing a near snapshot on promotion.
     pub far_sent_chunks: crate::fast_hash::FxHashSet<(i32, i32)>,
+    /// The sent columns that went as a reference (`lan::chunk_ref`), with its hash: each may be
+    /// missed once.
+    pub referenced: crate::fast_hash::FxHashMap<(i32, i32), u64>,
     /// The near chunks the mods were told this player watches
     /// (`lan::chunk_watch`); empty while no mod listens.
     pub watched: crate::fast_hash::FxHashSet<(i32, i32)>,
@@ -543,12 +596,22 @@ pub struct Guest {
     /// column cannot starve the columns behind it.
     pub far_retry_deferred: bool,
     /// PlayerChunkSender: batches sent but not yet acknowledged, how many
-    /// may be (1 until the client's first acknowledgement, then 10), the
+    /// may be (1 until the client's first acknowledgement, then up to 10), the
     /// rate the client asks for and the chunks the next batch may hold.
     pub unacknowledged: u32,
     pub max_unacknowledged: u32,
     pub chunks_per_tick: f32,
     pub batch_quota: f32,
+    /// Batches still unacknowledged from before the last view jump: their
+    /// acknowledgements grow neither the rate nor the window.
+    pub stale_batches: u32,
+    /// Whether at least one chunk batch has been sent to this guest since login.
+    pub first_batch_sent: bool,
+    /// Observed baseline unanswered-ping floor for this connection (distinguishes
+    /// naturally high RTT from queue buildup caused by chunk bursts).
+    pub chunk_baseline_pings: Option<u64>,
+    /// Hub tick when `chunk_baseline_pings` last relaxed upward.
+    pub chunk_baseline_tick: u64,
     /// A mod's boxes of its level in which the level's blocks don't stop it (arismoko/horizon#3717): its moves
     /// are checked through them, and its body takes them at each turn. Not saved.
     pub collision_exclusions: horizon_world::collision_exclusions::CollisionExclusions,
@@ -565,6 +628,9 @@ pub struct Guest {
     pub carried_hit: Option<std::sync::Arc<crate::health::AcceptedHit>>,
     /// `Entity.tickCount` across a trip to another level (`ServerPlayer.teleport` keeps the object).
     pub carried_ticks: Option<i32>,
+    /// `Entity.isNoGravity` across a trip to another level: the flag follows
+    /// the same living body, as `carried_ticks` does.
+    pub carried_no_gravity: bool,
     /// The vehicle the player's file names (`saveParentVehicle`'s "RootVehicle"), for the next login.
     pub saved_vehicle: Option<[i32; 4]>,
     /// Server ticks `saved_vehicle` has waited, the guest ready to ride, for its vehicle to be in the world.
@@ -607,6 +673,9 @@ pub struct Guest {
     pub ender_items: Vec<Option<ItemStack>>,
     /// What a native mod's menu shows (`Slots::Native`), while one is open.
     pub native_menu: Vec<Option<ItemStack>>,
+    /// Slot by slot, a count that menu shows in place of the stack's own, kept with the
+    /// stack it was set over. Only the packet carries it; see [`super::containers::MenuIcons`].
+    pub native_menu_counts: Vec<Option<(ItemStack, u32)>>,
     pub health: f32,
     /// The saved `AbsorptionAmount`, until the player's first body on the
     /// server takes it (the body holds the live amount).
@@ -638,9 +707,16 @@ pub struct Guest {
     pub vehicle_effects: Option<(u32, Vec<SentEffect>)>,
     /// What the client believes the inventory menu holds (for change detection).
     pub menu_sent: Vec<Option<ItemStack>>,
+    /// `AbstractContainerMenu.lastSentCarried`: the carried stack the
+    /// client was last told, `None` until the first tell. Seeded with the
+    /// empty stack a fresh client starts with.
+    pub sent_carried: Option<Option<ItemStack>>,
     pub menu_state: i32,
     /// `lastSentHealth`, `lastSentFood` and `lastFoodSaturationZero`.
     pub sent_health: Option<(f32, i32, bool)>,
+    /// The exhaustion the player's client was last sent on `horizon:exhaustion_sync`.
+    /// `None` until the first send, and again after a respawn, dimension change or reconnect.
+    pub sent_exhaustion: Option<f32>,
     pub sent_xp: Option<(f32, i32, i32)>,
     /// The score (`Player.DATA_SCORE_ID`) the player's client was last sent.
     pub sent_score: i32,
@@ -649,6 +725,8 @@ pub struct Guest {
     /// defaults until either changes.
     pub sent_air: (i32, f32),
     pub sent_frozen: i32,
+    /// `Entity.DATA_NO_GRAVITY_ID` the player's client was last sent about itself.
+    pub sent_no_gravity: bool,
     /// The shared flags (Entity.DATA_SHARED_FLAGS_ID) the player's client was
     /// last sent about itself.
     pub sent_shared: i8,
@@ -681,6 +759,10 @@ pub struct Guest {
     pub last_death: Option<(String, [i32; 3])>,
     /// The last action sequence to acknowledge at the next tick (-1: none).
     pub ack_up_to: std::cell::Cell<i32>,
+    /// The blocks this client was told it got wrong since the last tick (`send_block_correction`).
+    /// Their block entities are sent after the acknowledgement. Each is of the level named: one
+    /// left over when the player changes level is not the new level's block.
+    pub corrected_blocks: std::cell::RefCell<Vec<(horizon_core::LevelName, [i32; 3])>>,
     /// The locator bar's `waypoint_transmit_range` and `waypoint_receive_range` of the body (None each
     /// without the attribute), as read when its attributes had the revision given
     /// (`lan_waypoints::guest_waypoint_attributes`).
@@ -703,6 +785,8 @@ pub struct Guest {
     /// `ServerPlayer.lastKnownClientMovement`: the last move accepted from
     /// their client, zero after a client tick without one.
     pub known_movement: [f64; 3],
+    /// Raised by each [`Self::set_known_movement`].
+    known_movements: u32,
     pub dead: bool,
     /// A cancelled die at non-positive health belongs to this body, across full restores.
     pub death_canceled: bool,
@@ -710,6 +794,9 @@ pub struct Guest {
     /// that waits for the world spawn's chunks is set up there, in whichever region ends up holding the player
     /// (a split, a merge or a hand-off may move them before then).
     pub after_arrival: Option<AfterArrival>,
+    /// What the client sent behind the packet that took the player out of their last game: the game that holds
+    /// them now does it, before anything newer of theirs.
+    pub unhandled: Vec<super::hub::HostEvent>,
     /// `LivingEntity.deathTime`: ticks since the guest died.
     pub death_time: u32,
     /// The player record is materialized for gameplay and handle lookup.
@@ -788,6 +875,9 @@ pub struct Guest {
     pub attachments: horizon_mod_runtime::attachments::ResidentAttachments,
     /// `ServerPlayer.seenCredits`: the end poem has been shown.
     pub seen_credits: bool,
+    /// `ServerPlayer.wonGame`: the End poem is showing. Vanilla has taken the player out of the level;
+    /// the player waits for its client's PERFORM_RESPAWN.
+    pub won_game: bool,
     /// `ServerPlayer.postEffects` and `postEffectsDirty`.
     pub post_effects: Vec<String>,
     pub post_effects_dirty: bool,
@@ -802,6 +892,7 @@ pub struct Guest {
     /// changed since (`progressChanged`).
     pub advancements: crate::advancements::Progress,
     pub advancements_loaded: bool,
+    pub advancements_read_failed: bool,
     pub advancements_visible: Vec<bool>,
     pub advancements_changed: std::collections::BTreeSet<usize>,
     /// The server's scoreboard as this player's client has it (lan/scoreboard.rs).
@@ -811,6 +902,14 @@ pub struct Guest {
     /// Recipes unlocked since the client was last told
     /// (`ServerRecipeBook.addRecipes` sends them).
     pub recipes_unlocked: Vec<String>,
+}
+
+/// What a client tick left as its player's known movement ([`Guest::end_movement_tick`]).
+#[derive(Clone, Copy, Debug)]
+pub struct TickMovement {
+    known: [f64; 3],
+    /// [`Guest::known_movements`] at its end.
+    movements: u32,
 }
 
 impl Guest {
@@ -893,6 +992,43 @@ impl Guest {
         guest
     }
 
+    /// Creates an opt-in server-side virtual operator actor with permission level 4,
+    /// creative abilities, no TCP socket, and a bounded in-memory packet capture sink.
+    pub fn virtual_operator(
+        conn: u32,
+        uuid: u128,
+        name: String,
+        entity_id: i32,
+        (dimension, position): (String, [f64; 3]),
+        motion: Option<PlayerMotion>,
+        sink: Arc<super::virtual_op::CaptureSink>,
+    ) -> Self {
+        let init = GuestInit {
+            conn,
+            uuid,
+            name,
+            properties: Vec::new(),
+            info: ClientInformation::new(2),
+            brand: "horizon-vop".into(),
+            sender: PlayerSender::virtual_capture(sink),
+            latency: Arc::default(),
+            address: ([127, 0, 0, 1], 0).into(),
+            expected: false,
+        };
+        let mut guest =
+            Self::with_defaults(GuestKind::VirtualOperator, init, entity_id, position, 2);
+        guest.placed = true;
+        guest.loaded = true;
+        guest.loading = false;
+        guest.load_timeout = 0;
+        guest.permission = 4;
+        guest.game_mode = CREATIVE;
+        guest.abilities.update_for_mode(CREATIVE);
+        guest.dimension = dimension.into();
+        guest.motion = motion.map(Box::new);
+        guest
+    }
+
     /// Sends the play disconnect with `reason` and keeps `text` (the reason as the log's
     /// "lost connection" line gives it, as vanilla's), once: while the disconnect is pending a
     /// second one is refused and the first reason stands. Whether this call started it.
@@ -922,6 +1058,15 @@ impl Guest {
     /// answers, and what may `perform_action`.
     pub fn is_fake(&self) -> bool {
         self.kind == GuestKind::Fake
+    }
+    /// Whether this guest is a dedicated-server virtual operator actor (`[virtual_operator]`).
+    pub fn is_virtual_operator(&self) -> bool {
+        self.kind == GuestKind::VirtualOperator
+    }
+    /// Whether packets sent directly to this guest (`Guest::send`) should be delivered:
+    /// network players over their connection, and virtual operators into their capture sink.
+    pub fn receives_packets(&self) -> bool {
+        matches!(self.kind, GuestKind::Network | GuestKind::VirtualOperator)
     }
     /// Whether the guest is online and placed in level `dimension`: one of the
     /// level's players (`ServerLevel.players`).
@@ -980,6 +1125,7 @@ impl Guest {
             chain: Default::default(),
             last_seen: Default::default(),
             signatures: Default::default(),
+            chat: None,
             placed_at: 0,
             level_entered: 0,
             last_reported: (position, [0.0, 0.0]),
@@ -994,8 +1140,11 @@ impl Guest {
             disconnect_pending: false,
             leaving: false,
             personal_sidebar: false,
+            personal_sidebar_number: 0,
             sent_sidebar_exists: false,
+            sent_sidebar_number: 0,
             sent_sidebar_claims_slot: false,
+            display_objectives: crate::fast_hash::FxHashMap::default(),
             uuid: j.uuid,
             name: j.name,
             properties: j.properties,
@@ -1008,6 +1157,7 @@ impl Guest {
             jitter_ms: 0,
             last_latency_ms: 0,
             view_distance: i32::from(j.info.view_distance).max(2).min(view_distance),
+            distances_told: None,
             info: j.info,
             brand: j.brand,
             recipe_sync: Default::default(),
@@ -1020,6 +1170,9 @@ impl Guest {
             head_yaw: 0.0,
             body_yaw: 0.0,
             on_ground: false,
+            horizontal_collision: false,
+            vertical_collision: false,
+            vertical_collision_below: false,
             game_mode: SURVIVAL,
             previous_game_mode: None,
             permission: 0,
@@ -1042,6 +1195,7 @@ impl Guest {
             spawn: None,
             respawn_elsewhere: None,
             awaiting_teleport: None,
+            teleport_barrier_ping: None,
             use_on_waits: VecDeque::new(),
             use_on_waiting: None,
             awaiting_keeps_motion: false,
@@ -1077,16 +1231,19 @@ impl Guest {
             heard_use: None,
             changes: Default::default(),
             pings: Default::default(),
+            new_player: Default::default(),
             moved: false,
-            tab_hidden: Default::default(),
+            tab: Default::default(),
             loaded: false,
             loading: true,
             load_timeout: CLIENT_LOADED_TIMEOUT,
+            restart_grace: None,
             loading_exempt_until: 0,
             unsent_exempt_until: 0,
             center: None,
             sent_chunks: Default::default(),
             far_sent_chunks: Default::default(),
+            referenced: Default::default(),
             watched: Default::default(),
             chunk_queue: Vec::new(),
             far_queue: Vec::new(),
@@ -1097,6 +1254,10 @@ impl Guest {
             max_unacknowledged: 1,
             chunks_per_tick: 9.0,
             batch_quota: 0.0,
+            stale_batches: 0,
+            first_batch_sent: false,
+            chunk_baseline_pings: None,
+            chunk_baseline_tick: 0,
             collision_exclusions: Default::default(),
             tracker: Tracker::default(),
             motion: None,
@@ -1104,6 +1265,7 @@ impl Guest {
             carried_attributes: None,
             carried_hit: None,
             carried_ticks: None,
+            carried_no_gravity: false,
             saved_vehicle: None,
             saved_vehicle_waited: 0,
             logs_kept: None,
@@ -1124,6 +1286,7 @@ impl Guest {
             craft_result: None,
             ender_items: vec![None; 27],
             native_menu: Vec::new(),
+            native_menu_counts: Vec::new(),
             health: 20.0,
             saved_absorption: None,
             food: 20,
@@ -1139,12 +1302,15 @@ impl Guest {
             sent_boss_bars: std::collections::HashMap::new(),
             vehicle_effects: None,
             menu_sent: vec![None; 46],
+            sent_carried: Some(None),
             menu_state: 0,
             sent_health: None,
+            sent_exhaustion: None,
             sent_xp: None,
             sent_score: 0,
             sent_air: (300, 0.0),
             sent_frozen: 0,
+            sent_no_gravity: false,
             sent_shared: 0,
             glide_end_unsent: false,
             glide_landing: 0,
@@ -1156,6 +1322,7 @@ impl Guest {
             sent_stuck: (0, 0),
             last_death: None,
             ack_up_to: std::cell::Cell::new(-1),
+            corrected_blocks: Default::default(),
             waypoint_ranges: std::cell::Cell::new(None),
             waypoint_icon: Default::default(),
             sent_selected: 0,
@@ -1168,9 +1335,11 @@ impl Guest {
             moves_origin: MoveOrigin::default(),
             movement_boundary: None,
             known_movement: [0.0; 3],
+            known_movements: 0,
             dead: false,
             death_canceled: false,
             after_arrival: None,
+            unhandled: Vec::new(),
             death_time: 0,
             placed: false,
             handover: None,
@@ -1197,12 +1366,14 @@ impl Guest {
             warden: Default::default(),
             attachments: Default::default(),
             seen_credits: false,
+            won_game: false,
             post_effects: Vec::new(),
             post_effects_dirty: true,
             recipe_book: Default::default(),
             selected_tab: None,
             advancements: Default::default(),
             advancements_loaded: false,
+            advancements_read_failed: false,
             advancements_visible: Vec::new(),
             advancements_changed: Default::default(),
             scoreboard: Default::default(),
@@ -1237,7 +1408,7 @@ impl Guest {
             .send_many(run.iter().filter_map(|(_, s)| s.body()));
     }
     pub fn send(&self, packet: &play::Clientbound) {
-        if !self.participates_online() {
+        if !self.receives_packets() {
             return;
         }
         if self.record.is_some() {
@@ -1250,6 +1421,8 @@ impl Guest {
             play::Clientbound::Respawn(_) | play::Clientbound::Login(_)
         ) {
             self.sender.level_changing();
+            self.new_player
+                .store(true, std::sync::atomic::Ordering::Relaxed);
         }
         if let play::Clientbound::Ping(p) = packet {
             self.pings
@@ -1273,6 +1446,32 @@ impl Guest {
         crate::raw_payloads::negotiated(
             self.sender.payload_transport(),
             head_rotation_sync::CHANNEL,
+        )
+    }
+    /// Whether the guest's play epoch has exhaustion sync negotiated (a vanilla client
+    /// never offers it, and a Horizon client offers it only when a loaded mod asked).
+    pub fn negotiated_exhaustion_sync(&self) -> bool {
+        crate::raw_payloads::negotiated(self.sender.payload_transport(), exhaustion_sync::CHANNEL)
+    }
+    /// Clear the last-sent exhaustion so the next vitals pass sends it again.
+    pub fn reset_sent_exhaustion(&mut self) {
+        self.sent_exhaustion = None;
+    }
+    /// The body's exhaustion, or the loaded body's until the first body exists.
+    pub fn exhaustion(&self) -> f32 {
+        self.motion
+            .as_ref()
+            .map(|m| m.health.food.exhaustion)
+            .or_else(|| self.loaded_body.as_ref().map(|b| b.food_exhaustion))
+            .unwrap_or(0.0)
+    }
+    /// Whether the guest's play epoch has `horizon:mod_particle_data` negotiated: it reads a
+    /// mod particle's four numbers (`ParticleData::ModData`). An older Horizon build never
+    /// offers it and is sent the name-only entry instead.
+    pub fn negotiated_mod_particle_data(&self) -> bool {
+        crate::raw_payloads::negotiated(
+            self.sender.payload_transport(),
+            horizon_protocol::mod_particle_data::CHANNEL,
         )
     }
     /// Whether the guest's play epoch has both `horizon:general_entity` and
@@ -1407,10 +1606,9 @@ impl Guest {
             C::SetEntityMotion(p) if own(p.id) => {
                 Change::Velocity(horizon_protocol::buf::LpVec3::quantize(p.velocity))
             }
-            C::Explode(p) => match p.knockback {
-                Some(k) => Change::Knockback(k),
-                None => return,
-            },
+            // An explosion's push (26.4 sends it as its own packet, ahead of the
+            // explode packet): the impulse added to the player's velocity.
+            C::AddEntityMotion(p) if own(p.id) => Change::Knockback(p.impulse),
             C::UpdateAttributes(p) if own(p.id) => {
                 let speed = self.motion.as_ref().and_then(|m| {
                     m.attributes
@@ -1515,6 +1713,32 @@ impl Guest {
     pub fn accept_move(&mut self, to: [f64; 3]) {
         self.previous_position = self.position;
         (self.position, self.held_ticket_chunk) = (to, None);
+    }
+    /// `handlePlayerKnownMovement`: a move of its own or of its vehicle was taken, or
+    /// (not `received`) taken back.
+    pub fn set_known_movement(&mut self, moved: [f64; 3], received: bool) {
+        self.known_movement = moved;
+        self.movement_this_tick = received;
+        self.known_movements = self.known_movements.wrapping_add(1);
+    }
+    /// A client tick ends (`handleClientTickEnd`): what it leaves as the known movement, none
+    /// without a move in that tick.
+    pub fn end_movement_tick(&mut self) -> TickMovement {
+        let received = std::mem::take(&mut self.movement_this_tick);
+        TickMovement {
+            known: if received {
+                self.known_movement
+            } else {
+                [0.0; 3]
+            },
+            movements: self.known_movements,
+        }
+    }
+    /// The known movement of a client tick that `end`ed, unless a move came since.
+    pub fn leave_movement_tick(&mut self, end: TickMovement) {
+        if end.movements == self.known_movements {
+            self.known_movement = end.known;
+        }
     }
     /// The chunk the player's `DistanceManager` tickets are at. Teleporting
     /// does not move them: `ServerChunkCache.move` does, and its callers are an
@@ -1671,6 +1895,7 @@ impl Guest {
             self.body_yaw = 0.0;
             self.carried_hit = None;
             self.carried_ticks = None;
+            self.carried_no_gravity = false;
             self.death_canceled = false;
             self.death_time = 0;
         }
@@ -1679,6 +1904,7 @@ impl Guest {
         if restore_all {
             self.carried_hit = m.health.accepted_hit.take();
             self.carried_ticks = Some(m.health.tick_count);
+            self.carried_no_gravity = m.no_gravity;
         }
         Some(m)
     }
@@ -1916,7 +2142,16 @@ pub fn stack_to_network(
 ) -> Option<Stack> {
     Some(network_stack(&item_id, &synced_id, s.as_ref()?))
 }
-/// `ProvidesTrimMaterial.STREAM_CODEC`, `ProvidesBannerPatterns.STREAM_CODEC`,
+
+/// Encode with the sending world's block definitions, including nested stacks.
+pub fn stack_with_blocks(
+    item_id: impl Fn(&str) -> i32,
+    synced_id: impl Fn(&str, &str) -> Option<i32>,
+    s: &Option<ItemStack>,
+    blocks: Option<&horizon_world::registry::BlockRegistry>,
+) -> Option<Stack> {
+    Some(encode_stack(&item_id, &synced_id, s.as_ref()?, blocks))
+}
 /// `AdventureModePredicate.STREAM_CODEC` and `ItemAttributeModifiers.STREAM_CODEC`:
 /// encode supported typed saved forms.
 /// A failed child discards this entire local buffer, including its prefix.
@@ -1931,44 +2166,6 @@ fn builtin_component(
     match name {
         "minecraft:attribute_modifiers" => {
             return crate::item_sync::attribute_modifiers::encode(value, ids);
-        }
-        "minecraft:provides_trim_material" => match value {
-            Tag::String(name) => {
-                let name = name.to_string().ok()?;
-                let id = ids(
-                    "minecraft:trim_material",
-                    &horizon_world::datafix::dynamic::namespaced(&name),
-                )?;
-                if id < 0 {
-                    return None;
-                }
-                w.varint(id.checked_add(1)?);
-            }
-            Tag::Compound(map) => {
-                if map.keys().any(|k| {
-                    !matches!(
-                        k.to_string().ok().as_deref(),
-                        Some("palette_id" | "description")
-                    )
-                }) {
-                    return None;
-                }
-                let Tag::String(palette) = value.get("palette_id")? else {
-                    return None;
-                };
-                let description @ Tag::String(_) = value.get("description")? else {
-                    return None;
-                };
-                w.varint(0);
-                w.string(&horizon_world::datafix::dynamic::namespaced(
-                    &palette.to_string().ok()?,
-                ));
-                w.bytes(&horizon_core::nbt::write_network(description, Default::default()).ok()?);
-            }
-            _ => return None,
-        },
-        "minecraft:provides_banner_patterns" => {
-            write_holder_set("minecraft:banner_pattern", value, ids, &mut w)?
         }
         "minecraft:can_place_on" | "minecraft:can_break" => {
             let predicates = match value {
@@ -1985,6 +2182,9 @@ fn builtin_component(
         "minecraft:consumable" => write_consumable(value, ids, &mut w)?,
         "minecraft:bees" => write_bees(value, ids, &mut w)?,
         "minecraft:block_state" => write_block_state(value, &mut w)?,
+        "minecraft:equippable" => write_equippable(value, ids, &mut w)?,
+        "minecraft:attack_range" => return attack_range(value),
+        "minecraft:death_protection" => write_death_protection(value, ids, &mut w)?,
         _ => return None,
     }
     Some(horizon_protocol::item::Component::Raw(w.data))
@@ -2017,6 +2217,12 @@ fn tag_text(value: &horizon_core::nbt::Tag) -> Option<String> {
     }
 }
 
+/// `name` as the id a client can read: a valid resource location no longer than
+/// its string may be.
+fn resource_id(name: &str) -> Option<String> {
+    horizon_client_core::identifier::parse_identifier(name).filter(|id| id.len() <= 32767)
+}
+
 /// `SoundEvent.STREAM_CODEC` (a holder) from its saved form: a registered event's
 /// name, or an event of its own (`sound_id`, optional `range`).
 fn write_sound(
@@ -2024,9 +2230,9 @@ fn write_sound(
     ids: &dyn Fn(&str, &str) -> Option<i32>,
     w: &mut horizon_protocol::buf::Writer,
 ) -> Option<()> {
-    use horizon_world::datafix::dynamic::{as_number, namespaced};
+    use horizon_world::datafix::dynamic::as_number;
     if let Some(name) = tag_text(value) {
-        let name = namespaced(&name);
+        let name = resource_id(&name)?;
         match ids("minecraft:sound_event", &name) {
             Some(id) => w.varint(id.checked_add(1)?),
             None => {
@@ -2038,7 +2244,7 @@ fn write_sound(
         return Some(());
     }
     w.varint(0);
-    w.string(&namespaced(&tag_text(value.get("sound_id")?)?));
+    w.string(&resource_id(&tag_text(value.get("sound_id")?)?)?);
     match value.get("range") {
         Some(range) => {
             w.bool(true);
@@ -2107,8 +2313,8 @@ fn write_consume_effect(
 }
 
 /// `Consumable.STREAM_CODEC` from `Consumable.CODEC`'s saved form. A field the
-/// stack leaves out is written at its codec default: 1.6 seconds, eat, the
-/// generic eat sound, particles, no effects.
+/// stack leaves out is written at its codec default: 1.6 seconds, eat, no
+/// sound, particles, no effects.
 fn write_consumable(
     value: &horizon_core::nbt::Tag,
     ids: &dyn Fn(&str, &str) -> Option<i32>,
@@ -2127,9 +2333,14 @@ fn write_consumable(
             .get("animation")
             .map_or(Some("eat".to_owned()), tag_text)?,
     )?);
+    // 26.4's `Optional<Holder<SoundEvent>>` has no default: absent means silent
+    // (old 26.3 saves are upgraded by the 26.4 datafix).
     match value.get("sound") {
-        Some(sound) => write_sound(sound, ids, w)?,
-        None => write_sound(&Tag::String("minecraft:entity.generic.eat".into()), ids, w)?,
+        Some(sound) => {
+            w.bool(true);
+            write_sound(sound, ids, w)?;
+        }
+        None => w.bool(false),
     }
     w.bool(
         value
@@ -2257,6 +2468,113 @@ fn write_tool(
     Some(())
 }
 
+/// A `Codec.BOOL` field, at its codec default when the stack leaves it out.
+fn write_flag(
+    value: Option<&horizon_core::nbt::Tag>,
+    default: bool,
+    w: &mut horizon_protocol::buf::Writer,
+) -> Option<()> {
+    w.bool(match value {
+        Some(_) => horizon_world::datafix::dynamic::as_bool_opt(value)?,
+        None => default,
+    });
+    Some(())
+}
+
+/// `ByteBufCodecs.optional` of a sound event's holder.
+fn write_optional_sound(
+    value: Option<&horizon_core::nbt::Tag>,
+    ids: &dyn Fn(&str, &str) -> Option<i32>,
+    w: &mut horizon_protocol::buf::Writer,
+) -> Option<()> {
+    w.bool(value.is_some());
+    value.map_or(Some(()), |sound| write_sound(sound, ids, w))
+}
+
+/// `ByteBufCodecs.optional` of a holder set.
+fn write_optional_holder_set(
+    registry: &str,
+    value: Option<&horizon_core::nbt::Tag>,
+    ids: &dyn Fn(&str, &str) -> Option<i32>,
+    w: &mut horizon_protocol::buf::Writer,
+) -> Option<()> {
+    w.bool(value.is_some());
+    value.map_or(Some(()), |set| write_holder_set(registry, set, ids, w))
+}
+
+/// `Equippable.STREAM_CODEC` from `Equippable.CODEC`'s saved form: the slot, the
+/// optional equip sound, asset, camera overlay and allowed entities, the five
+/// flags, then the optional shearing sound.
+fn write_equippable(
+    value: &horizon_core::nbt::Tag,
+    ids: &dyn Fn(&str, &str) -> Option<i32>,
+    w: &mut horizon_protocol::buf::Writer,
+) -> Option<()> {
+    w.varint(crate::item_sync::equipment_slot_id(&tag_text(
+        value.get("slot")?,
+    )?)?);
+    write_optional_sound(value.get("equip_sound"), ids, w)?;
+    for key in ["asset_id", "camera_overlay"] {
+        let id = value.get(key);
+        w.bool(id.is_some());
+        if let Some(id) = id {
+            w.string(&resource_id(&tag_text(id)?)?);
+        }
+    }
+    write_optional_holder_set(
+        "minecraft:entity_type",
+        value.get("allowed_entities"),
+        ids,
+        w,
+    )?;
+    for (key, default) in [
+        ("dispensable", true),
+        ("swappable", true),
+        ("damage_on_hurt", true),
+        ("equip_on_interact", false),
+        ("can_be_sheared", false),
+    ] {
+        write_flag(value.get(key), default, w)?;
+    }
+    write_optional_sound(value.get("shearing_sound"), ids, w)
+}
+
+/// `AttackRange.STREAM_CODEC`: its six floats, each at its codec default when
+/// the stack leaves it out.
+fn attack_range(value: &horizon_core::nbt::Tag) -> Option<horizon_protocol::item::Component> {
+    use horizon_items::properties::resolvable::Float;
+    let mut fields = [0.0; 6];
+    for (field, number) in fields
+        .iter_mut()
+        .zip(horizon_items::properties::attack_range::decode(value)?)
+    {
+        let Float::Constant(number) = number else {
+            return None;
+        };
+        *field = number;
+    }
+    Some(horizon_protocol::item::Component::AttackRange(fields))
+}
+
+/// `DeathProtection.STREAM_CODEC`: the effects a saved holder gets.
+fn write_death_protection(
+    value: &horizon_core::nbt::Tag,
+    ids: &dyn Fn(&str, &str) -> Option<i32>,
+    w: &mut horizon_protocol::buf::Writer,
+) -> Option<()> {
+    use horizon_core::nbt::Tag;
+    let Tag::Compound(_) = value else { return None };
+    let effects = match value.get("death_effects") {
+        Some(Tag::List(effects)) => effects.as_slice(),
+        Some(_) => return None,
+        None => &[],
+    };
+    w.varint(i32::try_from(effects.len()).ok()?);
+    effects
+        .iter()
+        .try_for_each(|effect| write_consume_effect(effect, ids, w))
+}
+
 /// `ByteBufCodecs.holderSet`: tags or direct registry entries, without item-id remapping.
 fn write_holder_set(
     registry: &str,
@@ -2272,7 +2590,7 @@ fn write_holder_set(
                 return None;
             }
             w.varint(0);
-            w.string(&horizon_world::datafix::dynamic::namespaced(tag));
+            w.string(&resource_id(tag)?);
             return Some(());
         }
     }
@@ -2578,11 +2896,13 @@ fn write_effect_details(effect: &horizon_core::nbt::Tag, w: &mut horizon_protoco
     let flag =
         |key: &str, default: bool| crate::save::number(effect.get(key)).map_or(default, |v| v != 0);
     let visible = flag("show_particles", true);
-    w.varint(
-        crate::save::number(effect.get("amplifier"))
-            .unwrap_or(0)
-            .clamp(0, 255) as i32,
-    );
+    // The saved amplifier is the codec's unsigned byte: a byte of -56 is
+    // 200, as the local potion accessor reads it, not a signed -56.
+    let amplifier = match effect.get("amplifier") {
+        Some(horizon_core::nbt::Tag::Byte(amp)) => i32::from(*amp as u8),
+        other => crate::save::number(other).unwrap_or(0).clamp(0, 255) as i32,
+    };
+    w.varint(amplifier);
     w.varint(crate::save::number(effect.get("duration")).unwrap_or(0) as i32);
     w.bool(flag("ambient", false));
     w.bool(visible);
@@ -2593,11 +2913,120 @@ fn write_effect_details(effect: &horizon_core::nbt::Tag, w: &mut horizon_protoco
         write_effect_details(hidden, w);
     }
 }
+/// The components `network_stack` writes through `builtin_component`.
+const BUILTIN_COMPONENTS: [(&str, i32); 10] = {
+    use horizon_protocol::item::component::*;
+    [
+        ("minecraft:can_place_on", CAN_PLACE_ON),
+        ("minecraft:can_break", CAN_BREAK),
+        // The client predicts mining with the stack's own tool and shows
+        // the stack's own attribute modifiers (#14641).
+        ("minecraft:tool", TOOL),
+        ("minecraft:consumable", CONSUMABLE),
+        ("minecraft:attribute_modifiers", ATTRIBUTE_MODIFIERS),
+        // A hive item's bees: its tooltip, its bundle weight and whether
+        // it stacks all read them.
+        ("minecraft:bees", BEES),
+        // A block item's state: a hive's honey level, a statue's pose.
+        ("minecraft:block_state", BLOCK_STATE),
+        // Equipment and combat: where the stack is worn and what it looks like
+        // there, and how it hits, blocks and saves its holder (#27689).
+        ("minecraft:equippable", EQUIPPABLE),
+        ("minecraft:attack_range", ATTACK_RANGE),
+        ("minecraft:death_protection", DEATH_PROTECTION),
+    ]
+};
+
+/// The components `network_stack` writes one by one.
+const WRITTEN_COMPONENTS: [&str; 41] = [
+    "minecraft:custom_data",
+    "minecraft:max_stack_size",
+    "minecraft:max_damage",
+    "minecraft:damage",
+    "minecraft:unbreakable",
+    "minecraft:custom_name",
+    "minecraft:item_name",
+    "minecraft:item_model",
+    "minecraft:lore",
+    "minecraft:rarity",
+    "minecraft:enchantments",
+    "minecraft:custom_model_data",
+    "minecraft:tooltip_display",
+    "minecraft:repair_cost",
+    "minecraft:enchantment_glint_override",
+    "minecraft:glider",
+    "minecraft:tooltip_style",
+    "minecraft:kinetic_weapon",
+    "minecraft:stored_enchantments",
+    "minecraft:dyed_color",
+    "minecraft:map_id",
+    "minecraft:map_post_processing",
+    "minecraft:charged_projectiles",
+    "minecraft:bundle_contents",
+    "minecraft:potion_contents",
+    "minecraft:suspicious_stew_effects",
+    "minecraft:writable_book_content",
+    "minecraft:written_book_content",
+    "minecraft:trim",
+    "minecraft:instrument",
+    "minecraft:ominous_bottle_amplifier",
+    "minecraft:lodestone_tracker",
+    "minecraft:firework_explosion",
+    "minecraft:fireworks",
+    "minecraft:profile",
+    "minecraft:banner_patterns",
+    "minecraft:base_color",
+    "minecraft:container",
+    "minecraft:painting/variant",
+    "minecraft:sign_text_front",
+    "minecraft:sign_text_back",
+];
+
+/// Whether `network_stack` can send a stack's own value of a built-in component.
+fn has_encoder(name: &str) -> bool {
+    has_hand_encoder(name) || crate::item_sync::codec::shape(name).is_some()
+}
+
+/// Whether `network_stack` writes `name` itself rather than by its description.
+fn has_hand_encoder(name: &str) -> bool {
+    BUILTIN_COMPONENTS.iter().any(|(known, _)| *known == name) || WRITTEN_COMPONENTS.contains(&name)
+}
+
+/// The components `network_stack` has already said it cannot send.
+static UNSENT_COMPONENTS: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Whether `name` is new to `reported`, which keeps it from then on.
+fn first_report(
+    reported: &std::sync::Mutex<std::collections::BTreeSet<String>>,
+    name: &str,
+) -> bool {
+    let mut reported = reported.lock().unwrap_or_else(|e| e.into_inner());
+    !reported.contains(name) && reported.insert(name.to_owned())
+}
+
+/// A built-in component's id.
+fn component_kind(name: &str) -> Option<i32> {
+    let at = horizon_protocol::item::component::NAMES
+        .iter()
+        .position(|known| *known == name)?;
+    Some(at as i32)
+}
+
 /// Convert a borrowed item template with the same component codecs as inventory slots.
 pub(super) fn network_stack(
     item_id: &dyn Fn(&str) -> i32,
     synced_id: &dyn Fn(&str, &str) -> Option<i32>,
     s: &ItemStack,
+) -> Stack {
+    encode_stack(item_id, synced_id, s, None)
+}
+
+fn encode_stack(
+    item_id: &dyn Fn(&str) -> i32,
+    synced_id: &dyn Fn(&str, &str) -> Option<i32>,
+    s: &ItemStack,
+    blocks: Option<&horizon_world::registry::BlockRegistry>,
 ) -> Stack {
     let enchantment_id = |name: &str| synced_id("minecraft:enchantment", name);
     let mut stack = Stack::new(item_id(&s.item), s.count as i32);
@@ -2659,7 +3088,10 @@ pub(super) fn network_stack(
         // Glider too: the client starts a glide on its own (`LocalPlayer.aiStep`:
         // `tryToStartFallFlying` reads `canGlideUsing`), so a chestplate given
         // `glider` by a command or a mod glides only if its client sees it.
-        if d.other("minecraft:glider").is_some() {
+        if matches!(
+            d.other("minecraft:glider"),
+            Some(horizon_core::nbt::Tag::Compound(_))
+        ) {
             stack.added.push((
                 horizon_protocol::item::component::GLIDER,
                 horizon_protocol::item::Component::Unit,
@@ -2674,43 +3106,7 @@ pub(super) fn network_stack(
                 .push((horizon_protocol::item::component::KINETIC_WEAPON, component));
         }
         // These built-ins use their own stream codecs, not the custom NBT route.
-        for (name, kind) in [
-            (
-                "minecraft:provides_trim_material",
-                horizon_protocol::item::component::PROVIDES_TRIM_MATERIAL,
-            ),
-            (
-                "minecraft:provides_banner_patterns",
-                horizon_protocol::item::component::PROVIDES_BANNER_PATTERNS,
-            ),
-            (
-                "minecraft:can_place_on",
-                horizon_protocol::item::component::CAN_PLACE_ON,
-            ),
-            (
-                "minecraft:can_break",
-                horizon_protocol::item::component::CAN_BREAK,
-            ),
-            // The client predicts mining with the stack's own tool and shows
-            // the stack's own attribute modifiers (#14641).
-            ("minecraft:tool", horizon_protocol::item::component::TOOL),
-            (
-                "minecraft:consumable",
-                horizon_protocol::item::component::CONSUMABLE,
-            ),
-            (
-                "minecraft:attribute_modifiers",
-                horizon_protocol::item::component::ATTRIBUTE_MODIFIERS,
-            ),
-            // A hive item's bees: its tooltip, its bundle weight and whether
-            // it stacks all read them.
-            ("minecraft:bees", horizon_protocol::item::component::BEES),
-            // A block item's state: a hive's honey level, a statue's pose.
-            (
-                "minecraft:block_state",
-                horizon_protocol::item::component::BLOCK_STATE,
-            ),
-        ] {
+        for (name, kind) in BUILTIN_COMPONENTS {
             // `StackData::other` answers "!name" from the list alone (it is none of the fields it answers by
             // name): read it there, without building the key text for each built-in and stack.
             if d.other
@@ -2724,6 +3120,41 @@ pub(super) fn network_stack(
                 stack.added.push((kind, component));
             }
         }
+        let template = |tag: &horizon_core::nbt::Tag| {
+            let inner = horizon_items::item_data::template_from(tag)?;
+            if &*inner.item == "minecraft:air" || item_id(&inner.item) <= 0 {
+                return None;
+            }
+            let mut w = horizon_protocol::buf::Writer::new();
+            <horizon_protocol::item::Template as horizon_protocol::buf::Codec<_>>::write(
+                &encode_stack(item_id, synced_id, &inner, blocks),
+                &mut w,
+            );
+            Some(w.data)
+        };
+        let codec = crate::item_sync::codec::Encode {
+            blocks,
+            id: synced_id,
+            template: &template,
+            sound: &|value, w| write_sound(value, synced_id, w),
+            holder_set: &|registry, value, w| write_holder_set(registry, value, synced_id, w),
+        };
+        let described = |name: &str, value: &horizon_core::nbt::Tag| {
+            let bytes = crate::item_sync::codec::shape(name)?.encode(value, &codec)?;
+            Some((
+                component_kind(name)?,
+                horizon_protocol::item::Component::Raw(bytes),
+            ))
+        };
+        // Kept in its own field rather than among `other`.
+        if d.pot_decorations.is_some()
+            && let Some(value) = horizon_items::item_data::components_tag(0, Some(d))
+                .as_ref()
+                .and_then(|c| c.get("minecraft:pot_decorations"))
+            && let Some(added) = described("minecraft:pot_decorations", value)
+        {
+            stack.added.push(added);
+        }
         for (name, value) in &d.other {
             let (removed, kind) = match name.strip_prefix('!') {
                 Some(kind) => (true, kind),
@@ -2733,7 +3164,9 @@ pub(super) fn network_stack(
                 // Resolve every removal through the peer's canonical registry, including
                 // built-ins without a modelled value. Earlier codec branches may have
                 // already recorded this removal.
-                if let Some(id) = synced_id("minecraft:data_component_type", kind)
+                if let Some(id) = crate::item_sync::codec::shape(kind)
+                    .and_then(|_| component_kind(kind))
+                    .or_else(|| synced_id("minecraft:data_component_type", kind))
                     && !stack.removed.contains(&id)
                 {
                     stack.removed.push(id);
@@ -2746,6 +3179,14 @@ pub(super) fn network_stack(
                 } else {
                     log::warn!("Cannot send custom component {kind} to this peer");
                 }
+            } else if !has_hand_encoder(kind)
+                && let Some(added) = described(kind, value)
+            {
+                stack.added.push(added);
+            } else if !has_encoder(kind) && first_report(&UNSENT_COMPONENTS, kind) {
+                log::warn!(
+                    "Item component {kind} has no network encoder: clients see the item's default"
+                );
             }
         }
         if let Some(rgb) = d.dyed_color {
@@ -2820,6 +3261,10 @@ pub(super) fn network_stack(
             let hide = display
                 .and_then(|t| crate::save::number(t.get("hide_tooltip")))
                 .is_some_and(|v| v != 0);
+            let split = display
+                .and_then(|t| t.get("split_lines"))
+                .and_then(crate::item_data::component_bool)
+                .unwrap_or(true);
             let mut hidden: Vec<i32> = match display.and_then(|t| t.get("hidden_components")) {
                 Some(horizon_core::nbt::Tag::List(names)) => names
                     .iter()
@@ -2838,7 +3283,11 @@ pub(super) fn network_stack(
             }
             stack.added.push((
                 horizon_protocol::item::component::TOOLTIP_DISPLAY,
-                horizon_protocol::item::Component::TooltipDisplay { hide, hidden },
+                horizon_protocol::item::Component::TooltipDisplay {
+                    split,
+                    hide,
+                    hidden,
+                },
             ));
         }
         // `painting/variant`: a reference into the synced registry.
@@ -2961,7 +3410,7 @@ pub(super) fn network_stack(
             let charged = d
                 .charged
                 .iter()
-                .map(|c| network_stack(item_id, synced_id, c))
+                .map(|c| encode_stack(item_id, synced_id, c, blocks))
                 .collect();
             stack.added.push((
                 horizon_protocol::item::component::CHARGED_PROJECTILES,
@@ -2976,7 +3425,12 @@ pub(super) fn network_stack(
             let slots: Vec<(i32, Stack)> = d
                 .container
                 .iter()
-                .map(|(slot, s)| (i32::from(*slot), network_stack(item_id, synced_id, s)))
+                .map(|(slot, s)| {
+                    (
+                        i32::from(*slot),
+                        encode_stack(item_id, synced_id, s, blocks),
+                    )
+                })
                 .collect();
             // The saved list names only the filled slots; the codec counts them
             // all, from the first to the last that holds one.
@@ -3008,7 +3462,7 @@ pub(super) fn network_stack(
             let contents = d
                 .bundle_contents
                 .iter()
-                .map(|c| network_stack(item_id, synced_id, c))
+                .map(|c| encode_stack(item_id, synced_id, c, blocks))
                 .collect();
             stack.added.push((
                 horizon_protocol::item::component::BUNDLE_CONTENTS,
@@ -3025,7 +3479,10 @@ pub(super) fn network_stack(
                 },
             ));
         }
-        if let Some(w) = &d.written {
+        if let Some(w) = &d.written
+            && w.generation <= 3
+            && w.title.encode_utf16().count() <= 32
+        {
             stack.added.push((
                 horizon_protocol::item::component::WRITTEN_BOOK_CONTENT,
                 horizon_protocol::item::Component::WrittenBook(
@@ -3041,7 +3498,7 @@ pub(super) fn network_stack(
                                 .map(|p| horizon_protocol::text::literal(p))
                                 .collect()
                         },
-                        resolved: true,
+                        resolved: w.resolved,
                         ..Default::default()
                     },
                 ),
@@ -3201,24 +3658,37 @@ pub(super) fn network_stack(
 /// `ResolvableProfile.CODEC` read from its saved form (a bare name, or a compound with `name`,
 /// `id` and `properties`), for its stream codec.
 fn profile_component(t: &horizon_core::nbt::Tag) -> Option<horizon_protocol::item::Component> {
+    if !matches!(
+        t,
+        horizon_core::nbt::Tag::String(_) | horizon_core::nbt::Tag::Compound(_)
+    ) {
+        return None;
+    }
     let p = crate::entity_nbt::profile_from_nbt(t)?;
-    Some(horizon_protocol::item::Component::Profile(
-        horizon_protocol::item::Profile {
-            name: p.name,
-            id: p.uuid,
-            properties: p
-                .properties
-                .into_iter()
-                .map(|p| (p.name, p.value, p.signature))
-                .collect(),
-            skin: horizon_protocol::item::SkinPatch {
-                body: p.body,
-                cape: p.cape,
-                elytra: p.elytra,
-                slim: p.slim,
-            },
+    if t.get("name").is_some() && p.name.is_none()
+        || t.get("id").is_some() && p.uuid.is_none()
+        || t.get("model")
+            .is_some_and(|v| !matches!(tag_text(v).as_deref(), Some("slim" | "wide")))
+    {
+        return None;
+    }
+    let profile = horizon_protocol::item::Profile {
+        name: p.name,
+        id: p.uuid,
+        properties: p
+            .properties
+            .into_iter()
+            .map(|p| (p.name, p.value, p.signature))
+            .collect(),
+        skin: horizon_protocol::item::SkinPatch {
+            body: p.body,
+            cape: p.cape,
+            elytra: p.elytra,
+            slim: p.slim,
         },
-    ))
+    };
+    crate::item_sync::valid_profile(&profile)
+        .then_some(horizon_protocol::item::Component::Profile(profile))
 }
 
 /// A player on the server: its name, id and profile properties.
@@ -3315,11 +3785,26 @@ pub use reach::{
 };
 
 #[cfg(test)]
+#[path = "guest_component_tests.rs"]
+mod component_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use horizon_core::nbt::Tag;
     use horizon_protocol::buf::{Codec, Reader, Writer};
     use horizon_protocol::item::{Component, component};
+
+    fn round_trip_slot(sent: Option<Stack>) -> Stack {
+        let mut writer = Writer::new();
+        horizon_protocol::item::Slot::write(&sent, &mut writer);
+        let mut reader = Reader::new(&writer.data);
+        let received = horizon_protocol::item::Slot::read(&mut reader)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reader.remaining(), 0);
+        received
+    }
 
     /// A player head's `minecraft:profile` reaches the client: by name, by name and id with a
     /// textures property, and a head with no properties takes the skin of the player who is on.
@@ -3465,10 +3950,8 @@ mod tests {
             spawn: play::SpawnInfo {
                 dimension_type: 1,
                 dimension: "minecraft:the_nether".into(),
-                seed: 1,
                 game_type: 0,
                 previous_game_type: None,
-                debug: false,
                 flat: false,
                 last_death: None,
                 portal_cooldown: 0,
@@ -3515,6 +3998,7 @@ mod tests {
         let mut w = horizon_protocol::buf::Writer::new();
         w.f32(3.2);
         w.varint(8);
+        w.bool(true);
         w.varint(301);
         w.bool(false);
         w.varint(1);
@@ -3530,7 +4014,18 @@ mod tests {
         w.f32(1.0);
         assert_eq!(bytes, w.data);
         let (defaults, _) = parse_snbt("{}").unwrap();
-        assert!(builtin_component("minecraft:consumable", &defaults, &ids).is_some());
+        let Some(horizon_protocol::item::Component::Raw(default_bytes)) =
+            builtin_component("minecraft:consumable", &defaults, &ids)
+        else {
+            panic!("default consumable not written");
+        };
+        let mut dw = horizon_protocol::buf::Writer::new();
+        dw.f32(1.6);
+        dw.varint(1);
+        dw.bool(false);
+        dw.bool(true);
+        dw.varint(0);
+        assert_eq!(default_bytes, dw.data);
         let (unknown, _) = parse_snbt(r#"{animation:"juggle"}"#).unwrap();
         assert!(builtin_component("minecraft:consumable", &unknown, &ids).is_none());
     }
@@ -3571,12 +4066,8 @@ mod tests {
             stack
                 .added
                 .push((component::CAN_BREAK, Component::Raw(bytes)));
-            let mut w = Writer::new();
-            horizon_protocol::item::Slot::write(&Some(stack), &mut w);
-            let mut r = Reader::new(&w.data);
-            let decoded = horizon_protocol::item::Slot::read(&mut r).unwrap().unwrap();
+            let decoded = round_trip_slot(Some(stack));
             assert!(decoded.component(component::CAN_BREAK).is_some());
-            assert_eq!(r.remaining(), 0);
         }
         for input in [
             r#"{blocks:"minecraft:chest",unknown:1}"#,
@@ -3738,12 +4229,7 @@ mod tests {
             },
             &Some(item),
         );
-        let mut writer = Writer::new();
-        horizon_protocol::item::Slot::write(&sent, &mut writer);
-        let mut reader = Reader::new(&writer.data);
-        let mut received = horizon_protocol::item::Slot::read(&mut reader)
-            .unwrap()
-            .unwrap();
+        let mut received = round_trip_slot(sent);
         received.removed.sort_unstable();
         assert_eq!(received.removed, [4, 10, 300]);
         assert!(received.added.is_empty());
@@ -3763,12 +4249,7 @@ mod tests {
             .other
             .push(("minecraft:lore".into(), Tag::List(lines.clone())));
         let sent = stack_to_network(|_| 7, |_, _| None, &Some(item));
-        let mut writer = Writer::new();
-        horizon_protocol::item::Slot::write(&sent, &mut writer);
-        let mut reader = Reader::new(&writer.data);
-        let received = horizon_protocol::item::Slot::read(&mut reader)
-            .unwrap()
-            .unwrap();
+        let received = round_trip_slot(sent);
         assert_eq!(
             received.component(component::LORE),
             Some(&Component::Lore(lines))
@@ -3781,12 +4262,7 @@ mod tests {
         item.data_mut()
             .set_other("minecraft:glider", Some(Tag::Compound(Default::default())));
         let sent = stack_to_network(|_| 7, |_, _| None, &Some(item));
-        let mut writer = Writer::new();
-        horizon_protocol::item::Slot::write(&sent, &mut writer);
-        let mut reader = Reader::new(&writer.data);
-        let received = horizon_protocol::item::Slot::read(&mut reader)
-            .unwrap()
-            .unwrap();
+        let received = round_trip_slot(sent);
         // A unit component: the client reads its presence (`glider_and_slot`).
         assert!(received.component(component::GLIDER).is_some());
     }
@@ -3797,12 +4273,7 @@ mod tests {
         item.data_mut()
             .set_other("minecraft:rarity", Some(Tag::String("epic".into())));
         let sent = stack_to_network(|_| 7, |_, _| None, &Some(item));
-        let mut writer = Writer::new();
-        horizon_protocol::item::Slot::write(&sent, &mut writer);
-        let mut reader = Reader::new(&writer.data);
-        let received = horizon_protocol::item::Slot::read(&mut reader)
-            .unwrap()
-            .unwrap();
+        let received = round_trip_slot(sent);
         assert_eq!(
             received.component(component::RARITY),
             Some(&Component::Int(3))
@@ -3819,13 +4290,7 @@ mod tests {
         let mut item = ItemStack::new("minecraft:stick", 1);
         item.data_mut().custom_name = Some(name.clone());
         let sent = stack_to_network(|_| 7, |_, _| None, &Some(item));
-        let mut writer = Writer::new();
-        horizon_protocol::item::Slot::write(&sent, &mut writer);
-        let mut reader = Reader::new(&writer.data);
-        let received = horizon_protocol::item::Slot::read(&mut reader)
-            .unwrap()
-            .unwrap();
-        assert_eq!(reader.remaining(), 0);
+        let received = round_trip_slot(sent);
         assert_eq!(
             received.component(component::CUSTOM_NAME),
             Some(&Component::Text(name))
@@ -3866,6 +4331,7 @@ mod tests {
         assert_eq!(
             sent.component(component::TOOLTIP_DISPLAY),
             Some(&Component::TooltipDisplay {
+                split: true,
                 hide: true,
                 hidden: vec![component::ENCHANTMENTS, component::LORE],
             })
@@ -3884,6 +4350,7 @@ mod tests {
         assert_eq!(
             sent.component(component::TOOLTIP_DISPLAY),
             Some(&Component::TooltipDisplay {
+                split: true,
                 hide: false,
                 hidden: vec![component::LORE, component::BANNER_PATTERNS],
             })
@@ -3910,7 +4377,6 @@ mod tests {
 
     #[test]
     fn custom_potion_contents_reach_the_client() {
-        use horizon_protocol::buf::Writer;
         let synced_id = |registry: &str, name: &str| match (registry, name) {
             ("minecraft:mob_effect", "minecraft:speed") => Some(1),
             _ => None,
@@ -3933,12 +4399,13 @@ mod tests {
                 rest: Vec::new(),
             })
         );
-        // A colour, a speed II effect for 600 ticks (the default particles and
-        // icon), an effect the connection has no id for, and a name: with no type.
+        // A colour, an effect for 600 ticks whose saved unsigned amplifier
+        // byte is 200 (the default particles and icon), an effect the
+        // connection has no id for, and a name: with no type.
         let effect = |id: &str| {
             Tag::compound([
                 ("id", Tag::String(id.into())),
-                ("amplifier", Tag::Byte(1)),
+                ("amplifier", Tag::Byte(-56)),
                 ("duration", Tag::Int(600)),
             ])
         };
@@ -3954,7 +4421,7 @@ mod tests {
         // ambient, particles, icon, no hidden effect) then the optional name.
         let mut tail = Writer::new();
         tail.varint(1);
-        for v in [1, 1, 600] {
+        for v in [1, 200, 600] {
             tail.varint(v);
         }
         for b in [false, true, true, false] {
@@ -4141,6 +4608,94 @@ mod tests {
         assert!(!g.within_interaction_range(&context, [2, 64, 0], 4.0));
     }
 
+    /// `within_block_range` reads the guest's `BLOCK_INTERACTION_RANGE`
+    /// attribute, not the survival/creative defaults `may_reach_block`
+    /// falls back to without a body: a modified range reaches further at
+    /// the same buffer.
+    #[test]
+    fn within_block_range_reads_the_guests_block_interaction_range() {
+        let Some((_assets, resources)) = resources() else {
+            return;
+        };
+        let mut g = guest_at([0.5, 64.0, 0.5]);
+        // Survival (4.5 + 1 from the eyes): five blocks off horizontally,
+        // not one further.
+        assert!(g.within_block_range([5, 64, 0], 1.0));
+        assert!(!g.within_block_range([6, 64, 0], 1.0));
+        // `/attribute ... block_interaction_range base set 9`.
+        let mut m = PlayerMotion::new(&resources, Vec3::new(0.5, 64.0, 0.5)).unwrap();
+        set_base(&mut m, "minecraft:block_interaction_range", 9.0);
+        g.motion = Some(Box::new(m));
+        assert!(g.within_block_range([10, 64, 0], 1.0));
+        assert!(!g.within_block_range([11, 64, 0], 1.0));
+    }
+
+    /// The `reach` cases of tools/test_special_attack_parity.py: the guest
+    /// check against vanilla `Player.isWithinBlockInteractionRange`, one
+    /// `reach <bool>` row per case. Only the harness's run of this binary
+    /// (its env var set) reaches this; without it, it does nothing.
+    #[test]
+    #[ignore = "needs prepared resources and HORIZON_REACH_CASES=INPUT,OUTPUT"]
+    fn reach_cases_without_world_startup() {
+        let Some(spec) = std::env::var_os("HORIZON_REACH_CASES") else {
+            return;
+        };
+        let spec = spec.to_string_lossy();
+        let (input, output) = spec
+            .split_once(',')
+            .expect("HORIZON_REACH_CASES=INPUT,OUTPUT");
+        let text = std::fs::read_to_string(input).expect("reach cases input");
+        let Some((_assets, resources)) = resources() else {
+            panic!("prepared resources required for reach cases");
+        };
+        let mut rows = Vec::new();
+        for line in text.lines() {
+            let case: serde_json::Value = serde_json::from_str(line).expect("reach case json");
+            let Some(op) = case.get("reach") else {
+                continue;
+            };
+            let pos = &op["player"];
+            let at = [
+                pos[0].as_f64().unwrap(),
+                pos[1].as_f64().unwrap(),
+                pos[2].as_f64().unwrap(),
+            ];
+            let mut g = guest_at(at);
+            let creative = op["creative"].as_bool().unwrap_or(false);
+            if creative {
+                g.game_mode = CREATIVE;
+            }
+            if op["body"].as_bool().unwrap_or(true) {
+                let mut m = PlayerMotion::new(&resources, Vec3::new(at[0], at[1], at[2])).unwrap();
+                if let Some(base) = op["base"].as_f64() {
+                    set_base(&mut m, "minecraft:block_interaction_range", base);
+                }
+                if creative {
+                    m.set_modifier(
+                        "minecraft:block_interaction_range",
+                        "minecraft:creative_mode_block_range",
+                        0.5,
+                        "add_value",
+                        true,
+                    )
+                    .unwrap();
+                }
+                g.motion = Some(Box::new(m));
+            }
+            let target = &op["pos"];
+            let t = [
+                target[0].as_i64().unwrap() as i32,
+                target[1].as_i64().unwrap() as i32,
+                target[2].as_i64().unwrap() as i32,
+            ];
+            rows.push(format!(
+                "reach {}",
+                g.within_block_range(t, op["buffer"].as_f64().unwrap_or(0.0))
+            ));
+        }
+        std::fs::write(output, rows.join("\n") + "\n").unwrap();
+    }
+
     /// A shulker box's `minecraft:container` crosses to a guest, so its
     /// tooltip can list the items it holds (#2979).
     #[test]
@@ -4153,13 +4708,7 @@ mod tests {
         let id = |name: &str| if name.ends_with(":diamond") { 22 } else { 7 };
 
         let sent = stack_to_network(id, |_, _| None, &Some(boxed));
-        let mut writer = Writer::new();
-        horizon_protocol::item::Slot::write(&sent, &mut writer);
-        let mut reader = Reader::new(&writer.data);
-        let received = horizon_protocol::item::Slot::read(&mut reader)
-            .unwrap()
-            .unwrap();
-        assert_eq!(reader.remaining(), 0);
+        let received = round_trip_slot(sent);
 
         let Some(Component::Raw(bytes)) = received.component(component::CONTAINER) else {
             panic!("the stack carried no container component");
@@ -4358,5 +4907,24 @@ mod tests {
         guest.body_yaw = 412.5;
         guest.tick_head_turn(false);
         assert_eq!(guest.body_yaw, 410.0);
+    }
+
+    /// Respawn, dimension change and reconnect clear the last-sent exhaustion so the
+    /// next vitals pass sends it again. Production reset paths call
+    /// [`Guest::reset_sent_exhaustion`].
+    #[test]
+    fn resetting_sent_exhaustion_asks_for_another_send() {
+        let mut guest = guest_at([0.5, 64.0, 0.5]);
+        assert_eq!(guest.sent_exhaustion, None);
+        guest.sent_exhaustion = Some(1.25);
+        assert!(!horizon_protocol::exhaustion_sync::changed(
+            guest.sent_exhaustion,
+            1.25
+        ));
+        guest.reset_sent_exhaustion();
+        assert!(horizon_protocol::exhaustion_sync::changed(
+            guest.sent_exhaustion,
+            1.25
+        ));
     }
 }

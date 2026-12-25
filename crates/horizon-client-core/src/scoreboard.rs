@@ -9,7 +9,7 @@ use crate::{
 };
 use horizon_core::nbt::Tag;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 #[path = "scoreboard_sync.rs"]
 pub mod sync;
@@ -428,15 +428,22 @@ pub const SLOT_SIDEBAR: &str = "sidebar";
 pub const SLOT_BELOW_NAME: &str = "below_name";
 /// Every `DisplaySlot` name, in id order.
 pub fn display_slots() -> Vec<String> {
-    let mut v: Vec<String> = ["list", "sidebar", "below_name"]
-        .iter()
-        .map(|s| (*s).to_owned())
-        .collect();
-    v.extend(team_colors().map(|c| format!("sidebar.team.{c}")));
-    v
+    display_slot_names().to_vec()
+}
+/// [`display_slots`], built once: for what runs every tick.
+pub fn display_slot_names() -> &'static [String] {
+    static NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        let mut v: Vec<String> = ["list", "sidebar", "below_name"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        v.extend(team_colors().map(|c| format!("sidebar.team.{c}")));
+        v
+    })
 }
 pub fn display_slot_valid(name: &str) -> bool {
-    display_slots().iter().any(|s| s == name)
+    display_slot_names().iter().any(|s| s == name)
 }
 
 // ---- teams ---------------------------------------------------------------
@@ -844,6 +851,8 @@ pub struct Scoreboard {
     /// `teamsByName` in its iterator order (`getPlayerTeams()`).
     pub teams: Vec<Team>,
     team_order: OpenOrder,
+    /// Team name to its index in `teams`; rebuilt whenever `teams` is reordered.
+    team_index: HashMap<String, usize>,
     team_of: BTreeMap<String, String>,
 }
 impl Default for Scoreboard {
@@ -857,6 +866,7 @@ impl Default for Scoreboard {
             display: BTreeMap::new(),
             teams: Vec::new(),
             team_order: OpenOrder::default(),
+            team_index: HashMap::new(),
             team_of: BTreeMap::new(),
         }
     }
@@ -877,6 +887,16 @@ impl Scoreboard {
     }
     fn reorder_teams(&mut self) {
         ranked(&mut self.teams, &self.team_order, |t| &t.name);
+        self.rebuild_team_index();
+    }
+    fn rebuild_team_index(&mut self) {
+        self.team_index.clear();
+        self.team_index.extend(
+            self.teams
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (t.name.clone(), i)),
+        );
     }
     /// Charged bytes of the objectives and teams kept ([`MAX_SCOREBOARD_BYTES`]).
     /// Scores are not charged: they are bounded per objective by the board
@@ -1101,6 +1121,17 @@ impl Scoreboard {
             })
             .collect()
     }
+    /// Borrowed [`Self::list_scores`]: the HUD sidebar filters and keeps a
+    /// handful of rows every frame, so it must not clone every holder's
+    /// display and number format on a board with thousands of entries.
+    pub fn scores_for<'a>(
+        &'a self,
+        objective: &'a str,
+    ) -> impl Iterator<Item = (&'a str, &'a Score)> + 'a {
+        self.holder_order.iter().filter_map(move |owner| {
+            Some((owner.as_str(), self.scores.get(owner)?.get(objective)?))
+        })
+    }
     /// A holder's scores as (objective, value) in objective order.
     pub fn holder_scores(&self, holder: &str) -> Vec<(&Objective, i32)> {
         let Some(s) = self.scores.get(holder) else {
@@ -1122,10 +1153,11 @@ impl Scoreboard {
 
     // teams
     pub fn team(&self, name: &str) -> Option<&Team> {
-        self.teams.iter().find(|t| t.name == name)
+        self.team_index.get(name).and_then(|&i| self.teams.get(i))
     }
     pub fn team_mut(&mut self, name: &str) -> Option<&mut Team> {
-        self.teams.iter_mut().find(|t| t.name == name)
+        let &i = self.team_index.get(name)?;
+        self.teams.get_mut(i)
     }
     pub fn add_team(&mut self, name: &str) -> &mut Team {
         if self.team(name).is_none() {
@@ -1158,6 +1190,7 @@ impl Scoreboard {
         // Appended in arrival order, no re-rank: re-sorting per peer add made
         // building a many-team board quadratic. The streamed order (saving,
         // spectator list) still comes from `team_order` (see `teams_streamed`).
+        self.team_index.insert(name.to_owned(), self.teams.len());
         self.teams.push(Team::new(name));
         self.team_order.insert(name);
         self.team_mut(name)
@@ -1171,7 +1204,7 @@ impl Scoreboard {
     }
     /// `removePlayerTeam`: its members no longer have a team.
     pub fn remove_team(&mut self, name: &str) {
-        let Some(at) = self.teams.iter().position(|t| t.name == name) else {
+        let Some(&at) = self.team_index.get(name) else {
             return;
         };
         let team = self.teams.remove(at);
@@ -1195,10 +1228,8 @@ impl Scoreboard {
         }
         self.remove_from_team(player);
         self.team_of.insert(player.to_owned(), team.to_owned());
-        match self.team_mut(team) {
-            Some(t) => t.players.insert(player),
-            None => false,
-        }
+        self.team_mut(team)
+            .is_some_and(|t| t.players.insert(player))
     }
     pub fn remove_from_team(&mut self, player: &str) -> bool {
         let Some(team) = self.team_of.remove(player) else {
@@ -1485,6 +1516,20 @@ pub use horizon_assets::component_codec::{canonical_component, canonical_style};
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn display_slot_names_are_vanillas_in_id_order() {
+        // DisplaySlot: list, sidebar, below_name, then sidebar.team.<color> in ChatFormatting order.
+        let slots = super::display_slots();
+        assert_eq!(slots.len(), 19);
+        assert_eq!(
+            &slots[..4],
+            ["list", "sidebar", "below_name", "sidebar.team.black"]
+        );
+        assert_eq!(slots[18], "sidebar.team.white");
+        assert_eq!(super::display_slot_names(), slots.as_slice());
+        assert!(super::display_slot_valid("sidebar.team.red"));
+        assert!(!super::display_slot_valid("sidebar.team.none"));
+    }
     use super::*;
     /// #14279: `PlayerTeam`'s `displayNameStyle` puts the team's name on hover
     /// and as insertion; `getFormattedDisplayName` brackets the name in it.
@@ -1697,6 +1742,34 @@ mod tests {
         // removeObjective keeps the holder, now without scores.
         assert_eq!(sb.tracked(), vec!["Steve".to_owned()]);
         assert!(sb.holder_scores("Steve").is_empty());
+    }
+
+    #[test]
+    fn team_lookup_follows_add_remove_and_order() {
+        let mut sb = Scoreboard::default();
+        for i in 0..300 {
+            assert!(sb.try_add_team(&format!("team{i}")).is_some());
+        }
+        for i in 0..300 {
+            let name = format!("team{i}");
+            assert_eq!(sb.team(&name).map(|t| t.name.as_str()), Some(name.as_str()));
+        }
+        // Local `add_team` reorders the vec; lookups must still find each team.
+        for i in 300..330 {
+            sb.add_team(&format!("team{i}"));
+        }
+        for i in 0..330 {
+            let name = format!("team{i}");
+            assert_eq!(sb.team(&name).map(|t| t.name.as_str()), Some(name.as_str()));
+        }
+        assert!(sb.add_to_team("Steve", "team42"));
+        assert_eq!(sb.players_team("Steve").unwrap().name, "team42");
+        sb.remove_team("team42");
+        assert!(sb.team("team42").is_none());
+        assert!(sb.players_team("Steve").is_none());
+        assert_eq!(sb.team("team329").unwrap().name, "team329");
+        sb.team_mut("team329").unwrap().color = Some("red".into());
+        assert_eq!(sb.team("team329").unwrap().color.as_deref(), Some("red"));
     }
 
     #[test]

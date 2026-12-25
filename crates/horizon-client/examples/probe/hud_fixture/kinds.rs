@@ -227,6 +227,8 @@ fn decor(c: &Value, atlas: &HudAtlas) -> Vec<GuiDraw> {
     let d = ItemDecorations {
         count: count as u32,
         count_text: c["countText"].as_str().map(str::to_owned),
+        count_color: None,
+        shrink_wide_count: false,
         bar: hud_overlays::damage_bar(int(c, "damage", 0), max_damage),
         cooldown,
     };
@@ -293,6 +295,12 @@ fn overlays(c: &Value, w: i32, h: i32, state: &mut serde_json::Map<String, Value
         screen_effect_scale: float(c, "screenEffectScale", 1.0),
     };
     let mut scope = float(c, "scopeScale", 0.5);
+    hud_overlays::update_scope_scale(
+        &mut scope,
+        inputs.first_person,
+        inputs.scoping,
+        inputs.game_time_delta,
+    );
     let mut out = hud_overlays::camera_overlays(w, h, &inputs, &mut scope);
     out.extend(hud_overlays::sleep_overlay(w, h, int(c, "sleepTimer", 0)));
     state.insert("scopeScale".into(), serde_json::json!(scope));

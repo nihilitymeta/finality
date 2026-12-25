@@ -12,6 +12,7 @@ use super::Game;
 use crate::game::native_entity_refs::tests::with_game;
 use crate::game::native_item_places::tests::{guest, open_to_lan};
 use horizon_client::{
+    block_entity_anim::Shulker,
     chunk::Chunk,
     first_person::Hand,
     items::ItemStack,
@@ -20,8 +21,9 @@ use horizon_client::{
     sprint::Keys,
     world::World,
 };
-use horizon_core::geometry::Vec3;
+use horizon_core::geometry::{Aabb, Vec3};
 use horizon_protocol::packets::play::{self, Clientbound as C, Serverbound as S};
+use horizon_world::entity_move::MoverType;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, mpsc};
 
@@ -205,6 +207,23 @@ pub(super) fn live(log: &std::path::Path) -> horizon_anticheat::Config {
         ..Default::default()
     };
     c.alerts = false;
+    // The replay's share of a tick is wall clock too.
+    (
+        c.budget.max_replay_ticks_per_server_tick,
+        c.budget.max_tick_budget_us,
+    ) = (0, 0);
+    // A flight is judged from its first tick, inside what a join or a teleport is given.
+    c.grace = horizon_anticheat::GraceConfig {
+        join_ms: 0.0,
+        respawn_ms: 0.0,
+        teleport_ms: 0.0,
+        dimension_change_ms: 0.0,
+        gamemode_change_ms: 0.0,
+        chunk_load_ms: 0.0,
+        server_lag_ms: 0.0,
+        knockback_ms: 0.0,
+        vehicle_transition_ms: 0.0,
+    };
     // The timer measures the wall clock: a test ticks as fast as it can.
     c.timer.enabled = false;
     c.prediction.mode = horizon_anticheat::CheckMode::LogOnly;
@@ -292,14 +311,33 @@ pub(super) enum Lie {
     /// In the air on every tick that is a multiple of this: up as a jump is, and the move says
     /// it stands on the ground.
     GroundClaim(u64),
+    /// Held here, on nothing, saying it stands on the ground.
+    Stand(Vec3),
 }
 
 /// When a client's Riptide trident launches it: wet only, after this many ticks of charge, with
 /// the level's strength this many times. A vanilla client's is `(true, 10, 1.0)`.
 pub(super) type LaunchRule = (bool, u32, f64);
 
+/// The client's copy of an entity it can stand on.
+pub(super) struct Copy {
+    /// Where the server last said it is (`VecDeltaCodec`'s base).
+    base: [f64; 3],
+    pub(super) at: Vec3,
+    /// `InterpolationHandler`: the ticks left to reach `base`.
+    steps: u32,
+}
+
+/// The box a lid sweeps in a tick and how far it moves who is in it.
+pub(super) type LidPush = (Aabb, Vec3);
+
+/// The client's speed along x and z where a block pushes it out.
+pub(super) type Push = fn(&World, Vec3) -> [Option<f64>; 2];
+
 /// One client and the server it plays on.
 pub(super) struct Bench {
+    /// The boats the server sent the client, by id.
+    pub(super) boats: BTreeMap<i32, Copy>,
     pub(super) client: PlayerMotion,
     /// The client's own copy of the world: what the server sent it.
     world: World,
@@ -330,6 +368,8 @@ pub(super) struct Bench {
     pub(super) heard_blocks: Vec<u64>,
     pub(super) wet: bool,
     pub(super) rule: LaunchRule,
+    /// `LocalPlayer.moveTowardsClosestSpace` as the test has it, from the client's own blocks.
+    pub(super) push: Option<Push>,
     /// Counts for the report.
     pub(super) teleports: u32,
     pub(super) launches: u32,
@@ -409,6 +449,7 @@ impl Bench {
         client.server_owns_glide = true;
         client.invulnerable = true;
         let mut bench = Self {
+            boats: BTreeMap::new(),
             client,
             world,
             rx,
@@ -432,6 +473,7 @@ impl Bench {
             heard_blocks: Vec::new(),
             wet: false,
             rule: (true, 10, 1.0),
+            push: None,
             teleports: 0,
             launches: 0,
             excused: 0,
@@ -536,6 +578,9 @@ impl Bench {
 
     /// One server tick, and what it sent the client put on its way.
     pub(super) fn server_tick(&mut self, game: &mut Game<'_>) {
+        let anticheat = game.lan.as_mut().unwrap().hub.anticheat.as_mut().unwrap();
+        let now = self.server_ticks as f64 * 50.0;
+        anticheat.set_test_clock_ms(now);
         game.tick_lan(false);
         self.server_ticks += 1;
         let bodies: Vec<Vec<u8>> = self
@@ -568,12 +613,11 @@ impl Bench {
                 .as_deref()
                 .is_some_and(|m| m.auto_spin_attack_ticks > 0),
         );
-        let tick = host.hub.ticks;
         let vl = (
             g.anticheat
-                .vl(&self.config, horizon_anticheat::Check::Prediction, tick),
+                .vl_at(&self.config, horizon_anticheat::Check::Prediction, now),
             g.anticheat
-                .vl(&self.config, horizon_anticheat::Check::Blatant, tick),
+                .vl_at(&self.config, horizon_anticheat::Check::Blatant, now),
         );
         if vl.0 > self.vl.0 + 1.0e-4 {
             self.prediction_ticks.push(self.server_ticks);
@@ -585,7 +629,7 @@ impl Bench {
     }
 
     /// The client handles what the server sent it by now, in order.
-    fn handle(&mut self, game: &mut Game<'_>) {
+    pub(super) fn handle(&mut self, game: &mut Game<'_>) {
         while let Some((due, _)) = self.waiting.front()
             && *due <= self.ticks
         {
@@ -645,10 +689,44 @@ impl Bench {
                         self.client.sprinting = flags & 0x08 != 0;
                     }
                 }
+                // ClientPacketListener.handleUpdateAttributes: the movement speed has the modifiers
+                // sent, the sprint's too, whatever the client's own sprint did since.
+                C::UpdateAttributes(p) if p.id == self.client.entity_id => {
+                    let speed = self
+                        .client
+                        .attributes
+                        .key("minecraft:movement_speed")
+                        .map(|k| k.attribute().registry_id());
+                    if let Some(sent) = p.values.iter().find(|v| Some(v.attribute) == speed) {
+                        let sprint = (sent.modifiers.iter()).any(|m| m.id == "minecraft:sprinting");
+                        self.client.set_sprint_modifier(sprint).unwrap();
+                    }
+                }
                 // The server ended the use (eaten, or stopped): entity event 9.
                 C::EntityEvent(p) if p.id == self.client.entity_id && p.event == 9 => {
                     self.using = None;
                 }
+                C::AddEntity(p) if p.id != self.client.entity_id => {
+                    let [x, y, z] = p.position;
+                    let copy = Copy {
+                        base: p.position,
+                        at: Vec3::new(x, y, z),
+                        steps: 0,
+                    };
+                    self.boats.insert(p.id, copy);
+                }
+                C::MoveEntityPos(play::MoveEntityPos(m))
+                | C::MoveEntityPosRot(play::MoveEntityPosRot(m)) => {
+                    if let (Some(copy), Some(delta)) = (self.boats.get_mut(&m.id), &m.delta) {
+                        (copy.base, copy.steps) = (delta.end(copy.base), 3);
+                    }
+                }
+                C::EntityPositionSync(p) => {
+                    if let Some(copy) = self.boats.get_mut(&p.id) {
+                        (copy.base, copy.steps) = (p.path.end(), 3);
+                    }
+                }
+                C::RemoveEntities(p) => self.boats.retain(|id, _| !p.ids.contains(id)),
                 C::BlockUpdate(p) => self.heard_block(p.pos, p.state),
                 C::SectionBlocksUpdate(p) => {
                     for change in p.changes {
@@ -741,7 +819,7 @@ impl Bench {
                 Self::send(
                     game,
                     S::PlayerAction(play::PlayerAction {
-                        action: 7,
+                        action: 8,
                         pos: [0; 3],
                         direction: 0,
                         sequence: 0,
@@ -814,8 +892,16 @@ impl Bench {
             Self::send(game, S::PlayerInput(play::PlayerInput { flags: input }));
         }
         let before = self.client.position;
+        if let Some(push) = self.push {
+            self.client.nudge = push(&self.world, before);
+        }
+        let boats: Vec<_> = self
+            .boats
+            .values()
+            .map(|copy| crate::game::boats::Boat::bounds_at(copy.at))
+            .collect();
         MotionWorld {
-            entities: &[],
+            entities: &boats,
             player: &mut self.client,
             scene: &mut self.world,
             assets: &game.pack.assets,
@@ -829,6 +915,16 @@ impl Bench {
         }
         .controlled_simulation_tick(keys(input))
         .unwrap();
+        for copy in self.boats.values_mut().filter(|copy| copy.steps > 0) {
+            let to = Vec3::new(copy.base[0], copy.base[1], copy.base[2]);
+            let step = to.subtract(copy.at).scale(1.0 / f64::from(copy.steps));
+            copy.steps -= 1;
+            copy.at = if copy.steps == 0 {
+                to
+            } else {
+                copy.at.add_vector(step)
+            };
+        }
         if let Some(ticks) = self.using.as_mut() {
             *ticks += 1;
         }
@@ -848,6 +944,10 @@ impl Bench {
         {
             self.client.position.y = before.y + 0.42;
             self.client.velocity.y = 0.333;
+            claim = true;
+        }
+        if let Some(Lie::Stand(at)) = lie {
+            (self.client.position, self.client.velocity) = (at, Vec3::ZERO);
             claim = true;
         }
         let c = &self.client;
@@ -931,13 +1031,63 @@ impl Bench {
         self.launches += 1;
     }
 
+    /// `ShulkerBoxBlockEntity.tick` on the client: the box at `at` has its lid at `lid`, and pushed
+    /// the player by `push` if it is in the way (after its move was sent, as block entities tick).
+    pub(super) fn lid(
+        &mut self,
+        game: &Game<'_>,
+        at: [i32; 3],
+        lid: Shulker,
+        push: Option<LidPush>,
+    ) {
+        self.world.shulkers.insert(at, lid);
+        let Some((area, step)) = push else { return };
+        let c = self.client.position;
+        let body = Aabb::new(
+            Vec3::new(c.x - 0.3, c.y, c.z - 0.3),
+            Vec3::new(c.x + 0.3, c.y + 1.8, c.z + 0.3),
+        );
+        if body.intersects(area) {
+            self.moved_by(game, MoverType::ShulkerBox, step);
+        }
+    }
+
+    /// A block of the client's own moves the player by `step`.
+    pub(super) fn moved_by(&mut self, game: &Game<'_>, mover: MoverType, step: Vec3) {
+        // A piston's limit is by the tick.
+        self.world.game_time = self.ticks as i64;
+        let mut motion = MotionWorld {
+            entities: &[],
+            player: &mut self.client,
+            scene: &mut self.world,
+            assets: &game.pack.assets,
+            collision_binding: game.collision,
+            resources: game.motion,
+            health: &game.health_resources,
+            loop_context: &game.loop_context,
+            damage_hooks: &game.damage_hooks,
+            tag_items: None,
+            block_registries: None,
+        };
+        match mover {
+            MoverType::Piston => motion.piston_push(step),
+            _ => motion.lid_push(mover, step),
+        }
+        .unwrap();
+    }
+
     /// A block the server changed, in the client's copy from now.
-    fn heard_block(&mut self, [x, y, z]: [i32; 3], state: i32) {
+    pub(super) fn heard_block(&mut self, [x, y, z]: [i32; 3], state: i32) {
         let state = horizon_world::registry::BlockStateId(state as u32);
         self.world.set(x, y, z, state).unwrap();
         if self.heard_blocks.last() != Some(&self.ticks) {
             self.heard_blocks.push(self.ticks);
         }
+    }
+
+    /// The block at a place in the client's copy.
+    pub(super) fn block(&self, [x, y, z]: [i32; 3]) -> horizon_world::registry::BlockStateId {
+        self.world.block(x, y, z)
     }
 
     /// The anticheat's log, once the run is over.
@@ -1395,10 +1545,8 @@ pub(super) fn charge(
     move |i, _| {
         let act = if i == at {
             Some(Act::Use(Hand::Main))
-        } else if i == at + held {
-            Some(Act::Release)
         } else {
-            None
+            (i == at + held).then_some(Act::Release)
         };
         (0, 20.0, -80.0, act, None, !together.contains(&i))
     }
@@ -1557,4 +1705,85 @@ fn a_false_ground_claim_is_still_the_ground_checks() {
     );
     assert!(ground >= 5, "{}", claims.lines.join("\n"));
     assert!(prediction >= 5, "{}", claims.lines.join("\n"));
+}
+
+/// A carrot clicked on stone can't be planted and is eaten: the server ties the meal to the tick of
+/// the block packet, with either hand. A click that starts none leaves its tick alone.
+#[test]
+fn a_meal_started_on_a_block_marks_the_tick_of_its_packet() {
+    if std::env::var_os("HORIZON_TEST_RESOURCES").is_none() {
+        return;
+    }
+    for (item, off_hand) in [("carrot", false), ("carrot", true), ("stick", false)] {
+        mod_platform::testing::with_mods(Vec::new().into(), || {
+            with_game(|game| {
+                let at = Vec3::new(8.5, f64::from(FLOOR), 8.5);
+                let mut floor = |put: &mut dyn FnMut(i32, i32, i32, &str)| {
+                    blocks(Terrain::Ice, &mut Rng::new(1), put);
+                };
+                let mut bench = Bench::new(game, &mut floor, at);
+                let stack = ItemStack::new(&format!("minecraft:{item}"), 8);
+                let hub = &mut game.lan.as_mut().unwrap().hub;
+                hub.update_guest(CONN, |g| {
+                    if off_hand {
+                        g.offhand = Some(stack);
+                    } else {
+                        g.inventory[g.selected] = Some(stack);
+                    }
+                    g.food = 10;
+                })
+                .unwrap();
+                Bench::send(
+                    game,
+                    S::UseItemOn(play::UseItemOn {
+                        hand: i32::from(off_hand),
+                        pos: [8, FLOOR - 1, 9],
+                        face: 1,
+                        cursor: [0.5, 1.0, 0.5],
+                        inside: false,
+                        world_border: false,
+                        sequence: 9000,
+                    }),
+                );
+                bench.client_tick(game, 0, 0.0, 0.0, None, None);
+                bench.server_tick(game);
+                let g = game.lan.as_ref().unwrap().hub.guest(CONN).unwrap();
+                let record = g.record.as_deref().unwrap();
+                let used: Vec<_> = record.ticks().filter(|t| t.used == Some(true)).collect();
+                if item == "carrot" {
+                    assert_eq!(used.len(), 1, "off hand {off_hand}");
+                    assert_eq!(used[0].slowed, Some((0.2, true)));
+                    assert_eq!(g.heard_use, Some(off_hand));
+                } else {
+                    assert!(used.is_empty() && g.heard_use.is_none());
+                }
+                assert_eq!(record.awaiting_judgement(), 0);
+                // A dead player's click is dropped before anything judges it.
+                game.lan
+                    .as_mut()
+                    .unwrap()
+                    .hub
+                    .update_guest(CONN, |g| {
+                        g.record.as_mut().unwrap().block_used(9001);
+                        g.dead = true;
+                    })
+                    .unwrap();
+                game.lan_guest_packet(
+                    CONN,
+                    S::UseItemOn(play::UseItemOn {
+                        hand: 0,
+                        pos: [8, FLOOR - 1, 9],
+                        face: 1,
+                        cursor: [0.5, 1.0, 0.5],
+                        inside: false,
+                        world_border: false,
+                        sequence: 9001,
+                    }),
+                );
+                let g = game.lan.as_ref().unwrap().hub.guest(CONN).unwrap();
+                assert_eq!(g.record.as_ref().unwrap().awaiting_judgement(), 0);
+                bench.finish(game);
+            });
+        });
+    }
 }

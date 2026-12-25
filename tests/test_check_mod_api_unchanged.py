@@ -124,6 +124,36 @@ class CompareTests(unittest.TestCase):
         self.assertIn("Internals removed and failing (1):", text)
         self.assertIn("removed only when tools/mod_api_removed_internals.txt lists its path", text)
 
+    def test_a_method_moved_to_another_module_names_the_line_that_keeps_it(self):
+        method = lambda path: (f"horizon_x::a::{path}", "method", "01", {})
+        base = internals(method("Thing<'_>::moved"), method("Thing<'_>::gone"), method("Other::moved"),
+                         ("horizon_x::a::Left", "struct", "01", {}), method("Left::moved"))
+        with tempfile.TemporaryDirectory() as root:
+            source, declared = Path(root, "crates/horizon-x/src/a"), Path(root, gate.DECLARED)
+            source.mkdir(parents=True)
+            declared.parent.mkdir(parents=True)
+            source.with_suffix(".rs").write_text("pub struct Thing<'a>(&'a u8);\nmod part;\n", encoding="utf-8")
+            Path(source, "part.rs").write_text(
+                "use super::*;\nimpl<'a> Thing<'a> {\n    pub(super) fn moved(&self) {}\n}\n"
+                "pub struct Left;\nimpl Left {\n    fn moved(&self) {}\n}\n"
+                "impl From<Other> for Thing<'_> {\n    fn gone(&self) {}\n}\n", encoding="utf-8")
+            # A type of the same name, in a module beside and in one below.
+            own = "use super::*;\npub struct Thing;\nimpl Thing {\n    fn moved(&self) {}\n}\n"
+            Path(source, "own.rs").write_text(own, encoding="utf-8")
+            Path(source.parent, "b.rs").write_text(own.replace("pub struct Thing;", ""), encoding="utf-8")
+            line = "horizon_x::a::part::Thing"
+            for listed, named in (("", True), (line + "\n", False)):
+                with self.subTest(listed=listed):
+                    declared.write_text(listed, encoding="utf-8")
+                    status, text = self.run_compare({"internals.json": base}, {"internals.json": internals()},
+                                                    allow_added=True, head_root=root)
+                    self.assertEqual(status, 1)
+                    self.assertEqual(f"them, in {gate.DECLARED}\n  {line}\n" in text, named, text)
+                    self.assertNotIn("own::Thing", text)
+                    self.assertNotIn("b::Thing", text)
+                    self.assertNotIn("part::Other", text)
+                    self.assertNotIn("part::Left", text)
+
     def test_a_listed_internals_removal_passes(self):
         for allow_added in (False, True):
             with self.subTest(allow_added=allow_added):
@@ -560,6 +590,79 @@ class CompareTests(unittest.TestCase):
             "held-Existing::stop#cd", "held-Existing::stop#ef")
         self.assertEqual(self.run_compare(base, head, allow_added=True)[0], 1)
 
+    def test_missing_handler_for_an_existing_parameter_needs_its_export_and_an_unchanged_call(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        role = root / "crates/horizon-mod-vocab/src/wire/traits/SkinProcessor.export"
+        role.parent.mkdir(parents=True)
+        call = ('fn register(&mut self, p0: std::sync::Arc<dyn crate :: SkinProcessor>) { let r = '
+                'host_import!("SkinProcessors::register#ab", 5u32, w); }\n')
+        base = {"wire_guest_generated.rs": call + self.guest_dispatch((857, 858, 862, 861))}
+        wire = (call + self.handler_view("SkinProcessor") + self.held_handler_impl("SkinProcessor")
+                + self.guest_dispatch((857, 859, 863, 862), self.handler_arm("SkinProcessor")))
+
+        def compare(text):
+            return self.run_compare(base, {"wire_guest_generated.rs": text}, allow_added=True, head_root=root)
+
+        self.assertEqual(compare(wire)[0], 1)
+        role.write_text("Callback for a registered skin processor.\n", encoding="utf-8")
+        status, message = compare(wire)
+        self.assertEqual(status, 0, message)
+        self.assertEqual(compare(wire.replace("register#ab", "register#cd"))[0], 1)
+        self.assertEqual(compare(wire.replace("p0:", "p1:"))[0], 1)
+
+    def test_a_newly_registered_handler_trait_without_a_call_passes(self):
+        # A new capability's handler (a Create-style kinetic one): no host call takes it, but the
+        # vocabulary registers it with handler!, which explains its view line, held impl and arm.
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        vocab = root / "crates/horizon-mod-vocab/src/wire/wire_handlers.rs"
+        vocab.parent.mkdir(parents=True)
+        vocab.write_text('handler!(dyn SkinProcessor, "SkinProcessor");\n', encoding="utf-8")
+        base = {"wire_guest_generated.rs": (
+            self.handler_view("Existing") + self.handler_load("Existing", "Box")
+            + self.handler_load("Existing", "std::sync::Arc")
+            + self.held_handler_impl("Existing") + self.guest_dispatch((857, 858, 862, 861)))}
+        head = {"wire_guest_generated.rs": (
+            self.handler_view("Existing") + self.handler_load("Existing", "Box")
+            + self.handler_load("Existing", "std::sync::Arc")
+            + self.held_handler_impl("Existing")
+            + self.handler_view("SkinProcessor") + self.handler_load("SkinProcessor", "Box")
+            + self.handler_load("SkinProcessor", "std::sync::Arc")
+            + self.held_handler_impl("SkinProcessor")
+            + self.guest_dispatch((857, 859, 863, 862), self.handler_arm("SkinProcessor")))}
+        status, text = self.run_compare(base, head, allow_added=True, head_root=root)
+        self.assertEqual(status, 0, text)
+        self.assertIn("Handler traits added with them (accepted): SkinProcessor", text)
+        # A stored snapshot's marker names the root it was made from, which on another run is the
+        # head's own checkout; reading the base's registration there must not hide the new one.
+        status, text = self.run_compare(base, head, allow_added=True, base_root=root, head_root=root)
+        self.assertEqual(status, 0, text)
+
+    def test_a_newly_registered_handler_traits_block_item_and_entity_providers_go_with_it(self):
+        # A new energy-style handler is answered for blocks, items and entities: no host call takes
+        # the provider of each, generic over it, so its lines are explained by the trait's handler!.
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        vocab = root / "crates/horizon-mod-vocab/src/wire/wire_handlers.rs"
+        vocab.parent.mkdir(parents=True)
+        vocab.write_text('handler!(dyn SkinProcessor, "SkinProcessor");\n', encoding="utf-8")
+        existing = (self.handler_view("Existing") + self.handler_load("Existing", "Box")
+                    + self.handler_load("Existing", "std::sync::Arc") + self.held_handler_impl("Existing"))
+        providers = ("BlockCapabilityProvider < dyn crate :: SkinProcessor >",
+                     "ItemCapabilityProvider < dyn crate :: SkinProcessor >",
+                     "EntityCapabilityProvider < dyn crate :: SkinProcessor , Option < crate :: Direction > >")
+        added = "".join(self.handler_view(name) + self.handler_load(name, "Box") + self.held_handler_impl(name)
+                        for name in ("SkinProcessor", *providers))
+        arms = self.handler_arm("SkinProcessor") + "".join(
+            self.handler_arm(name).replace("877632237", str(877632238 + index))
+            for index, name in enumerate(providers))
+        base = {"wire_guest_generated.rs": existing + self.guest_dispatch((857, 858, 862, 861))}
+        head = {"wire_guest_generated.rs": existing + added + self.guest_dispatch((857, 859, 863, 862), arms)}
+        status, text = self.run_compare(base, head, allow_added=True, head_root=root)
+        self.assertEqual(status, 0, text)
+        self.assertIn("Handler traits added with them (accepted): SkinProcessor", text)
+
     def test_an_added_handler_trait_with_the_call_that_takes_it_passes(self):
         # register_skin_processors: SkinProcessors::register takes an `Arc<dyn SkinProcessor>`, which brings the
         # trait's view line and its method's dispatch arm.
@@ -629,9 +732,10 @@ class CompareTests(unittest.TestCase):
                 with self.subTest(name, borrowed=arm is self.BORROWED_ARM):
                     self.assertEqual(self.compare_hook_addition(records, arm, edit), 1)
 
-    def compare_bumped_hook(self, edit, with_note=True, note_id="hook:dimension_transition_screen_draw"):
+    def compare_bumped_hook(self, edit, with_note=True, note_id="hook:dimension_transition_screen_draw",
+                            versions=(None, 2), published=lambda: ({"dimension_transition_screen_draw"}, {"other"})):
         """The gate's status for the base's dispatch against one whose first arm changed and whose later
-        records moved up by one, as a version bump's arm would."""
+        records moved up by one, as a version bump's arm would. `versions` are the hook's on each side."""
         snaps = Snapshots(self)
         base_root = Path(snaps.tmp.name, "base-root")
         head_root = Path(snaps.tmp.name, "head-root")
@@ -641,6 +745,13 @@ class CompareTests(unittest.TestCase):
         if with_note:
             (head_changes / "bumped-hook.toml").write_text(
                 f'ids = ["{note_id}"]\nwhy = "x"\nmigrate = "y"\n', encoding="utf-8")
+        for root, version in zip((base_root, head_root), versions):
+            declarations = root / gate.HOOK_DECLARATIONS
+            declarations.mkdir(parents=True)
+            written = f"        version = {version}\n" if version else ""
+            (declarations / "dimension_transition_screen_draw.rs").write_text(
+                f'pub trait Hooks {{\n    /// Mods ask for `hook_version = 9`.\n    #[hook(\n        side = "client",\n'
+                f"{written}    )]\n    fn dimension_transition_screen_draw();\n}}\n", encoding="utf-8")
         hooks = [{"name": name, "neoforge": "none"} for name in (
             "dimension_transition_screen_draw", "effect_particle_modification", "enchantment_level_set")]
         catalog = json.dumps({"hooks": hooks})
@@ -648,7 +759,24 @@ class CompareTests(unittest.TestCase):
                 "wire_guest_generated.rs": self.guest_dispatch((857, 858, 862, 861))}
         head = {"catalog.json": catalog,
                 "wire_guest_generated.rs": edit(self.guest_dispatch((857, 859, 863, 862)))}
-        return snaps.run(base, head, listed={}, allow_added=True, base_root=base_root, head_root=head_root)
+        return snaps.run(base, head, listed={}, allow_added=True, base_root=base_root, head_root=head_root,
+                         published=published)
+
+    def test_a_noted_hook_changes_its_arm_only_with_a_higher_version_or_unpublished(self):
+        def edit(dispatch):
+            return dispatch.replace("let p1_0: f32", "let p1_0: mod_api::BlockPos")
+
+        def unreadable():
+            raise OSError("no releases")
+        for versions in ((None, None), (None, 1), (2, 2), (3, 2)):
+            with self.subTest(versions=versions):
+                status, text = self.compare_bumped_hook(edit, versions=versions)
+                self.assertEqual(status, 1, text)
+                self.assertIn("Published in an SDK", text)
+                self.assertEqual(self.compare_bumped_hook(edit, versions=versions, published=unreadable)[0], 1)
+                status, text = self.compare_bumped_hook(
+                    edit, versions=versions, published=lambda: ({"other"}, {"other"}))
+                self.assertEqual(status, 0, text)
 
     def test_a_version_bumped_hook_named_by_a_new_note_may_change_its_arm(self):
         for note_id in ("hook:dimension_transition_screen_draw", "method:Hooks::dimension_transition_screen_draw"):
@@ -658,6 +786,46 @@ class CompareTests(unittest.TestCase):
                     note_id=note_id)
                 self.assertEqual(status, 0, text)
                 self.assertIn("version-bumped with a change note (accepted): dimension_transition_screen_draw", text)
+
+    def test_a_hook_known_by_another_wire_name_is_the_same_hook(self):
+        ids = {name: gate.export_id("BlockPart", name) for name in ("poked", "poked_v1", "poked_v2")}
+
+        def guest(names, arms):
+            table = " ".join(f'crate::HookId::{variant} => "{name}",' for variant, name in names)
+            return (f"pub fn hook_name(id: crate::HookId) -> &'static str {{ match id {{ {table} }} }}\n"
+                    f"{gate.GUEST_DISPATCH} input) {{ match id {{\n" + "".join(
+                        f"{number} => {{ let receiver = crate::wire::guest::handler::<dyn crate :: BlockPart>"
+                        f"(input.take()?)?; let answer = receiver.{hook}(); }}\n" for number, hook in arms)
+                    + "_ => return Err(x),\n}}\n")
+
+        plain = guest([("Poked", "poked"), ("PokedV2", "poked_v2")],
+                      [(ids["poked"], "poked"), (ids["poked_v2"], "poked_v2")])
+        renamed = guest([("Poked", "poked_v1"), ("PokedV2", "poked")],
+                        [(ids["poked_v1"], "poked"), (ids["poked"], "poked_v2")])
+        with tempfile.TemporaryDirectory() as directory:
+            hooks = Path(directory, gate.HOOK_DECLARATIONS)
+            hooks.mkdir(parents=True)
+            for name, wire in (("poked", "poked_v1"), ("poked_v2", "poked")):
+                (hooks / f"{name}.rs").write_text(
+                    f'pub trait Hooks {{\n    #[hook(\n        side = "both",\n        wire = "{wire}",\n    )]\n'
+                    f"    fn {name}();\n}}\n")
+            (hooks / "without.rs").write_text('pub trait Hooks {\n    #[hook(side = "both")]\n    fn other();\n}\n')
+            names = gate.hook_wire_names(directory)
+
+            def git(*args):
+                return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                                       "-c", "commit.gpgsign=false", *args],
+                                      cwd=directory, check=True, capture_output=True, text=True).stdout.strip()
+            git("init", "-q")
+            git("add", "-A")
+            git("commit", "-q", "--no-verify", "-m", "x")
+            # The tree a stored snapshot was made from is another one by the time it is compared with.
+            shutil.rmtree(hooks)
+            with mock.patch.object(gate, "git", git):
+                self.assertEqual(gate.hook_wire_names(directory, "HEAD"), names)
+        self.assertEqual(names, {"poked": "poked_v1", "poked_v2": "poked"})
+        self.assertEqual(gate.guest_wire_by_rust_names(renamed, names), plain)
+        self.assertEqual(gate.guest_wire_by_rust_names(plain, {}), plain)
 
     def test_a_version_bump_beside_a_changed_other_arm_fails(self):
         status, _ = self.compare_bumped_hook(
@@ -669,6 +837,14 @@ class CompareTests(unittest.TestCase):
         status, _ = self.compare_bumped_hook(
             lambda dispatch: dispatch.replace("let p1_0: f32", "let p1_0: mod_api::BlockPos"), with_note=False)
         self.assertEqual(status, 1)
+
+    def test_a_version_bump_beside_an_added_host_call_passes(self):
+        status, text = self.compare_bumped_hook(
+            lambda dispatch: dispatch.replace("let p1_0: f32", "let p1_0: mod_api::BlockPos")
+            + 'impl mod_api::prelude::PlayersServerHost for Guest {\n'
+              'fn raw(&self) { host_import!("Players::raw#dd", 1u32, w); }\n}\n')
+        self.assertEqual(status, 0, text)
+        self.assertIn("version-bumped with a change note (accepted): dimension_transition_screen_draw", text)
 
     @staticmethod
     def forwarders(calls, records=(40, 41)):
@@ -682,6 +858,83 @@ class CompareTests(unittest.TestCase):
                 f"7 => {{ let receiver = super::hooks(); let p = crate::__wire_record_{first}(input.take()?);\n"
                 f" let q = mod_api::__wire_record_{second}(&p); let answer = receiver.existing(&host, &q); }}\n"
                 "_ => return Err(crate::wire::WireError::Tag(id)) }\n}\n")
+
+    def compare_noted(self, base, head, ids, published=lambda: ({"other"}, {"Players::other"})):
+        """The gate's status with a new change note that names `ids` and the names `published` reads of the last SDK."""
+        snaps = Snapshots(self)
+        roots = [Path(snaps.tmp.name, name) for name in ("base-root", "head-root")]
+        for root in roots:
+            (root / "crates/horizon-mod-vocab/changes").mkdir(parents=True)
+        if ids:
+            (roots[1] / "crates/horizon-mod-vocab/changes/taken-back.toml").write_text(
+                f"ids = {json.dumps(ids)}\nwhy = 'x'\nmigrate = 'y'\n", encoding="utf-8")
+        return snaps.run(base, head, listed={}, allow_added=True, base_root=roots[0], head_root=roots[1],
+                         published=published)
+
+    def test_a_host_call_a_new_note_names_may_change_or_go(self):
+        catalog = json.dumps({"hooks": [{"name": "existing"}]})
+        base = {"catalog.json": catalog, "wire_guest_generated.rs": self.forwarders(self.BASE_CALLS)}
+        changed = [("Players::online#ee", 1091), *self.BASE_CALLS[1:]]
+        removed = [("Players::kick#bb", 1091), ("Chunk::forced#cc", 1099)]
+        for calls in (changed, removed):
+            head = {"catalog.json": catalog, "wire_guest_generated.rs": self.forwarders(calls, (41, 42))}
+            with self.subTest(calls=calls):
+                status, text = self.compare_noted(base, head, ["method:Players::online"])
+                self.assertEqual(status, 0, text)
+                self.assertIn("removed or changed with a change note (accepted): Players::online", text)
+                for ids in ([], ["method:Players::kick"], ["type:Players"]):
+                    self.assertEqual(self.compare_noted(base, head, ids)[0], 1)
+                # A published call stays, whatever the note says.
+                status, text = self.compare_noted(base, head, ["method:Players::online"],
+                                                  lambda: ({"other"}, {"Players::online"}))
+                self.assertEqual(status, 1)
+                self.assertIn("a change note cannot remove or change them: Players::online", text)
+
+    def test_nothing_may_go_when_the_last_sdk_cannot_be_read(self):
+        def broken():
+            raise subprocess.CalledProcessError(128, "git fetch")
+        catalog = json.dumps({"hooks": [{"name": "existing"}]})
+        base = {"catalog.json": catalog, "wire_guest_generated.rs": self.forwarders(self.BASE_CALLS)}
+        head = {"catalog.json": catalog, "wire_guest_generated.rs": self.forwarders(self.BASE_CALLS[1:])}
+        for published in (broken, None):
+            status, text = self.compare_noted(base, head, ["call:Players::online"], published)
+            self.assertEqual(status, 1)
+            self.assertIn("The last published SDK could not be read", text)
+
+    def test_the_names_of_an_exported_surface(self):
+        surface = {"hooks": [{"id": "hook:join", "fields": [{"id": "hook:join.player"}]}],
+                   "traits": [{"id": "trait:MenusRegistrar", "methods": [{"id": "method:MenusRegistrar::menu"}]}]}
+        hooks, calls = gate.surface_names(surface, {"calls": [{"key": "BackendMut::kick"}]})
+        self.assertEqual(hooks, {"join"})
+        self.assertLessEqual({"BackendMut::kick", "MenusRegistrar::menu", "Registrar::menu"}, calls)
+        with self.assertRaises(ValueError):
+            gate.surface_names({"hooks": []}, {"calls": []})
+
+    def test_a_noted_call_does_not_excuse_another(self):
+        catalog = json.dumps({"hooks": [{"name": "existing"}]})
+        base = {"catalog.json": catalog, "wire_guest_generated.rs": self.forwarders(self.BASE_CALLS)}
+        head = {"catalog.json": catalog, "wire_guest_generated.rs": self.forwarders(self.BASE_CALLS[2:])}
+        self.assertEqual(self.compare_noted(base, head, ["call:Players::online"])[0], 1)
+        self.assertEqual(self.compare_noted(base, head, ["call:Players::online", "call:Players::kick"])[0], 0)
+
+    def test_a_hook_a_new_note_names_may_go(self):
+        def side(names):
+            arms = "".join(f"{number} => {{ let receiver = super::hooks(); let q = crate::__wire_record_{number}(1); "
+                           f"let answer = receiver.{name}(&host, &q); }}\n" for number, name in enumerate(names, 7))
+            table = "".join(f'crate::HookId::{name.title()} => "{name}",' for name in names)
+            return {"catalog.json": json.dumps({"hooks": [{"name": name} for name in names]}),
+                    "wire_guest_generated.rs":
+                        f"pub fn hook_name(id: crate::HookId) -> &'static str {{ match id {{ {table} }} }}\n"
+                        f"{gate.GUEST_DISPATCH} input) {{ match id {{\n{arms}_ => return Err(x),\n}}\n"}
+        # The arm after the removed one keeps its export id; only its record number moves.
+        base, head = side(["kept", "taken", "last"]), side(["kept", "last"])
+        head["wire_guest_generated.rs"] = head["wire_guest_generated.rs"].replace("8 => {", "9 => {")
+        status, text = self.compare_noted(base, head, ["hook:taken"])
+        self.assertEqual(status, 0, text)
+        self.assertIn("removed or changed with a change note (accepted): taken", text)
+        for ids in ([], ["hook:last"]):
+            self.assertEqual(self.compare_noted(base, head, ids)[0], 1)
+        self.assertEqual(self.compare_noted(base, head, ["hook:taken"], lambda: ({"taken"}, {"Players::other"}))[0], 1)
 
     BASE_CALLS = [("Players::online#aa", 1091), ("Players::kick#bb", 1092), ("Chunk::forced#cc", 1100)]
 
@@ -716,6 +969,37 @@ class CompareTests(unittest.TestCase):
         with self.subTest("two retained records swapped"):
             calls = [("Players::online#aa", 1091), added, ("Players::kick#bb", 1093), ("Chunk::forced#cc", 1101)]
             self.assertEqual(self.compare_call_addition(calls, records=(43, 42))[0], 1)
+
+    def test_one_arm_stack_isolation_does_not_count_as_generated_api_change(self):
+        head = ("impl mod_api::prelude::PlayersServerHost for Guest {\n"
+                "fn existing(&self) -> u32 { let r = host_import!(\"Players::existing#aa\", 1u32, w); }\n}\n"
+                "pub fn hook(id: u32, input: &mut crate::wire::Reader<'_>, out: &mut crate::wire::Writer) "
+                "-> Result<(), crate::wire::WireError> {\n")
+        base = (head + "let mut host = Guest;\nmatch id {\n"
+                "7 => { let receiver = super::hooks(); let answer = receiver.existing(&mut host); out.put_owned(answer); }\n"
+                "_ => return Err(crate::wire::WireError::Tag(id))\n}\n}\n")
+        wrapped = (head + "match id {\n"
+                   "7 => { #[inline(never)] #[allow(unused_mut, unused_variables)] fn invoke("
+                   "input: &mut crate::wire::Reader<'_>, out: &mut crate::wire::Writer) "
+                   "-> Result<(), crate::wire::WireError> { let mut host = Guest; "
+                   "let receiver = super::hooks(); let answer = receiver.existing(&mut host); "
+                   "out.put_owned(answer); Ok(()) } invoke(input, out)? }\n"
+                   "_ => return Err(crate::wire::WireError::Tag(id))\n}\n}\n")
+        self.assertEqual(self.run_compare({"wire_guest_generated.rs": base},
+                                          {"wire_guest_generated.rs": wrapped}, allow_added=True)[0], 0)
+        # Add a new host call alongside the wrapper; only the call needs --allow-added.
+        added_wrapped = wrapped.replace(
+            "impl mod_api::prelude::PlayersServerHost for Guest {\n",
+            "impl mod_api::prelude::MoreHost for Guest {\n"
+            "fn more(&self) -> u32 { let r = host_import!(\"Players::more#bb\", 2u32, w); }\n}\n"
+            "impl mod_api::prelude::PlayersServerHost for Guest {\n", 1)
+        status, text = self.run_compare({"wire_guest_generated.rs": base},
+                                        {"wire_guest_generated.rs": added_wrapped}, allow_added=True)
+        self.assertEqual(status, 0, text)
+        self.assertIn("Host calls added (accepted): Players::more#bb", text)
+        edited = added_wrapped.replace("receiver.existing(&mut host)", "receiver.existing(&mut host); other()")
+        self.assertEqual(self.run_compare({"wire_guest_generated.rs": base},
+                                          {"wire_guest_generated.rs": edited}, allow_added=True)[0], 1)
 
     def test_an_added_host_call_does_not_explain_other_edits(self):
         base_calls = self.BASE_CALLS
@@ -908,6 +1192,21 @@ class CompareTests(unittest.TestCase):
     def test_a_loops_json_difference_fails_with_the_flag(self):
         status, _ = self.run_compare({"loops.json": NO_LOOPS}, {"loops.json": json.dumps({"loops": [], "x": 1})}, allow_added=True)
         self.assertEqual(status, 1)
+
+    def test_loops_json_allows_only_purely_additive_entries_with_the_flag(self):
+        a = {"name": "block_entities.tick", "entry": "a", "generic": "a_with", "slot": "A", "side": "server"}
+        b = {"name": "fluids.tick", "entry": "b", "generic": "b_with", "slot": "B", "side": "server"}
+        base = {"loops": [a]}
+        added = {"loops": [a, b]}
+        status, text = self.run_compare({"loops.json": json.dumps(base)}, {"loops.json": json.dumps(added)}, allow_added=True)
+        self.assertEqual(status, 0, text)
+        self.assertIn("Published loops added (accepted): fluids.tick", text)
+        self.assertEqual(self.run_compare({"loops.json": json.dumps(base)}, {"loops.json": json.dumps(added)}, allow_added=False)[0], 1)
+        changed = {"loops": [{**a, "side": "client"}, b]}
+        self.assertEqual(self.run_compare({"loops.json": json.dumps(base)}, {"loops.json": json.dumps(changed)}, allow_added=True)[0], 1)
+        self.assertEqual(self.run_compare({"loops.json": json.dumps(added)}, {"loops.json": json.dumps(base)}, allow_added=True)[0], 1)
+        reordered = {"loops": [b, a]}
+        self.assertEqual(self.run_compare({"loops.json": json.dumps(added)}, {"loops.json": json.dumps(reordered)}, allow_added=True)[0], 1)
 
     def test_a_strict_file_only_the_head_wrote_is_not_compared(self):
         status, text = self.run_compare(None, {"loops.json": "{}"})

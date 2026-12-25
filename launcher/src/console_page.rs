@@ -33,6 +33,8 @@ pub(super) struct Console {
     confirm_share: bool,
     sharing: bool,
     shared: Option<Result<Shared, String>>,
+    /// Why the last delete failed, while `shared` keeps the handle to retry it.
+    unshare_error: Option<String>,
     /// When Copy was last pressed and the log view it copied; while fresh and matching, the button
     /// shows "Copied" in place instead of a separate toast.
     copied: Option<(std::time::Instant, CopyStamp)>,
@@ -64,6 +66,7 @@ impl Default for Console {
             confirm_share: false,
             sharing: false,
             shared: None,
+            unshare_error: None,
             copied: None,
         }
     }
@@ -477,6 +480,7 @@ impl Launcher {
         let shared = self.log_to_share();
         self.console.confirm_share = false;
         self.console.sharing = true;
+        self.console.unshare_error = None;
         let task = cx.background_executor().spawn(async move {
             let (source, homes) = shared;
             let text = match source {
@@ -516,6 +520,7 @@ impl Launcher {
             return;
         };
         self.console.sharing = true;
+        self.console.unshare_error = None;
         let task = cx
             .background_executor()
             .spawn(async move { game_log::unshare(&shared) });
@@ -523,10 +528,14 @@ impl Launcher {
             let done = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.console.sharing = false;
-                this.console.shared = match done {
-                    Ok(()) => None,
-                    Err(e) => Some(Err(e)),
-                };
+                match done {
+                    Ok(()) => {
+                        this.console.shared = None;
+                        this.console.unshare_error = None;
+                    }
+                    // Keep the shared handle so Delete it can be tried again.
+                    Err(e) => this.console.unshare_error = Some(e),
+                }
                 cx.notify();
             });
         })
@@ -612,6 +621,7 @@ impl Launcher {
                         .mark_copied(copy_stamp.clone(), std::time::Instant::now());
                     if game {
                         this.console.shared = None;
+                        this.console.unshare_error = None;
                     }
                     cx.notify();
                 })),
@@ -711,28 +721,30 @@ impl Launcher {
                             ),
                         ),
                 );
+                if let Some(e) = &self.console.unshare_error {
+                    section = section.child(notice(e.clone(), &t));
+                }
             }
             Some(Err(e)) => section = section.child(notice(e.clone(), &t)),
             None => {}
         }
         let shown = lines.len().saturating_sub(LOG_LINES);
-        let body = self
-            .console
-            .log_box()
-            .h(px(320.))
-            .p(px(10.))
-            .border_2()
-            .border_color(t.outline)
-            .bg(t.well)
-            .children(empty.map(|note| div().text_color(t.muted).child(note)))
-            .children(lines.into_iter().skip(shown).map(|line| {
-                let color = match severity(&line) {
-                    2 => t.danger,
-                    1 => t.warn,
-                    _ => t.ink_soft,
-                };
-                div().text_color(color).child(line)
-            }));
+        let body = crate::pad_nav::viewport_scope(
+            self.console
+                .log_box()
+                .h(px(320.))
+                .p(px(10.))
+                .bg(t.well)
+                .children(empty.map(|note| div().text_color(t.muted).child(note)))
+                .children(lines.into_iter().skip(shown).map(|line| {
+                    let color = match severity(&line) {
+                        2 => t.danger,
+                        1 => t.warn,
+                        _ => t.ink_soft,
+                    };
+                    div().text_color(color).child(line)
+                })),
+        );
         Some((header, section.child(body)))
     }
 }
@@ -781,6 +793,7 @@ impl Launcher {
             .cursor_pointer()
             .child(ui::toggle(
                 "console-follow-switch",
+                tr("Follow"),
                 self.console.follow,
                 self.look.accent,
                 self.look.on_accent,
@@ -868,6 +881,7 @@ impl Launcher {
                         .mark_copied(copy_stamp.clone(), std::time::Instant::now());
                     if game {
                         this.console.shared = None;
+                        this.console.unshare_error = None;
                     }
                     cx.notify();
                 })),
@@ -877,6 +891,7 @@ impl Launcher {
             .child(
                 ui::icon_button(
                     "console-folder",
+                    tr("Open the logs folder"),
                     "folder-01",
                     36.,
                     17.,
@@ -939,49 +954,56 @@ impl Launcher {
                     ),
             );
         }
-        let status =
-            match &self.console.shared {
-                _ if !game => None,
-                _ if self.console.sharing => Some(ui::list_head(tr("Sending…"))),
-                Some(Ok(shared)) => {
-                    let (url, open_url) = (shared.url.clone(), shared.url.clone());
-                    Some(
-                        ui::list_head(trf("Shared: {url}", &[("url", &shared.url)])).child(
-                            div()
-                                .flex()
-                                .gap(px(8.))
-                                .child(
-                                    ui::quiet("console-link-copy", tr("Copy link"), 36., &t)
-                                        .on_click(move |_, _, cx| {
-                                            copy_to_clipboard(
-                                                cx,
-                                                ClipboardItem::new_string(url.clone()),
-                                            )
-                                        }),
-                                )
-                                .child(
-                                    ui::quiet("console-link-open", tr("Open"), 36., &t)
-                                        .on_click(move |_, _, cx| cx.open_url(&open_url)),
-                                )
-                                .child(
-                                    ui::quiet("console-unshare", tr("Delete it"), 36., &t)
-                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                            this.unshare_log(cx);
-                                            cx.notify();
-                                        })),
-                                ),
+        let status = match &self.console.shared {
+            _ if !game => None,
+            _ if self.console.sharing => Some(ui::list_head(tr("Sending…"))),
+            Some(Ok(shared)) => {
+                let (url, open_url) = (shared.url.clone(), shared.url.clone());
+                let row = ui::list_head(trf("Shared: {url}", &[("url", &shared.url)])).child(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .child(
+                            ui::quiet("console-link-copy", tr("Copy link"), 36., &t).on_click(
+                                move |_, _, cx| {
+                                    copy_to_clipboard(cx, ClipboardItem::new_string(url.clone()))
+                                },
+                            ),
+                        )
+                        .child(
+                            ui::quiet("console-link-open", tr("Open"), 36., &t)
+                                .on_click(move |_, _, cx| cx.open_url(&open_url)),
+                        )
+                        .child(
+                            ui::quiet("console-unshare", tr("Delete it"), 36., &t).on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.unshare_log(cx);
+                                    cx.notify();
+                                }),
+                            ),
                         ),
-                    )
-                }
-                Some(Err(e)) => Some(
-                    div().px(px(12.)).pb(px(8.)).child(
-                        ui::text(13., FontWeight::NORMAL, ink::FULL)
-                            .text_color(ui::danger())
-                            .child(e.clone()),
+                );
+                let card = div().flex().flex_col().child(row);
+                Some(match &self.console.unshare_error {
+                    Some(e) => card.child(
+                        div().px(px(12.)).pb(px(8.)).child(
+                            ui::text(13., FontWeight::NORMAL, ink::FULL)
+                                .text_color(ui::danger())
+                                .child(e.clone()),
+                        ),
                     ),
+                    None => card,
+                })
+            }
+            Some(Err(e)) => Some(
+                div().px(px(12.)).pb(px(8.)).child(
+                    ui::text(13., FontWeight::NORMAL, ink::FULL)
+                        .text_color(ui::danger())
+                        .child(e.clone()),
                 ),
-                None => None,
-            };
+            ),
+            None => None,
+        };
         let shown = lines.len().saturating_sub(LOG_LINES);
         // The terminal (the mockup's `logbox`): black under the glass, Geist Mono 12 on 1.7, the
         // warnings and errors in their colours, a caret after the last line while the game runs.
@@ -998,8 +1020,6 @@ impl Launcher {
             .items_center()
             .h(px(32.))
             .px(px(12.))
-            .border_b_1()
-            .border_color(white(0.08))
             .child(
                 div()
                     .flex_1()
@@ -1009,42 +1029,43 @@ impl Launcher {
                     .text_color(white(ink::QUIET))
                     .child(title),
             );
-        let log = self
-            .console
-            .log_box()
-            .flex_1()
-            .min_h_0()
-            .px(px(14.))
-            .py(px(10.))
-            .line_height(px(20.))
-            .children(lines.into_iter().skip(shown).map(|line| {
-                let color = match severity(&line) {
-                    2 => ui::danger(),
-                    1 => ui::warn(),
-                    _ => white(0.75),
-                };
-                div().text_color(color).child(line)
-            }))
-            .children(empty.map(|note| div().text_color(white(ink::DIM)).child(note)))
-            .when(retry, |d| {
-                d.child(div().mt(px(10.)).child(
-                    ui::quiet("console-retry", tr("Retry"), 36., &t).on_click(cx.listener(
-                        |this, _: &ClickEvent, _, cx| {
-                            this.console.file = None;
-                            cx.notify();
-                        },
-                    )),
-                ))
-            })
-            .when(game && self.client.is_some(), |d| {
-                d.child(
-                    div()
-                        .mt(px(2.))
-                        .w(px(7.))
-                        .h(px(14.))
-                        .bg(ui::color(ui::look().accent)),
-                )
-            });
+        let log = crate::pad_nav::viewport_scope(
+            self.console
+                .log_box()
+                .flex_1()
+                .min_h_0()
+                .px(px(14.))
+                .py(px(10.))
+                .line_height(px(20.))
+                .children(lines.into_iter().skip(shown).map(|line| {
+                    let color = match severity(&line) {
+                        2 => ui::danger(),
+                        1 => ui::warn(),
+                        _ => white(0.75),
+                    };
+                    div().text_color(color).child(line)
+                }))
+                .children(empty.map(|note| div().text_color(white(ink::DIM)).child(note)))
+                .when(retry, |d| {
+                    d.child(div().mt(px(10.)).child(
+                        ui::quiet("console-retry", tr("Retry"), 36., &t).on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| {
+                                this.console.file = None;
+                                cx.notify();
+                            },
+                        )),
+                    ))
+                })
+                .when(game && self.client.is_some(), |d| {
+                    d.child(
+                        div()
+                            .mt(px(2.))
+                            .w(px(7.))
+                            .h(px(14.))
+                            .bg(ui::color(ui::look().accent)),
+                    )
+                }),
+        );
         let terminal = div()
             .flex()
             .flex_col()
@@ -1052,10 +1073,8 @@ impl Launcher {
             .mx(px(12.))
             .mb(px(12.))
             .rounded(px(12.))
-            .overflow_hidden()
+            .cut_straight()
             .bg(gpui::black().opacity(0.42))
-            .border_1()
-            .border_color(white(0.12))
             .child(bar)
             .child(log);
         Some(body.children(status).child(terminal))
@@ -1088,10 +1107,12 @@ mod tests {
                     Level::All,
                 );
                 self.shown = view.lines.join("\n");
-                self.console.log_box().h(px(60.)).children(
-                    view.lines
-                        .into_iter()
-                        .map(|line| div().h(px(20.)).child(line)),
+                crate::pad_nav::viewport_scope(
+                    self.console.log_box().h(px(60.)).children(
+                        view.lines
+                            .into_iter()
+                            .map(|line| div().h(px(20.)).child(line)),
+                    ),
                 )
             }
         }

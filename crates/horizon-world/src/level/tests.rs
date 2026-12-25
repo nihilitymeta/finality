@@ -110,6 +110,8 @@ pub(crate) struct TestLevel {
     pub entity_boxes: Vec<Aabb>,
     /// `Level.getGameRules`.
     pub rules: GameRules,
+    /// Positions whose block entity is a container (`block_entity_is_container`).
+    pub containers: HashSet<BlockPos>,
     /// What `creaking_active` samples at every position; None reads the
     /// built-in day timeline's window.
     pub creaking_active: Option<bool>,
@@ -176,6 +178,7 @@ impl TestLevel {
             .unwrap(),
             entity_boxes: Vec::new(),
             rules: GameRules::default(),
+            containers: HashSet::new(),
             creaking_active: None,
             disable_rail_duplication: false,
             disable_carpet_duplication: false,
@@ -213,6 +216,9 @@ impl LevelAccess for TestLevel {
     }
     fn container_open(&self, pos: BlockPos) -> bool {
         self.opened.contains(&pos)
+    }
+    fn block_entity_is_container(&self, pos: BlockPos) -> bool {
+        self.containers.contains(&pos)
     }
     fn recheck_container_openers(&mut self, pos: BlockPos) -> Option<(i32, i32)> {
         self.opener_rechecks.push(pos);
@@ -1419,6 +1425,11 @@ fn walls_and_panes_connect() {
     let stone = w.id("stone", &[]);
     w.set(BlockPos::new(0, 2, 1), stone);
     assert_eq!(w.prop(BlockPos::new(0, 1, 1), "north"), "tall");
+    // `#wall_side_shape_override`: a honey block above covers by its full
+    // outline cube, not its inset collision column, so the sides stay tall.
+    w.set(BlockPos::new(0, 2, 1), w.id("honey_block", &[]));
+    assert_eq!(w.prop(BlockPos::new(0, 1, 1), "north"), "tall");
+    assert_eq!(w.prop(BlockPos::new(0, 1, 1), "south"), "tall");
     w.set(BlockPos::new(5, 1, 0), pane);
     w.set(BlockPos::new(6, 1, 0), pane);
     assert_eq!(w.prop(BlockPos::new(5, 1, 0), "east"), "true");
@@ -1486,6 +1497,41 @@ fn snowy_grass_and_chests_pair() {
     let air = w.b().air();
     w.set(BlockPos::new(4, 1, 0), air);
     assert_eq!(w.prop(BlockPos::new(3, 1, 0), "type"), "single");
+}
+
+/// `FallingBlock.tick` runs the block's own `falling` hook: `AnvilBlock.falling`
+/// is `setHurtsEntities(2.0F, 40)`, so a falling anvil carries the distance
+/// damage and a falling sand block does not. Vanilla asks the class, not the
+/// name.
+#[test]
+#[ignore = "daily"]
+fn a_falling_anvil_carries_its_distance_damage_and_sand_does_not() {
+    let mut w = world!();
+    let anvil = w.id("anvil", &[("facing", "north")]);
+    let sand = w.id("sand", &[]);
+    // `set` is the path the game takes: it runs the neighbour update that
+    // schedules `FallingBlock.tick` (`Class::FallingBlock`, two ticks later).
+    // `put` only writes the state, and nothing ever falls.
+    w.set(BlockPos::new(0, 5, 0), anvil);
+    w.set(BlockPos::new(2, 5, 0), sand);
+    let hurt = |w: &World, state| {
+        w.level.events.iter().find_map(|e| match e {
+            LevelEvent::FallingBlock {
+                state: s,
+                hurt_per_distance,
+                ..
+            } if *s == state => Some(*hurt_per_distance),
+            _ => None,
+        })
+    };
+    for _ in 0..4 {
+        if hurt(&w, anvil).is_some() && hurt(&w, sand).is_some() {
+            break;
+        }
+        w.tick();
+    }
+    assert_eq!(hurt(&w, anvil), Some(Some(2.0)));
+    assert_eq!(hurt(&w, sand), Some(None));
 }
 
 #[test]
@@ -2435,9 +2481,12 @@ fn game_event_sources(w: &World) -> Vec<(&'static str, BlockPos, bool)> {
 #[test]
 #[ignore = "daily"]
 fn neighbour_updates_post_game_events_without_a_source() {
-    // #20789: `LeverBlock.pull` posts `gameEvent(player, BLOCK_ACTIVATE)`, but the note
-    // block its wire powers plays `playNote(null, …)` from `NoteBlock.neighborChanged`, and
-    // a torch that loses its support goes through `Level.destroyBlock(pos, true, null)`.
+    // #20789: the note block its wire powers plays `playNote(null, …)` from
+    // `NoteBlock.neighborChanged`, a torch that loses its support goes through
+    // `Level.destroyBlock(pos, true, null)`, and the clicked lever itself calls
+    // `pull(state, level, pos, null)` (`LeverBlock.useWithoutItem` and
+    // `onExplosionHit`, read from the 26.3 and 26.4.1 jars' bytecode), so the
+    // player is null in all of their game events.
     let mut w = world!();
     w.floor(0, 8, "stone");
     let note = BlockPos::new(3, 1, 0);
@@ -2481,8 +2530,8 @@ fn neighbour_updates_post_game_events_without_a_source() {
     );
     let events = game_event_sources(&w);
     assert!(
-        events.contains(&("minecraft:block_activate", lever, false)),
-        "the lever's own event names the player: {events:?}"
+        events.contains(&("minecraft:block_activate", lever, true)),
+        "the lever's own event has no source: {events:?}"
     );
     assert!(
         events.contains(&("minecraft:note_block_play", note, true)),
@@ -3473,6 +3522,55 @@ fn placing_and_breaking_report_the_affected_state() {
         e,
         LevelEvent::GameEvent { event: "minecraft:block_destroy", state: Some(s), .. } if *s == wool
     )));
+    // Block.playerWillDestroy posts it with the player and the broken state too.
+    w.set(BlockPos::new(0, 1, 0), wool);
+    w.level.events.clear();
+    assert!(w.f.behaviours.player_destroy_block(
+        &mut w.level,
+        &mut w.ticks,
+        BlockPos::new(0, 1, 0),
+        false,
+        true,
+        None
+    ));
+    assert!(w.level.events.iter().any(|e| matches!(
+        e,
+        LevelEvent::GameEvent { event: "minecraft:block_destroy", state: Some(s), sourceless: false, .. }
+            if *s == wool
+    )));
+    // TripWireBlock.playerWillDestroy: shears disarm the string in the world first, but hand
+    // `Block.playerWillDestroy` the state they were given: its particles and game event carry the
+    // armed string, not the disarmed one the world now holds.
+    let pos = BlockPos::new(1, 1, 0);
+    let armed = w.id("tripwire", &[]);
+    let disarmed = w.id("tripwire", &[("disarmed", "true")]);
+    assert_ne!(armed, disarmed);
+    w.set(pos, disarmed);
+    w.level.events.clear();
+    assert!(w.f.behaviours.player_destroy_block_as(
+        &mut w.level,
+        &mut w.ticks,
+        pos,
+        armed,
+        false,
+        true,
+        None
+    ));
+    let destroyed: Vec<_> = (w.level.events.iter())
+        .filter_map(|e| match e {
+            LevelEvent::GameEvent {
+                event: "minecraft:block_destroy",
+                state,
+                ..
+            } => Some(*state),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(destroyed, [Some(armed)]);
+    assert!(w.level.events.iter().any(|e| matches!(
+        e,
+        LevelEvent::LevelEvent { id: 2001, pos: at, data, .. } if *at == pos && *data == armed.0 as i32
+    )));
 }
 
 #[test]
@@ -3926,7 +4024,9 @@ fn composter_extract_posts_the_emptied_state() {
 
 #[test]
 #[ignore = "daily"]
-fn player_breaks_fire_with_extinguish_not_generic_break_event() {
+fn player_breaks_fire_with_generic_break_event_like_any_block() {
+    // 26.4 dropped `BaseFireBlock.playerWillDestroy`, so fire takes the
+    // generic 2001 from `Block.playerWillDestroy`, not the 1009 extinguish.
     for name in ["fire", "soul_fire", "white_wool"] {
         let mut w = world!();
         let pos = BlockPos::new(0, 1, 0);
@@ -3944,28 +4044,17 @@ fn player_breaks_fire_with_extinguish_not_generic_break_event() {
             true,
             Some(player)
         ));
-        let is_fire = name != "white_wool";
-        let expected_source = if is_fire { None } else { Some(player) };
         assert!(w.level.events.iter().any(|event| matches!(
             event,
-            LevelEvent::LevelEvent { id: 1009 | 2001, pos: at, source, .. }
-                if *at == pos && *source == expected_source
+            LevelEvent::LevelEvent { id: 2001, pos: at, source, .. }
+                if *at == pos && *source == Some(player)
         )));
-        assert_eq!(
-            w.level
+        assert!(
+            !w.level
                 .events
                 .iter()
                 .any(|e| matches!(e,LevelEvent::LevelEvent {id:1009,pos:p,..} if *p==pos)),
-            is_fire,
-            "extinguish for {name}"
-        );
-        assert_eq!(
-            w.level
-                .events
-                .iter()
-                .any(|e| matches!(e,LevelEvent::LevelEvent {id:2001,pos:p,..} if *p==pos)),
-            !is_fire,
-            "generic break for {name}"
+            "no extinguish for {name}"
         );
         assert_eq!(w.get(pos), w.b().air());
     }
@@ -4105,6 +4194,83 @@ fn using_storage_and_interactable_blocks_succeeds() {
 
 #[test]
 #[ignore = "daily"]
+fn jukebox_update_shape_syncs_playlist_mode() {
+    // `JukeboxBlock.updateShape`: playlist_mode follows the block above.
+    let mut w = world!();
+    let pos = BlockPos::new(0, 1, 0);
+    let above = BlockPos::new(0, 2, 0);
+    let playing = w.id(
+        "jukebox",
+        &[("has_record", "false"), ("playlist_mode", "true")],
+    );
+    let plain = w.id(
+        "jukebox",
+        &[("has_record", "false"), ("playlist_mode", "false")],
+    );
+    let shape = |w: &mut World<'_>| {
+        let neighbour = w.get(above);
+        w.b().update_shape(
+            &mut w.level,
+            &mut w.ticks,
+            playing,
+            pos,
+            Direction::Up,
+            above,
+            neighbour,
+        )
+    };
+    w.put(pos, playing);
+    assert_eq!(shape(&mut w), plain, "no container above: playlist off");
+    w.put(
+        above,
+        w.id("chest", &[("facing", "north"), ("type", "single")]),
+    );
+    w.level.containers.insert(above);
+    assert_eq!(
+        shape(&mut w),
+        playing,
+        "single chest container: playlist on"
+    );
+    w.put(
+        above,
+        w.id("chest", &[("facing", "north"), ("type", "left")]),
+    );
+    assert_eq!(shape(&mut w), plain, "a double chest half: playlist off");
+    w.put(
+        above,
+        w.id("chest", &[("facing", "north"), ("type", "single")]),
+    );
+    w.level.containers.remove(&above);
+    assert_eq!(
+        shape(&mut w),
+        plain,
+        "no container block entity above: playlist off"
+    );
+    // `JukeboxBlock.neighborChanged`: the same sync, written back in place.
+    let air_block = w.b().block(w.id("air", &[]));
+    let f = w.f;
+    w.put(pos, playing);
+    w.put(
+        above,
+        w.id("chest", &[("facing", "north"), ("type", "single")]),
+    );
+    w.level.containers.insert(above);
+    f.behaviours
+        .handle_neighbor_changed(&mut w.level, &mut w.ticks, pos, air_block);
+    assert_eq!(w.get(pos), playing, "container above: playlist stays on");
+    w.level.containers.remove(&above);
+    f.behaviours
+        .handle_neighbor_changed(&mut w.level, &mut w.ticks, pos, air_block);
+    assert_eq!(w.get(pos), plain, "container gone: playlist off");
+    w.put(pos, plain);
+    w.level.containers.insert(above);
+    f.behaviours
+        .handle_neighbor_changed(&mut w.level, &mut w.ticks, pos, air_block);
+    assert_eq!(w.get(pos), playing, "container back: playlist on");
+}
+
+#[test]
+#[ignore = "daily"]
 fn open_shulker_box_supports_only_through_its_base_plate() {
     let mut w = world!();
     let pos = BlockPos::new(0, 1, 0);
@@ -4233,6 +4399,34 @@ fn torch_survives_on_a_box_opening_down_but_not_on_an_open_lid() {
             .sim(&mut w.level, &mut w.ticks)
             .can_survive(torch, torch_pos),
         "the base plate of a box opening down still holds a torch"
+    );
+}
+
+#[test]
+#[ignore = "daily"]
+fn destroying_a_no_loot_block_still_reports_drop_resources() {
+    let mut w = world!();
+    let head_pos = BlockPos::new(0, 5, 0);
+    let head = w.id("piston_head", &[("facing", "north")]);
+    assert!(
+        w.b().data(head).no_loot,
+        "piston_head is built with noLootTable"
+    );
+    let stone = w.id("stone", &[]);
+    assert!(!w.b().data(stone).no_loot, "stone has a loot table");
+    w.put(head_pos, head);
+    w.level.events.clear();
+    assert!(
+        w.f.behaviours
+            .destroy_block(&mut w.level, &mut w.ticks, head_pos, true)
+    );
+    assert_eq!(w.get(head_pos), w.b().air());
+    assert!(
+        w.level
+            .events
+            .iter()
+            .any(|e| matches!(e, LevelEvent::DropResources { pos, state } if *pos == head_pos && *state == head)),
+        "the drop event still reaches listeners for a no-loot block"
     );
 }
 
@@ -4430,6 +4624,45 @@ fn wire_uses_the_positioned_face_of_an_open_shulker_beside_it() {
     assert_eq!(east(&mut w), "up", "a shut box is a full cube");
     w.put(relative, w.id("stone", &[]));
     assert_eq!(east(&mut w), "up", "a plain neighbour is unchanged");
+}
+
+#[test]
+#[ignore = "daily"]
+fn wire_down_shape_update_reads_the_given_neighbour_state() {
+    // VanillaBlockUpdateOracle mode "shape" on redstone_wire, direction down:
+    // the neighbour state supplied with the queued update decides whether the
+    // wire survives, even when it differs from the live block below. The
+    // expectation is the vanilla oracle's `shape 6727` (kept) / `shape 0`
+    // (air) output.
+    let mut w = world!();
+    let origin = BlockPos::new(0, 3, 0);
+    let below = origin.offset(0, -1, 0);
+    let wire = w.id("redstone_wire", &[]);
+    let stone = w.id("stone", &[]);
+    let hopper = w.id("hopper", &[("facing", "down")]);
+    let air = w.b().air();
+    w.put(origin, wire);
+    let shape = |w: &mut World<'_>, neighbour| {
+        w.f.behaviours.update_shape(
+            &mut w.level,
+            &mut w.ticks,
+            wire,
+            origin,
+            Direction::Down,
+            below,
+            neighbour,
+        )
+    };
+    assert_eq!(shape(&mut w, stone), wire, "queued stone support");
+    assert_eq!(shape(&mut w, hopper), wire, "queued hopper support");
+    assert_eq!(shape(&mut w, air), air, "queued air support");
+    w.put(below, hopper);
+    assert_eq!(
+        shape(&mut w, stone),
+        wire,
+        "queued stone wins over live hopper"
+    );
+    assert_eq!(shape(&mut w, air), air, "queued air wins over live hopper");
 }
 
 #[test]
@@ -5800,6 +6033,7 @@ fn fresh_chunk_sculk_charge_does_not_wait_for_ticking_readiness() {
 }
 
 mod barrel;
+mod brittle_ice;
 #[cfg(test)]
 mod removal {
     include!("tests/removal.rs");

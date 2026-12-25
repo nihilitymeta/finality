@@ -8,7 +8,10 @@ use horizon_core::{
     density::{
         BlendedNoise, CubicSpline, DistanceMetric, Interval, RoundMode, ShiftNoiseKind,
         SplinePoint, TilingMode, WorldField,
-        graph::{DensityGraph, FunctionId, GraphBinary, GraphNode, GraphUnary, NoiseId},
+        graph::{
+            DensityGraph, FunctionId, GraphBinary, GraphNode, GraphUnary, NoiseId, UpscaleAxis,
+            UpscaleMode,
+        },
     },
     geometry::Axis,
 };
@@ -102,30 +105,7 @@ impl DensityRegistry {
         densities: &BTreeMap<String, String>,
         types: &'static ModDensityFunctionTypes,
     ) -> Result<Self, DecodeError> {
-        let mut loader = Loader {
-            types: ModTypes(types),
-            graph: DensityGraph::new(),
-            noises: BTreeMap::new(),
-            definitions: BTreeMap::new(),
-            values: BTreeMap::new(),
-            active: BTreeSet::new(),
-        };
-        for (name, json) in noises {
-            let name = identifier(name)?;
-            let noise = loader
-                .graph
-                .register_noise(name.clone(), decode_noise(json)?)?;
-            loader.noises.insert(name, noise);
-        }
-        for (name, json) in densities {
-            let name = identifier(name)?;
-            let raw: &RawValue = serde_json::from_str(json)?;
-            if loader.definitions.insert(name.clone(), raw).is_some() {
-                return Err(DecodeError::Registry(format!(
-                    "duplicate density identifier: {name}"
-                )));
-            }
-        }
+        let mut loader = Loader::new(noises, densities, types)?;
         let names: Vec<_> = loader.definitions.keys().cloned().collect();
         for name in names {
             loader.resolve(&name, 0)?;
@@ -136,6 +116,23 @@ impl DensityRegistry {
             noises: loader.noises,
             types: loader.types,
         })
+    }
+    /// Which of the density functions `ids` can't be decoded, with why: a data pack's filter or file
+    /// may have taken what they refer to. Empty when the registry can't be read at all.
+    pub(crate) fn undecodable<'a>(
+        noises: &BTreeMap<String, String>,
+        densities: &BTreeMap<String, String>,
+        ids: impl Iterator<Item = &'a str>,
+    ) -> Vec<(String, DecodeError)> {
+        let Ok(mut loader) = Loader::new(noises, densities, mod_density_function_types()) else {
+            return Vec::new();
+        };
+        ids.filter_map(|id| {
+            loader.active.clear();
+            let error = loader.resolve(id, 0).err()?;
+            Some((id.to_owned(), error))
+        })
+        .collect()
     }
     pub fn graph(&self) -> &DensityGraph {
         &self.graph
@@ -182,6 +179,39 @@ struct Loader<'a> {
     definitions: BTreeMap<String, &'a RawValue>,
     values: BTreeMap<String, FunctionId>,
     active: BTreeSet<String>,
+}
+impl<'a> Loader<'a> {
+    fn new(
+        noises: &BTreeMap<String, String>,
+        densities: &'a BTreeMap<String, String>,
+        types: &'static ModDensityFunctionTypes,
+    ) -> Result<Self, DecodeError> {
+        let mut loader = Self {
+            types: ModTypes(types),
+            graph: DensityGraph::new(),
+            noises: BTreeMap::new(),
+            definitions: BTreeMap::new(),
+            values: BTreeMap::new(),
+            active: BTreeSet::new(),
+        };
+        for (name, json) in noises {
+            let name = identifier(name)?;
+            let noise = loader
+                .graph
+                .register_noise(name.clone(), decode_noise(json)?)?;
+            loader.noises.insert(name, noise);
+        }
+        for (name, json) in densities {
+            let name = identifier(name)?;
+            let raw: &RawValue = serde_json::from_str(json)?;
+            if loader.definitions.insert(name.clone(), raw).is_some() {
+                return Err(DecodeError::Registry(format!(
+                    "duplicate density identifier: {name}"
+                )));
+            }
+        }
+        Ok(loader)
+    }
 }
 impl Loader<'_> {
     fn resolve(&mut self, name: &str, depth: usize) -> Result<FunctionId, DecodeError> {
@@ -380,6 +410,28 @@ impl Loader<'_> {
                     xz: int_range(req(&object, "cell_size_xz")?, "cell_size_xz", 1, i32::MAX)?,
                     y: int_range(req(&object, "cell_size_y")?, "cell_size_y", 1, i32::MAX)?,
                 },
+                "minecraft:upscale" => {
+                    let axis = |name: &'static str| -> Result<UpscaleAxis, DecodeError> {
+                        let raw = req(&object, name)?;
+                        let axis: Fields<'_> = serde_json::from_str(raw.get())?;
+                        let mode = match string(req(&axis, "mode")?)?.as_str() {
+                            "nearest_neighbor" => UpscaleMode::NearestNeighbor,
+                            "interpolate_linear" => UpscaleMode::InterpolateLinear,
+                            "interpolate_cosine" => UpscaleMode::InterpolateCosine,
+                            "interpolate_cubic" => UpscaleMode::InterpolateCubic,
+                            "b_spline_cubic" => UpscaleMode::BSplineCubic,
+                            _ => return Err(DecodeError::Field("upscale mode")),
+                        };
+                        Ok(UpscaleAxis {
+                            mode,
+                            cell_size: int_range(req(&axis, "cell_size")?, "cell_size", 1, 64)?,
+                        })
+                    };
+                    GraphNode::Upscale {
+                        input: self.input(&object, "input", depth)?,
+                        axes: [axis("x")?, axis("y")?, axis("z")?],
+                    }
+                }
                 "minecraft:find_top_surface" => GraphNode::Surface {
                     density: self.input(&object, "density", depth)?,
                     upper: self.input(&object, "upper_bound", depth)?,
@@ -531,6 +583,75 @@ mod tests {
     use super::*;
     use horizon_core::density::{SamplerContext, graph::DensityCompiler};
     #[test]
+    fn masked_choice_preserves_the_cached_zero_and_nan() {
+        use horizon_core::noise::DensityVolume;
+        // Bulk arithmetic produces -0 or NaN at Y=0. Scalar multiplication or division
+        // short-circuits the zero left operand and returns +0 in both cases.
+        for (op, right, reader, negative_infinity) in [
+            (
+                "mul",
+                r#"{"type":"gradient","axis":"y","from_coordinate":0,"to_coordinate":1,"from_value":-1,"to_value":-2}"#,
+                r#"{"type":"reciprocal","input":"test:zero"}"#,
+                true,
+            ),
+            (
+                "mul",
+                r#"{"type":"log","input":"test:y"}"#,
+                r#"{"type":"sub","left":"test:zero","right":1}"#,
+                false,
+            ),
+            (
+                "div",
+                // At Y=0 the interpolated endpoint rounds to zero: 1 + (1e-9 - 1).
+                r#"{"type":"gradient","axis":"y","from_coordinate":-1,"to_coordinate":0,"from_value":1,"to_value":1e-9}"#,
+                r#"{"type":"sub","left":"test:zero","right":1}"#,
+                false,
+            ),
+            (
+                "div",
+                // The min hides the large endpoint from a range-only check.
+                r#"{"type":"min","left":{"type":"gradient","axis":"y","from_coordinate":-1,"to_coordinate":0,"from_value":1e6,"to_value":0.001},"right":1}"#,
+                r#"{"type":"sub","left":"test:zero","right":1}"#,
+                false,
+            ),
+        ] {
+            let definitions = BTreeMap::from([
+                ("test:y".into(), r#"{"type":"gradient","axis":"y","from_coordinate":0,"to_coordinate":1,"from_value":0,"to_value":1}"#.into()),
+                ("test:zero".into(), format!(r#"{{"type":"cache","input":{{"type":"{op}","left":"test:y","right":{right}}}}}"#)),
+                ("test:reader".into(), reader.into()),
+            ]);
+            let mut registry = DensityRegistry::from_json(&BTreeMap::new(), &definitions).unwrap();
+            // Only Y=1 needs the inner choice, but its Y=0 branch populates a shared cache.
+            let roots = registry.decode_functions(&[
+                r#"{"type":"range_choice","input":"test:y","min_inclusive":0,"max_exclusive":1,
+                    "when_in_range":2,"when_out_of_range":{"type":"range_choice","input":"test:y",
+                    "min_inclusive":0,"max_exclusive":1,"when_in_range":"test:zero","when_out_of_range":3}}"#,
+                r#""test:reader""#,
+            ]).unwrap();
+            let mut compiler = DensityCompiler::new(registry.into_graph());
+            let mut context = SamplerContext::cached();
+            let volume = DensityVolume::new([1, 2, 1], [0; 3], [1; 3]).unwrap();
+            let mut values = [0.0; 2];
+            compiler
+                .get_sampler(roots[0])
+                .unwrap()
+                .sample_volume(&mut context, &mut values, volume)
+                .unwrap();
+            assert_eq!(values, [2.0, 3.0]);
+            let gap = compiler
+                .get_sampler(roots[1])
+                .unwrap()
+                .sample_value(&mut context, [0; 3])
+                .unwrap();
+            if negative_infinity {
+                assert_eq!(gap.to_bits(), f32::NEG_INFINITY.to_bits());
+            } else {
+                assert!(gap.is_nan(), "{gap}");
+            }
+        }
+    }
+
+    #[test]
     fn numeric_tokens_keep_negative_zero_and_avoid_double_rounding() {
         let densities = BTreeMap::from([
             ("minecraft:negative_zero".into(), "-0".into()),
@@ -588,6 +709,50 @@ mod tests {
         densities.remove("minecraft:z");
         assert!(DensityRegistry::from_json(&BTreeMap::new(), &densities).is_err());
     }
+    #[test]
+    fn upscale_codec_accepts_all_modes_and_independent_axes() {
+        let axis = |mode: &str, cell_size: u32| {
+            serde_json::json!({"mode": mode, "cell_size": cell_size}).to_string()
+        };
+        for (x, y, z) in [
+            (
+                "nearest_neighbor",
+                "interpolate_linear",
+                "interpolate_cosine",
+            ),
+            ("interpolate_cubic", "b_spline_cubic", "nearest_neighbor"),
+            ("interpolate_linear", "interpolate_cubic", "b_spline_cubic"),
+        ] {
+            let json = format!(
+                r#"{{"type":"upscale","input":0,"x":{},"y":{},"z":{}}}"#,
+                axis(x, 1),
+                axis(y, 2),
+                axis(z, 3)
+            );
+            let registry = DensityRegistry::from_json(
+                &BTreeMap::new(),
+                &BTreeMap::from([("minecraft:a".into(), json)]),
+            )
+            .unwrap();
+            let root = registry.value("minecraft:a").unwrap();
+            let compiler = DensityCompiler::new(registry.into_graph());
+            assert!(compiler.compile_raw(root).is_ok());
+        }
+        for invalid in [
+            r#"{"type":"upscale","input":0,"x":{"mode":"missing","cell_size":1},"y":{"mode":"interpolate_linear","cell_size":1},"z":{"mode":"interpolate_linear","cell_size":1}}"#,
+            r#"{"type":"upscale","input":0,"x":{"mode":"interpolate_linear","cell_size":0},"y":{"mode":"interpolate_linear","cell_size":1},"z":{"mode":"interpolate_linear","cell_size":1}}"#,
+            r#"{"type":"upscale","input":0,"x":{"mode":"interpolate_linear","cell_size":65},"y":{"mode":"interpolate_linear","cell_size":1},"z":{"mode":"interpolate_linear","cell_size":1}}"#,
+        ] {
+            assert!(
+                DensityRegistry::from_json(
+                    &BTreeMap::new(),
+                    &BTreeMap::from([("minecraft:a".into(), invalid.into())])
+                )
+                .is_err()
+            );
+        }
+    }
+
     #[test]
     fn codec_validation_rejects_invalid_gradients_intervals_and_splines() {
         for json in [
@@ -1281,14 +1446,13 @@ mod tests {
                     .sample_volume(&mut SamplerContext::default(), &mut values, volume)
                     .unwrap();
                 let function = Counted { varies };
-                let mut index = 0;
                 for z in 0..2 {
                     for x in 0..3 {
                         for y in 0..5 {
                             let position = [-7 + 4 * x, 16 + 8 * y, 4 + 4 * z];
                             let expected = function.value(position, seed) + offset;
+                            let index = volume.index_of_block(position).unwrap();
                             assert_eq!(values[index], expected, "{position:?} with y: {varies}");
-                            index += 1;
                         }
                     }
                 }
@@ -1306,7 +1470,7 @@ mod tests {
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(|| {
                     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                        .join("../../.local/horizon-client/26.3")
+                        .join("../../.local/horizon-client/26.4.1")
                 });
             let read = |name: &str| -> Option<BTreeMap<String, String>> {
                 let text = std::fs::read_to_string(root.join("worldgen").join(name)).ok()?;
@@ -1369,6 +1533,54 @@ mod tests {
             let without = samples(empty);
             assert!(!without.is_empty());
             assert_eq!(without, samples(types()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    #[test]
+    fn classify_vanilla_density_types_for_cache_fills() {
+        // The density parity harness checks these names against both vanilla registries.
+        let cases: BTreeMap<String, (String, serde_json::Value)> =
+            serde_json::from_str(include_str!("density_cache_cases.json")).unwrap();
+        let noises = BTreeMap::from([("test:n".to_owned(), r#"{"base_octave":-1}"#.to_owned())]);
+        for (name, (expected, mut node)) in cases {
+            node["type"] = name.clone().into();
+            let mut registry = DensityRegistry::from_json(&noises, &BTreeMap::new()).unwrap();
+            let result = registry.decode_functions(&[&node.to_string()]);
+            if expected == "unsupported" {
+                assert!(
+                    matches!(result, Err(DecodeError::Registry(ref msg)) if msg.contains("unknown density type")),
+                    "{name}: {result:?}"
+                );
+            } else {
+                result.unwrap();
+                let policy = if registry.graph().can_skip_cache_fills() {
+                    "skip"
+                } else {
+                    "full"
+                };
+                assert_eq!(policy, expected, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn unsafe_intermediates_disable_skipping_even_under_a_clamp() {
+        for input in [
+            r#"{"type":"div","left":1,"right":-0.0}"#,
+            r#"{"type":"cube","input":{"type":"cube","input":{"type":"cube","input":100}}}"#,
+        ] {
+            let mut registry =
+                DensityRegistry::from_json(&BTreeMap::new(), &BTreeMap::new()).unwrap();
+            registry
+                .decode_functions(&[&format!(
+                    r#"{{"type":"clamp","input":{input},"min":0,"max":1}}"#
+                )])
+                .unwrap();
+            assert!(!registry.graph().can_skip_cache_fills(), "{input}");
         }
     }
 }

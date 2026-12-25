@@ -140,11 +140,24 @@ pub trait ClientSession {
     /// The player list as the Tab overlay draws it: each listed player's drawn name, profile
     /// name, UUID, game mode and latency in drawn order, at most the 80 it draws, with the
     /// header and footer. What this client has been sent; None outside a logged-in client
-    /// world. Sends nothing.
+    /// world. Sends nothing. It is vanilla's list: what `tab_list_players` listeners reorder or
+    /// take out of the overlay does not show here.
     fn client_tab_list(&self) -> Option<ClientTabList> {
         crate::world::phase::unprovided(
             "ClientSession::client_tab_list",
             "client_tab_list",
+            crate::world::phase::LoadAccess::ClientSetup,
+        )
+    }
+    /// Side: client.
+    /// The scoreboard sidebar as the HUD draws it: the objective's title and its lines top to
+    /// bottom (at most the 15 drawn), each with its drawn name, its formatted score and its
+    /// value. What this client has been sent; None when no objective is in the sidebar or
+    /// outside a logged-in client world. Sends nothing.
+    fn client_sidebar(&self) -> Option<ClientSidebar> {
+        crate::world::phase::unprovided(
+            "ClientSession::client_sidebar",
+            "client_sidebar",
             crate::world::phase::LoadAccess::ClientSetup,
         )
     }
@@ -156,6 +169,16 @@ pub trait ClientSession {
         crate::world::phase::unprovided(
             "ClientSession::client_waypoints",
             "client_waypoints",
+            crate::world::phase::LoadAccess::ClientSetup,
+        )
+    }
+    /// The listed players' skins as the Tab overlay draws them: each player's skin texture path
+    /// and whether it uses the slim model. What this client has been sent; None outside a
+    /// logged-in client world. Sends nothing.
+    fn client_player_skins(&self) -> Option<ClientPlayerSkins> {
+        crate::world::phase::unprovided(
+            "ClientSession::client_player_skins",
+            "client_player_skins",
             crate::world::phase::LoadAccess::ClientSetup,
         )
     }
@@ -214,6 +237,22 @@ pub trait ClientSession {
         crate::world::phase::unprovided(
             "ClientSession::client_dialog_view",
             "client_dialog_view",
+            crate::world::phase::LoadAccess::ClientSetup,
+        )
+    }
+    /// Side: client.
+    /// The last multiplayer disconnect: the reason as shown to the player, the
+    /// last server address, and a coarse kind (`UserQuit`, `Kicked`,
+    /// `ServerClosed`, `NetworkError` or `Other`). Readable on the disconnected
+    /// screen, where no logged-in world exists; None before any disconnect and
+    /// once a new connection starts. Sends nothing. Reconnect timing and caps
+    /// are mod policy; a mod must not retry a kick or a ban, and reconnect
+    /// automation can violate some servers' rules, so it belongs behind a
+    /// user setting that defaults off.
+    fn client_last_disconnect(&self) -> Option<ClientDisconnect> {
+        crate::world::phase::unprovided(
+            "ClientSession::client_last_disconnect",
+            "client_last_disconnect",
             crate::world::phase::LoadAccess::ClientSetup,
         )
     }

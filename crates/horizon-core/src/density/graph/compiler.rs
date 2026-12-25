@@ -85,6 +85,7 @@ fn graph_node_name(node: &GraphNode) -> &'static str {
         GraphNode::Slice { .. } => "Slice",
         GraphNode::Cache(_) => "Cache",
         GraphNode::Interpolated { .. } => "Interpolated",
+        GraphNode::Upscale { .. } => "Upscale",
         GraphNode::Surface { .. } => "Surface",
         GraphNode::IntervalSelect { .. } => "IntervalSelect",
         GraphNode::DistanceToPoint { .. } => "DistanceToPoint",
@@ -114,6 +115,7 @@ fn rung2_blocker(node: &GraphNode) -> Option<ProgramExportError> {
         | GraphNode::BlendDensity(_)
         | GraphNode::Slice { .. }
         | GraphNode::Interpolated { .. }
+        | GraphNode::Upscale { .. }
         | GraphNode::Surface { .. } => NeedsContext,
         GraphNode::Spline(_)
         | GraphNode::Gradient { .. }
@@ -222,7 +224,13 @@ impl DensityCompiler {
             let sampler = Arc::new(CachingDensitySampler::new(cache_id, sampler)?);
             let range = self.graph.range(optimized)?;
             let axes = self.domain_axes(optimized)?;
+            // A compiler-owned cache preserves its input's proof. Arbitrary
+            // external bindings have no such guarantee.
+            let proven = self.graph.can_skip_cache_fills();
             let prepared = self.graph.bind(sampler, range, axes)?;
+            if proven {
+                self.graph.skippable.push(self.graph.skippable[optimized.0]);
+            }
             self.prepared.insert(input, prepared);
             return Ok(prepared);
         }
@@ -401,10 +409,18 @@ impl DensityCompiler {
                     .iter()
                     .map(|id| self.compile_raw(*id))
                     .collect::<Result<Vec<_>, _>>()?;
-                Arc::new(
+                Arc::new(if thresholds.len() == 1 && branches.len() == 2 {
+                    let mut branches = branches.into_iter();
+                    IntervalSelectSampler::new_single_threshold(
+                        input,
+                        thresholds[0],
+                        branches.next().expect("two branches"),
+                        branches.next().expect("two branches"),
+                    )
+                } else {
                     IntervalSelectSampler::new(input, thresholds.to_vec(), branches)
-                        .map_err(|_| CompileError::InvalidIntervals)?,
-                )
+                        .map_err(|_| CompileError::InvalidIntervals)?
+                })
             }
             GraphNode::Gradient {
                 axis,
@@ -413,7 +429,7 @@ impl DensityCompiler {
                 to,
                 low,
                 high,
-            } => Arc::new(GradientSampler::new(axis, tiling, from, to, low, high)),
+            } => Arc::new(GradientSampler::compile(axis, tiling, from, to, low, high)),
             GraphNode::Unary { kind, input } => Arc::new(UnarySampler {
                 input: self.compile_raw(input)?,
                 operation: kind.operation(),
@@ -457,10 +473,17 @@ impl DensityCompiler {
             GraphNode::Binary { kind, left, right } => {
                 return self.compile_binary(kind, left, right);
             }
-            GraphNode::Clamp { input, min, max } => Arc::new(UnarySampler {
-                input: self.compile_raw(input)?,
-                operation: UnaryOp::Clamp { min, max },
-            }),
+            GraphNode::Clamp { input, min, max } => {
+                let range = self.graph.range(input)?;
+                let input = self.compile_raw(input)?;
+                let operation = match (min <= range.min(), max >= range.max()) {
+                    (true, true) => return Ok(input),
+                    (false, true) => UnaryOp::Maximum(min),
+                    (true, false) => UnaryOp::Minimum(max),
+                    (false, false) => UnaryOp::Clamp { min, max },
+                };
+                Arc::new(UnarySampler { input, operation })
+            }
             GraphNode::Choice {
                 input,
                 min,
@@ -482,13 +505,18 @@ impl DensityCompiler {
                         },
                     })
                 } else {
-                    Arc::new(RangeChoiceSampler {
+                    let choice = RangeChoiceSampler {
                         input,
                         min_inclusive: min,
                         max_exclusive: max,
                         when_in_range: self.compile_raw(inside)?,
                         when_out_of_range: self.compile_raw(outside)?,
-                    })
+                    };
+                    if !self.graph.can_skip_cache_fills() {
+                        Arc::new(FullVolumeChoice(choice))
+                    } else {
+                        Arc::new(choice)
+                    }
                 }
             }
             GraphNode::Lerp {
@@ -560,6 +588,10 @@ impl DensityCompiler {
             GraphNode::Cache(_) => return Err(CompileError::UnpreparedCache),
             GraphNode::Interpolated { input, xz, y } => Arc::new(
                 InterpolatedSampler::new(self.compile_raw(input)?, xz, y)?
+                    .with_identity(self.instance, id.0),
+            ),
+            GraphNode::Upscale { input, axes } => Arc::new(
+                UpscaleSampler::new(self.compile_raw(input)?, axes)?
                     .with_identity(self.instance, id.0),
             ),
             GraphNode::Surface {
@@ -820,5 +852,30 @@ impl DensityCompiler {
             right,
             operation,
         }))
+    }
+}
+
+/// A branch outside a parent's mask can still fill a cache used by another
+/// root. Use the default full-volume `sample_needed` and disallow slab splits
+/// when a scalar read could differ from the cached bulk value.
+#[derive(Debug)]
+struct FullVolumeChoice(RangeChoiceSampler);
+
+impl DensitySampler for FullVolumeChoice {
+    fn sample_value(
+        &self,
+        context: &mut SamplerContext,
+        position: [i32; 3],
+    ) -> Result<f32, SampleError> {
+        self.0.sample_value(context, position)
+    }
+
+    fn sample_volume(
+        &self,
+        context: &mut SamplerContext,
+        buffer: &mut [f32],
+        volume: DensityVolume,
+    ) -> Result<(), SampleError> {
+        self.0.sample_volume(context, buffer, volume)
     }
 }

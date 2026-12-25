@@ -46,6 +46,7 @@ kit.mod("pose_probe"):entity("minecraft:cow"):goals({{1, kit.Goal({
         let mut world = game.mob_world_base(&[]);
         world.goal_host = Some(game);
         let mut backend = GoalCx {
+            blows: None,
             m: &mut cow,
             w: &world,
             host: game,
@@ -175,6 +176,7 @@ kit.mod("probe"):entity("minecraft:cow"):goals({{1, kit.Goal({
                         .zip(&mut goals)
                     {
                         let mut backend = GoalCx {
+                            blows: None,
                             m: cow,
                             w: &world,
                             host: game,
@@ -295,6 +297,7 @@ cow:goals({{1, kit.Goal({
                 .zip(&mut goals)
             {
                 let mut backend = GoalCx {
+                    blows: None,
                     m: cow,
                     w: &world,
                     host: game,
@@ -399,6 +402,7 @@ kit.mod("los_probe"):entity("minecraft:cow"):goals({{1, kit.Goal({
                 .zip(&mut goals)
             {
                 let mut backend = GoalCx {
+                    blows: None,
                     m: cow,
                     w: &world,
                     host: game,

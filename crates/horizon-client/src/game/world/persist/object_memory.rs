@@ -209,11 +209,12 @@ impl Game<'_> {
 
     pub(in crate::game) fn load_fireball_transferred(
         &mut self,
-        tag: Tag,
+        mut tag: Tag,
         uuid: Option<[i32; 4]>,
         player_uuid: Option<[i32; 4]>,
         transferred: Option<crate::game::entity_initialization::TransferredEntityState>,
     ) {
+        self.clean_saved_stack(&mut tag, "Item");
         if let Some(mut p) = entity_nbt::fireball_from_nbt(&tag, player_uuid) {
             self.claim_owner(&mut p);
             // A projectile that came through a portal keeps its cooldown.
@@ -233,11 +234,12 @@ impl Game<'_> {
 
     pub(in crate::game) fn load_throwable_transferred(
         &mut self,
-        tag: Tag,
+        mut tag: Tag,
         uuid: Option<[i32; 4]>,
         player_uuid: Option<[i32; 4]>,
         transferred: Option<crate::game::entity_initialization::TransferredEntityState>,
     ) {
+        self.clean_saved_stack(&mut tag, "Item");
         if let Some(mut p) = entity_nbt::throwable_from_nbt(&tag, player_uuid) {
             self.claim_owner(&mut p);
             // A projectile that came through a portal keeps its cooldown.
@@ -277,7 +279,7 @@ impl Game<'_> {
             }
             self.remember_uuid(self.next_entity, uuid, &tag);
             let uuid = self.uuid_for(self.next_entity);
-            self.falling.push(FallingBlock {
+            self.falling.push(Box::new(FallingBlock {
                 attachment_lifetime: Default::default(),
                 // Entity.load: the saved Rotation, as the save writes it back.
                 rotation: entity_nbt::loaded_rotation(&tag),
@@ -301,22 +303,24 @@ impl Game<'_> {
                 on_ground: entity_nbt::flag(&tag, "OnGround"),
                 support: Default::default(),
                 stuck: Vec3::ZERO,
+                touched_water: false,
                 damage: horizon_client::falling_block::Damage::from_nbt(
                     &tag,
-                    self.res.facts().get(state).name.ends_with("anvil"),
+                    self.res.behaviours().is_anvil_tag(state),
                 ),
                 saved: Some(Box::new((uuid, tag.clone()))),
                 size_answer: None,
-            });
+            }));
         }
     }
 
     pub(in crate::game) fn load_trident_transferred(
         &mut self,
-        tag: Tag,
+        mut tag: Tag,
         uuid: Option<[i32; 4]>,
         transferred: Option<crate::game::entity_initialization::TransferredEntityState>,
     ) {
+        self.clean_saved_stack(&mut tag, "item");
         if let Some(n) = entity_nbt::trident_from_nbt(&tag) {
             let mut t =
                 crate::game::trident::ThrownTrident::from_nbt(n, &tag, self.pack.assets.registry);
@@ -334,11 +338,12 @@ impl Game<'_> {
 
     pub(in crate::game) fn load_rocket_transferred(
         &mut self,
-        tag: Tag,
+        mut tag: Tag,
         uuid: Option<[i32; 4]>,
         player_uuid: Option<[i32; 4]>,
         transferred: Option<crate::game::entity_initialization::TransferredEntityState>,
     ) {
+        self.clean_saved_stack(&mut tag, "FireworksItem");
         if let Some(r) = entity_nbt::firework_rocket_from_nbt(&tag, player_uuid) {
             let id = self.take_entity_id();
             let mut rocket = crate::game::fireworks::Rocket::from_nbt(r);
@@ -406,7 +411,7 @@ impl Game<'_> {
                 id,
                 position,
                 previous: position,
-                velocity: entity_nbt::motion(&tag),
+                velocity: entity_nbt::loaded_motion(&tag),
                 fuse,
                 on_ground: entity_nbt::flag(&tag, "OnGround"),
                 support: Default::default(),
@@ -415,6 +420,7 @@ impl Game<'_> {
                 in_water: false,
                 owner: None,
                 guest: None,
+                primer: None,
                 // PrimedTnt.readAdditionalSaveData: 4 by default,
                 // kept to 0..128.
                 power: entity_nbt::tnt_power(&tag),
@@ -733,13 +739,7 @@ impl Game<'_> {
         let (kind, mut tag) = if let Some(object) = self.mob_object_slot(root) {
             (VehicleTreeKind::Mob, self.mob_object_nbt(object))
         } else if self.boat_object(root).is_some() {
-            let uuid = self.uuid_for(root);
-            let mut tag = self
-                .boat_object(root)?
-                .to_nbt(uuid, self.persist.raw.get(&root));
-            if let Some(index) = self.boats.iter().position(|boat| boat.id == root) {
-                self.write_boat_leash(&mut tag, index);
-            }
+            let mut tag = self.boat_object_nbt(root)?;
             self.save_portal_cooldown(root, &mut tag);
             (VehicleTreeKind::Boat, tag)
         } else if self.cart_object(root).is_some() {
@@ -930,12 +930,11 @@ impl Game<'_> {
     /// Resident and off-level mobs, and riders saved through their mount, all come here.
     fn put_riding(&mut self, tag: &mut Tag, object: MobObject, id: u32) {
         use crate::game::commands::Target;
-        let vehicle = self.passenger_vehicle_target(Target::Mob(id));
-        if let (Some(at), Tag::Compound(c)) =
-            (vehicle.and_then(|v| self.target_position(v)), &mut *tag)
+        if let Some([x, z]) = self.saved_passenger_horizontal_position(Target::Mob(id))
+            && let Tag::Compound(compound) = tag
         {
-            let pos = [at[0], self.mob_at(object).position.y, at[2]];
-            c.insert(
+            let pos = [x, self.mob_at(object).position.y, z];
+            compound.insert(
                 "Pos".into(),
                 Tag::List(pos.map(|v| Tag::Double(v.to_bits())).into()),
             );
@@ -1029,6 +1028,7 @@ impl Game<'_> {
             |other| self.persist.uuid_of(other),
         );
         self.put_last_hurt_by_mob(self.mob_at(object), &mut tag);
+        self.put_angry_at_guest(self.mob_at(object), &mut tag);
         if horizon_client::mobs::camel::is_camel(self.mob_at(object).species())
             && let Tag::Compound(c) = &mut tag
         {
@@ -1208,5 +1208,47 @@ mod provenance_tests {
                 if active { id.raw() } else { 0 }
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod saved_stack_tests {
+    use crate::game::native_entity_refs::tests::with_game;
+
+    /// `ItemStack.CODEC` drops a component equal to the item's prototype. Vanilla
+    /// 26.4.1 `/data get entity` after a `/summon` with `max_stack_size` 64 on a
+    /// stone answers `{components: {"minecraft:custom_data": {keep: 881}}, count: 1,
+    /// id: "minecraft:stone"}` for each of these.
+    #[test]
+    #[ignore = "daily"]
+    fn a_loaded_projectile_drops_the_components_its_items_prototype_has() {
+        with_game(|game| {
+            for (kind, key) in [
+                ("snowball", "Item"),
+                ("ender_pearl", "Item"),
+                ("splash_potion", "Item"),
+                ("fireball", "Item"),
+                ("small_fireball", "Item"),
+                ("eye_of_ender", "Item"),
+                ("trident", "item"),
+                ("firework_rocket", "FireworksItem"),
+            ] {
+                let snbt = format!(
+                    r#"{{id:"minecraft:{kind}",Pos:[0.5d,64d,0.5d],{key}:{{id:"minecraft:stone",count:1,components:{{"minecraft:max_stack_size":64,"minecraft:custom_data":{{keep:881}}}}}}}}"#
+                );
+                let tag = horizon_core::nbt::parse_snbt(&snbt).unwrap().0;
+                let target = game.spawn_entity_from_nbt(tag).expect(kind);
+                let saved = game.command_target_nbt(target).unwrap();
+                let expected =
+                    horizon_core::nbt::parse_snbt(r#"{"minecraft:custom_data":{keep:881}}"#)
+                        .unwrap()
+                        .0;
+                assert_eq!(
+                    saved.get(key).and_then(|item| item.get("components")),
+                    Some(&expected),
+                    "{kind}"
+                );
+            }
+        });
     }
 }

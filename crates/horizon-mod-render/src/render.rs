@@ -104,6 +104,8 @@ pub struct WorldDrawn<'a> {
     /// that should sit in the same light: the fog's colour and distances, the sun's and moon's
     /// directions (with a shader pack's `sunPathRotation`), the light's colours, under water.
     pub look: WorldLook,
+    /// Whether a shader pack drew this world frame.
+    pub shader_pack_active: bool,
 }
 
 /// The block sprite arrays ([`WorldDrawn::block_sprites`]): each texture a whole square layer,
@@ -452,7 +454,8 @@ pub fn celestial_sky(sky: &mut CelestialSky<'_>) {
 ///
 /// Runs only when Horizon's TAA pass is active (not on the title screen, under `shaders/` packs,
 /// or under native packs with `engine_resolve = false`). Record GPU commands onto
-/// [`NativeUpscale::encoder`] without calling `queue.submit` mid-frame.
+/// [`NativeUpscale::encoder`] without calling `queue.submit` mid-frame; raw backend commands go in
+/// an encoder of the mod's own, handed over with [`NativeUpscale::insert`].
 /// Call [`NativeUpscale::mark_handled`] when the mod wrote [`NativeUpscale::output`] (and
 /// optionally [`NativeUpscale::skip_sharpen`] to suppress Horizon's post-upscale sharpen pass);
 /// leave it unmarked to fall back to Horizon's built-in upscaler for that frame.
@@ -514,6 +517,7 @@ pub fn install() {
                     filtered: v.block_sprites.filtered,
                 },
                 look: v.look,
+                shader_pack_active: v.shader_pack_active,
             })
         },
         hand_drawn: |v| {

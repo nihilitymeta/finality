@@ -264,16 +264,22 @@ impl Game<'_> {
             menu.grindstone_placed(place, cancel);
         }
         if recomputed && kind == StationKind::Smithing {
-            let (uuid, name) = self
+            let (uuid, id, name) = self
                 .lan
                 .as_ref()
                 .map(|host| {
                     let guest = &host.hub.guests[gi];
-                    (guest.uuid, guest.name.clone())
+                    (guest.uuid, guest.entity_id, guest.name.clone())
                 })
-                .unwrap_or((0, String::new()));
+                .unwrap_or((0, 0, String::new()));
             let mut result = menu.slot(3).cloned();
             self.native_prepare_smithing(uuid, &name, pos, &mut result);
+            if mod_api::__private::listened(mod_api::HookId::PrepareSmithingResult)
+                && let Some(player) = self.player_handle_of(uuid, id as u32)
+            {
+                let inputs = [0, 1, 2].map(|slot| menu.slot(slot).cloned());
+                self.native_prepare_smithing_result(player, &name, pos, &inputs, &mut result);
+            }
             let env = self.menu_env();
             menu.set_slot(&env, 3, result);
         }
@@ -530,6 +536,7 @@ impl Game<'_> {
                 carried: host.hub.stack(&carried),
             });
             host.hub.send_to(conn, &content);
+            host.hub.note_carried_sent(conn, &carried);
             if all || page_changed {
                 host.hub.send_to(
                     conn,
@@ -927,16 +934,17 @@ impl Game<'_> {
             .is_some_and(|station| {
                 !matches!(station.kind, StationKind::Enchanting | StationKind::Beacon)
             });
-        let handled = self.lan_station_op(conn, Some(p.container), Answer::Click(p), |menu, env| {
-            clicked_result = observation.is_some()
-                && transforms
-                && p.slot as usize == input_count
-                && menu.slot(input_count).is_some();
-            if clicked_result {
-                before_inputs = (0..input_count).map(|i| menu.slot(i).cloned()).collect();
-            }
-            let _ = menu.click(env, i32::from(p.slot), i32::from(p.button), input(p.input));
-        });
+        let handled =
+            self.lan_station_op(conn, Some(p.container), Answer::Click(p), |menu, env| {
+                clicked_result = observation.is_some()
+                    && transforms
+                    && p.slot as usize == input_count
+                    && menu.slot(input_count).is_some();
+                if clicked_result {
+                    before_inputs = (0..input_count).map(|i| menu.slot(i).cloned()).collect();
+                }
+                let _ = menu.click(env, i32::from(p.slot), i32::from(p.button), input(p.input));
+            });
         if handled && let Some(mut observation) = observation {
             let Some(station) = self
                 .lan
@@ -1075,6 +1083,7 @@ impl Game<'_> {
                         let item = host.hub.stack(&game.carried);
                         host.hub
                             .send_to(conn, &C::SetCursorItem(play::SetCursorItem { item }));
+                        host.hub.note_carried_sent(conn, &game.carried);
                     }
                 });
             }
@@ -1260,7 +1269,7 @@ impl Game<'_> {
         }
         items.truncate(own);
         gs.sent = items;
-        gs.sent_carried = carried;
+        gs.sent_carried = carried.clone();
         // ContainerSetData's value is a short. An anvil cost outside it
         // would change sign (`-65535` as `+1`), so the signed cost follows
         // on `horizon:anvil_cost` after that short.
@@ -1292,7 +1301,10 @@ impl Game<'_> {
         for packet in packets {
             host.hub.send_to(conn, &packet);
         }
-        host.hub.guests.update(gi, |g| g.inventory_told());
+        host.hub.guests.update(gi, |g| {
+            g.inventory_told();
+            g.sent_carried = Some(carried.clone());
+        });
         for packet in data {
             host.hub.send_to(conn, &packet);
         }

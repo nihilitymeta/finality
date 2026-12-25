@@ -120,8 +120,18 @@ download can be cancelled and goes on where it stopped. CI, agents, harnesses an
 download or keep Mojang's files.
 
 Refresh: the Minecraft token is renewed from the Microsoft refresh token (steps 2-5 with
-`grant_type=refresh_token`) when it has less than an hour left, before every launch; steps 6-7 run
-at every launch (the owner gate). A refused
+`grant_type=refresh_token`) when it has less than an hour left, before every launch (the game uses
+it for the whole session). The launcher renews it earlier in the background, once less than six
+hours are left: every few minutes it looks whether one is due, and at once after the computer
+wakes from sleep, so Play seldom renews. Play waits for a background renewal only when its own
+token is past the hour.
+
+The owner gate (steps 6-7) trusts the last "owns the game" answer for 24 hours while the token needs
+no renewal: Play then starts without asking the services, and the launcher asks them again once the
+game runs. A "no" from that check is kept and blocks the next Play; it never stops the running
+game. An older answer, or a token that needs renewing, is asked at Play as before. The trust window
+is the same one the offline rule already allows (with no network the last answer stands), shortened
+to a day when the services can be reached; the CLI's `play` uses it too. A refused
 refresh token (`invalid_grant`) asks the player to sign in again. Several accounts can be signed in;
 one is selected. "Sign out" deletes the account's secrets from the keychain.
 
@@ -178,6 +188,12 @@ one is selected. "Sign out" deletes the account's secrets from the keychain.
   (Internet servers) administers the player's whole tailnet, so without a keychain it stays in
   memory for the run (`account::keychain`). MCP's `account_list` says `secrets_file: true` while
   the file holds a sign-in (sign-out marks alone, or a file that can't be read, don't count).
+- macOS refusing a write because it can't match the running launcher to its signature (OSStatus
+  -67030 or -67034, #27130): that sign-in stays in memory for the run and the launcher says so. The
+  Keychain checks the program and the `Info.plist` it finds at the process's path, so a launcher
+  copied out of its bundle, or one whose two files are of different versions there, gets -67030.
+  A command ends right after, so `account sign-in` fails with the reason and `account refresh` says
+  `retry` instead of `ready`.
 - No keychain on macOS or Windows, or `HORIZON_NO_KEYCHAIN` (the launcher's own tests): secrets
   stay in memory for the run, and the launcher says "No keychain available: you are signed in until
   the launcher closes".
@@ -189,9 +205,9 @@ one is selected. "Sign out" deletes the account's secrets from the keychain.
 Settings shows each account's current authentication status. “Ready for online play” means
 its saved access token is not near expiry and its last ownership check succeeded; service
 revocation can only be discovered by a later request. “Needs refresh” means its access token
-has an hour or less left. On launcher startup these due sessions are renewed in the background;
-Play also keeps its existing ownership and renewal checks. Fresh tokens are not renewed on a
-startup status check.
+has an hour or less left. On launcher startup, every few minutes and after a wake from sleep,
+sessions with less than six hours left are renewed in the background; Play renews only those with
+less than an hour.
 
 **Refresh** explicitly renews an account even when its access token is fresh. Microsoft
 rejecting the refresh credential marks the account **Sign in again** until a successful browser

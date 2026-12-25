@@ -33,8 +33,11 @@ pub use program::{
     compare_bit_exact, decide_tier,
 };
 mod interval;
+mod upscale;
 pub use interpolation::InterpolatedSampler;
 pub use interval::{Interval, IntervalError};
+pub use upscale::UpscaleSampler;
+pub(crate) use upscale::upscale_range;
 mod rounding;
 mod selection;
 pub use rounding::{RoundMode, RoundSampler};
@@ -60,6 +63,8 @@ pub use terrain_noise::{
 pub enum SampleError {
     Volume(DensityError),
     ZeroGradientPeriod,
+    InvalidClampBounds,
+    InvalidSplineInterval,
     ExactBufferSizeRequired,
     CacheIdOutOfRange,
     RecursiveCache,
@@ -86,6 +91,8 @@ impl std::fmt::Display for SampleError {
             Self::ExactBufferSizeRequired => {
                 f.write_str("this density sampler requires exactly a volume-sized output")
             }
+            Self::InvalidSplineInterval => f.write_str("missing spline interval"),
+            Self::InvalidClampBounds => f.write_str("invalid density clamp bounds"),
             Self::ZeroGradientPeriod => {
                 f.write_str("repeating gradient has a zero coordinate period")
             }
@@ -280,15 +287,38 @@ pub struct LatticeSamples {
     volume: DensityVolume,
     values: Arc<[f32]>,
 }
+/// Takes the smallest buffer of `pool` that holds `size` values, else the largest (to grow
+/// it). Handing out whatever was returned last grows every pooled buffer to the largest size
+/// asked for, where only a few uses are that large.
+fn take_fitting(pool: &mut Vec<Vec<f32>>, size: usize) -> Vec<f32> {
+    let best = pool
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, buffer)| {
+            let capacity = buffer.capacity();
+            if capacity >= size {
+                (false, capacity)
+            } else {
+                (true, usize::MAX - capacity)
+            }
+        })
+        .map(|(index, _)| index);
+    best.map_or_else(Vec::new, |index| pool.swap_remove(index))
+}
 impl SamplerContext {
+    /// Lends `sample` a pooled buffer of `size` values. They are whatever the last use left, so
+    /// `sample` writes every value it reads. The buffer keeps its longest length: cutting it to
+    /// each request would zero the rest again for the next longer one.
     fn with_buffer<T>(
         &mut self,
         size: usize,
         sample: impl FnOnce(&mut Self, &mut [f32]) -> Result<T, SampleError>,
     ) -> Result<T, SampleError> {
-        let mut buffer = self.scratch.pop().unwrap_or_default();
-        buffer.resize(size, 0.0);
-        let result = sample(self, &mut buffer);
+        let mut buffer = take_fitting(&mut self.scratch, size);
+        if buffer.len() < size {
+            buffer.resize(size, 0.0);
+        }
+        let result = sample(self, &mut buffer[..size]);
         self.scratch.push(buffer);
         result
     }
@@ -499,6 +529,13 @@ pub trait DensitySampler: std::fmt::Debug + Send + Sync {
         })
     }
 
+    /// The one value (bit for bit) that `sample_volume` writes everywhere in `volume`, when
+    /// that is known without sampling and sampling it has no other effect. A caller can then
+    /// use the value itself instead of a buffer filled with it.
+    fn uniform_value(&self, _context: &SamplerContext, _volume: DensityVolume) -> Option<f32> {
+        None
+    }
+
     /// [`Self::sample_volume`] for a caller that reads only the Ys set in `needed`: bit `y` of
     /// `needed[column]`, X/Z columns in buffer order. The other values may differ.
     fn sample_needed(
@@ -517,6 +554,17 @@ pub trait DensitySampler: std::fmt::Debug + Send + Sync {
     /// from another volume over the same lattice. `None` (the default) is the
     /// conservative answer.
     fn pointwise_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
+        None
+    }
+    /// `Some(inputs)` when `sample_volume` over a chunk gives every block the bits it gives over
+    /// a slab of whole `cell`s of that chunk, whenever `inputs` do. An interpolation of that
+    /// cell size answers with no inputs: `sample_slabs` samples its corners once for all slabs.
+    /// `None` (the default) samples the chunk whole; a cache is one, since it keeps the volume.
+    fn slab_inputs<'a>(
+        &'a self,
+        _context: &'a SamplerContext,
+        _cell: [i32; 3],
+    ) -> Option<Vec<&'a dyn DensitySampler>> {
         None
     }
     /// Like [`Self::pointwise_inputs`], within a single [`SamplerContext`] (so world fields
@@ -679,14 +727,15 @@ fn visit(
     mut cell: impl FnMut(usize, [i32; 3]) -> Result<(), SampleError>,
 ) -> Result<(), SampleError> {
     let [sx, sy, sz] = volume.sizes();
-    let mut index = 0;
-    for z in 0..sz {
-        let bz = volume.block(Axis::Z, z).unwrap();
-        for x in 0..sx {
-            let bx = volume.block(Axis::X, x).unwrap();
+    // Vanilla 26.4 `DensitySampler.sampleVolumeNaive` loop order: X outer,
+    // Z middle, Y inner, which is also the buffer's layout.
+    for x in 0..sx {
+        let bx = volume.block(Axis::X, x).unwrap();
+        for z in 0..sz {
+            let bz = volume.block(Axis::Z, z).unwrap();
             for y in 0..sy {
+                let index = volume.index([x, y, z]).unwrap();
                 cell(index, [bx, volume.block(Axis::Y, y).unwrap(), bz])?;
-                index += 1;
             }
         }
     }
@@ -696,6 +745,13 @@ fn visit(
 #[derive(Clone, Copy, Debug)]
 pub struct ConstantSampler(pub f32);
 impl DensitySampler for ConstantSampler {
+    fn slab_inputs<'a>(
+        &'a self,
+        _: &'a SamplerContext,
+        _: [i32; 3],
+    ) -> Option<Vec<&'a dyn DensitySampler>> {
+        Some(Vec::new())
+    }
     fn cell_range(
         &self,
         _: &SamplerContext,
@@ -713,6 +769,9 @@ impl DensitySampler for ConstantSampler {
     }
     fn sample_value(&self, _: &mut SamplerContext, _: [i32; 3]) -> Result<f32, SampleError> {
         Ok(self.0)
+    }
+    fn uniform_value(&self, _: &SamplerContext, _: DensityVolume) -> Option<f32> {
+        Some(self.0)
     }
     fn sample_volume(
         &self,
@@ -744,6 +803,19 @@ pub struct GradientSampler {
     factor: f32,
 }
 impl GradientSampler {
+    /// GradientFunction.compileSampler gives coincident endpoints a one-block span.
+    pub fn compile(
+        axis: Axis,
+        tiling: TilingMode,
+        from: i32,
+        to: i32,
+        from_value: f32,
+        to_value: f32,
+    ) -> Self {
+        let to = if from == to { from.wrapping_add(1) } else { to };
+        Self::new(axis, tiling, from, to, from_value, to_value)
+    }
+
     pub fn new(
         axis: Axis,
         tiling: TilingMode,
@@ -791,6 +863,13 @@ impl GradientSampler {
     }
 }
 impl DensitySampler for GradientSampler {
+    fn slab_inputs<'a>(
+        &'a self,
+        _: &'a SamplerContext,
+        _: [i32; 3],
+    ) -> Option<Vec<&'a dyn DensitySampler>> {
+        Some(Vec::new())
+    }
     fn cell_range(
         &self,
         _: &SamplerContext,
@@ -847,14 +926,16 @@ impl DensitySampler for GradientSampler {
             match self.axis {
                 Axis::X => {
                     for z in 0..sz {
-                        let start = (coordinate + z * sx) * sy;
+                        let start = (z + coordinate * sz) * sy;
                         buffer[start..start + sy].fill(value);
                     }
                 }
                 Axis::Y => unreachable!("filled above"),
                 Axis::Z => {
-                    let start = coordinate * sx * sy;
-                    buffer[start..start + sx * sy].fill(value);
+                    for x in 0..sx {
+                        let start = (coordinate + x * sz) * sy;
+                        buffer[start..start + sy].fill(value);
+                    }
                 }
             }
         }
@@ -990,10 +1071,11 @@ impl ShiftedNoiseSampler {
         let mut batch_start = 0;
         let mut batch_len = 0;
         let mut index = 0;
-        for z_i in 0..sz {
-            let base_z = f64::from(volume.coordinate(2, z_i)) * xz_scale;
-            for x_i in 0..sx {
-                let base_x = f64::from(volume.coordinate(0, x_i)) * xz_scale;
+        // The shift buffers and output share 26.4's X-major layout.
+        for x_i in 0..sx {
+            let base_x = f64::from(volume.coordinate(0, x_i)) * xz_scale;
+            for z_i in 0..sz {
+                let base_z = f64::from(volume.coordinate(2, z_i)) * xz_scale;
                 for y_i in 0..sy {
                     xs[batch_len] = base_x + f64::from(buffer[index]);
                     let mut y = f64::from(volume.coordinate(1, y_i)) * y_scale;

@@ -203,7 +203,7 @@ impl Streaming {
             world.immediate_sections.clear();
             return Vec::new();
         }
-        if !world.light_edits.is_empty() {
+        if !world.light_edits.is_empty() || !self.light_backlog.positions.is_empty() {
             if world.light_edits.len() > INLINE_RELIGHT_MAX {
                 // Pending lighting exceeds the inline budget: leave all affected sections dirty
                 // for the normal relighting and worker meshing path instead of uploading stale light.
@@ -313,6 +313,7 @@ impl Streaming {
                 );
                 self.sequence += 1;
                 self.compile_started.insert((x, sy, z), self.sequence);
+                self.deferral.keep(x, sy, z);
                 self.meshed_total += 1;
                 uploads.push(((x, sy, z), mesh));
             },

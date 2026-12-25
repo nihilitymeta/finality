@@ -435,7 +435,8 @@ fn a_frame_is_hidden_and_shown_through_its_handle() {
         assert_eq!(game.entity_is_invisible(frame), Some(false));
         assert!(!game.item_frames[0].invisible);
         assert!(game.world.modified.contains(&chunk));
-        assert_eq!(tracked_shared_flags(game, FRAME).map(|b| b & 0x20), Some(0));
+        // Flags of 0 are the default, which the state leaves out.
+        assert_eq!(tracked_shared_flags(game, FRAME).unwrap_or(0) & 0x20, 0);
 
         // Paintings do not store an invisibility flag.
         assert_eq!(game.entity_is_invisible(painting), None);

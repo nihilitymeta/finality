@@ -375,12 +375,37 @@ impl Game<'_> {
         }
     }
 
-    /// The `leash` tag of a boat about to be saved.
+    /// `AbstractBoat.addAdditionalSaveData` for player saves and transfers.
+    /// Passenger links can retain a boat that has no resident index.
+    pub(super) fn boat_object_nbt(&mut self, id: u32) -> Option<Tag> {
+        let uuid = self.uuid_for(id);
+        let b = self.boat_object(id)?;
+        let mut tag = b.to_nbt(uuid, self.persist.raw.get(&id));
+        self.write_boat_leash_data(
+            &mut tag,
+            b.leash,
+            b.leash_pending,
+            self.boat_leash_player(b),
+        );
+        Some(tag)
+    }
+
+    /// The `leash` tag of a resident boat about to be saved.
     pub(super) fn write_boat_leash(&mut self, tag: &mut Tag, index: usize) {
+        let b = &self.boats[index];
+        self.write_boat_leash_data(tag, b.leash, b.leash_pending, self.boat_leash_player(b));
+    }
+
+    /// `Leashable.writeLeashData` stores the current holder or its pending reference.
+    fn write_boat_leash_data(
+        &mut self,
+        tag: &mut Tag,
+        holder: Option<Holder>,
+        pending: Option<Pending>,
+        player: Option<[i32; 4]>,
+    ) {
         let Tag::Compound(map) = tag else { return };
         map.remove(&"leash".into());
-        let b = &self.boats[index];
-        let (holder, pending, player) = (b.leash, b.leash_pending, self.boat_leash_player(b));
         let value = match (holder, pending) {
             (Some(Holder::Mob(id)), _) => {
                 let uuid = self.mob_uuid(id);

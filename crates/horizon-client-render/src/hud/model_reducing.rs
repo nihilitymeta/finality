@@ -1,7 +1,11 @@
 //! Resolution fallback for model textures that exceed the shared HUD atlas.
 use super::{
-    HashMap, HashSet, HudAtlas, PackedImage, ResourceSource, Result, bitmap_font_textures,
-    wrap_border,
+    GLYPH_ROWS, HashMap, HashSet, HudAtlas, MAX_ATLAS_BYTES, PackedImage, ResourceSource, Result,
+    bitmap_font_textures, wrap_border,
+};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet, BinaryHeap},
 };
 
 /// The asset namespaces the mods that are on own: only their HUD textures may
@@ -92,55 +96,100 @@ pub(super) fn full_size_sprites(
 }
 
 impl HudAtlas {
-    /// `layout`, but when `extras` (Custom Item Textures) make the images more than `max`
-    /// holds, without them: they are left out, not the packs.
-    pub(super) fn layout_leaving_out(
+    /// `layout`, but when the images are more than `max` holds, the largest of the Custom Item
+    /// Textures (`extras`) and of the `models` give way first, until it holds them: an extra is
+    /// left out, a model texture halved (keeping its logical size, never below 16 texels). All
+    /// others stay as they are. `models` is asked only when something has to give.
+    pub(super) fn layout_shrinking_largest(
         images: &mut Vec<PackedImage>,
         animated: &mut Vec<String>,
-        extras: &HashSet<String>,
-        max: u32,
-    ) -> Result<(u32, Vec<(u32, u32)>, u32)> {
-        match Self::layout(images, max) {
-            Err(e) if !extras.is_empty() => {
-                images.retain(|i| !extras.contains(&i.0));
-                animated.retain(|n| !extras.contains(n));
-                let layout = Self::layout(images, max)?;
-                log::warn!("left out the custom item textures: {e}");
-                Ok(layout)
-            }
-            layout => layout,
-        }
-    }
-    /// Last resort for a pack that exceeds the shared atlas: halve model
-    /// textures until they fit, retaining their logical GUI sizes. Never
-    /// shrink run-time slots (empty pixels), or below the vanilla 16 texels.
-    pub(super) fn layout_reducing_models(
-        images: &mut [PackedImage],
         gui_sizes: &mut HashMap<String, (u32, u32)>,
-        models: &HashSet<String>,
+        extras: &HashSet<String>,
+        models: impl FnOnce(&[PackedImage]) -> HashSet<String>,
+        pinned: &HashSet<String>,
         max: u32,
     ) -> Result<(u32, Vec<(u32, u32)>, u32)> {
-        loop {
-            let error = match Self::layout(images, max) {
-                Ok(layout) => return Ok(layout),
-                Err(error) => error,
-            };
-            let mut changed = false;
-            for (name, w, h, pixels) in images.iter_mut() {
-                if !models.contains(name) || pixels.is_empty() || (*w <= 16 && *h <= 16) {
+        let mut error = match Self::layout(images, pinned, max) {
+            Ok(layout) => return Ok(layout),
+            Err(error) => error,
+        };
+        let models = models(images);
+        let mut left_out = BTreeSet::new();
+        let mut shrunk = BTreeMap::new();
+        let capacity =
+            (u64::from(max) * u64::from(max.saturating_sub(GLYPH_ROWS))).min(MAX_ATLAS_TEXELS);
+        let result = loop {
+            // Repeats share one place, so they count once towards what has to be freed.
+            let texels: u64 = Self::deduplicated(images, pinned)
+                .0
+                .iter()
+                .map(|i| area(i.1, i.2))
+                .sum();
+            let mut candidates: Vec<(usize, &PackedImage)> = images
+                .iter()
+                .enumerate()
+                .filter(|(_, (name, w, h, pixels))| {
+                    extras.contains(name)
+                        || (models.contains(name) && !pixels.is_empty() && (*w > 16 || *h > 16))
+                })
+                .collect();
+            candidates
+                .sort_by(|(_, a), (_, b)| area(b.1, b.2).cmp(&area(a.1, a.2)).then(a.0.cmp(&b.0)));
+            // One no atlas of this size holds goes first, however little room it frees.
+            let oversize = |i: &PackedImage| i.1 >= max || i.2.saturating_add(GLYPH_ROWS) >= max;
+            let any_oversize = candidates.iter().any(|(_, i)| oversize(i));
+            // Free what is too much, or a 32nd when the sizes add up but don't pack.
+            let target = texels.saturating_sub(capacity).max(texels / 32);
+            let mut freed = 0;
+            let mut picked = Vec::new();
+            for (at, image) in candidates {
+                if any_oversize {
+                    if !oversize(image) {
+                        continue;
+                    }
+                } else if freed >= target && !picked.is_empty() {
+                    break;
+                }
+                let size = area(image.1, image.2);
+                freed += if extras.contains(&image.0) {
+                    size
+                } else {
+                    let (w, h) = halved(image.1, image.2);
+                    size - area(w, h)
+                };
+                picked.push(at);
+            }
+            if picked.is_empty() {
+                break Err(error);
+            }
+            let mut removed = HashSet::new();
+            for at in picked {
+                let (name, w, h, pixels) = &mut images[at];
+                if extras.contains(name) {
+                    removed.insert(name.clone());
                     continue;
                 }
-                let (nw, nh) = ((*w / 2).max((*w).min(16)), (*h / 2).max((*h).min(16)));
+                let (nw, nh) = halved(*w, *h);
                 gui_sizes.entry(name.clone()).or_insert((*w, *h));
+                shrunk.entry(name.clone()).or_insert(((*w, *h), (0, 0))).1 = (nw, nh);
                 *pixels = scaled(pixels, (*w, *h), (nw, nh));
                 (*w, *h) = (nw, nh);
-                changed = true;
             }
-            if !changed {
-                return Err(error);
-            }
+            images.retain(|i| !removed.contains(&i.0));
+            animated.retain(|n| !removed.contains(n));
+            left_out.extend(removed);
             images.sort_by(|a, b| b.2.cmp(&a.2).then(b.1.cmp(&a.1)));
+            match Self::layout(images, pinned, max) {
+                Ok(layout) => break Ok(layout),
+                Err(next) => error = next,
+            }
+        };
+        if !left_out.is_empty() {
+            let names = left_out.into_iter().collect::<Vec<_>>().join(", ");
+            log::warn!("left out custom item textures to fit the atlas: {names}");
         }
+        log_reduced(&shrunk);
+        result
     }
     /// When the model textures at their smallest still don't fit (a modpack's
     /// GUI and entity textures: All the Mods 10 brings over 200 million texels
@@ -155,6 +204,7 @@ impl HudAtlas {
         gui_sizes: &mut HashMap<String, (u32, u32)>,
         keep: &HashSet<String>,
         mods: &HashSet<String>,
+        pinned: &HashSet<String>,
         max: u32,
     ) -> Result<(u32, Vec<(u32, u32)>, u32)> {
         let capped = |name: &str, pixels: &[u8]| {
@@ -171,7 +221,7 @@ impl HudAtlas {
             .max()
             .unwrap_or(0);
         loop {
-            let error = match Self::layout(images, max) {
+            let error = match Self::layout(images, pinned, max) {
                 Ok(layout) => return Ok(layout),
                 Err(error) => error,
             };
@@ -209,10 +259,11 @@ impl HudAtlas {
     pub(super) fn layout_reducing_hires(
         images: &mut [PackedImage],
         gui_sizes: &HashMap<String, (u32, u32)>,
+        pinned: &HashSet<String>,
         max: u32,
     ) -> Result<(u32, Vec<(u32, u32)>, u32)> {
         loop {
-            let error = match Self::layout(images, max) {
+            let error = match Self::layout(images, pinned, max) {
                 Ok(layout) => return Ok(layout),
                 Err(error) => error,
             };
@@ -260,10 +311,11 @@ impl HudAtlas {
         bordered: &HashSet<String>,
         keep: &HashSet<String>,
         bitmap_fonts: &HashSet<String>,
+        pinned: &HashSet<String>,
         max: u32,
     ) -> Result<(u32, Vec<(u32, u32)>, u32)> {
         loop {
-            let error = match Self::layout(images, max) {
+            let error = match Self::layout(images, pinned, max) {
                 Ok(layout) => return Ok(layout),
                 Err(error) => error,
             };
@@ -317,8 +369,86 @@ impl HudAtlas {
     }
 }
 
+/// The most texels any atlas holds.
+pub(super) const MAX_ATLAS_TEXELS: u64 = (MAX_ATLAS_BYTES / 4) as u64;
+
+fn area(w: u32, h: u32) -> u64 {
+    u64::from(w) * u64::from(h)
+}
+
+/// Half a texture's size, never below 16 texels or above what it is.
+fn halved(w: u32, h: u32) -> (u32, u32) {
+    ((w / 2).max(w.min(16)), (h / 2).max(h.min(16)))
+}
+
+/// Name every texture that lost resolution, with its size before and after.
+fn log_reduced(sizes: &BTreeMap<String, ((u32, u32), (u32, u32))>) {
+    if sizes.is_empty() {
+        return;
+    }
+    let names: Vec<String> = sizes
+        .iter()
+        .map(|(name, ((w, h), (nw, nh)))| format!("{name} {w}x{h} -> {nw}x{nh}"))
+        .collect();
+    log::warn!(
+        "reduced textures' resolution to fit the HUD atlas: {}",
+        names.join(", ")
+    );
+}
+
+/// A size halved `times` times, as [`halved`] does.
+pub(super) fn halved_times(size: (u32, u32), times: u32) -> (u32, u32) {
+    (0..times).fold(size, |(w, h), _| halved(w, h))
+}
+
+/// How often to halve each of `textures` (file, sprite name, the sizes of the image and of its
+/// maps) while decoding, when together they hold more than `budget` texels: the largest, image
+/// and maps as one, is halved until they fit; the rest keep their size and aren't listed. Read
+/// from headers, so what can never be packed is never held.
+pub(super) fn decode_sizes(
+    textures: &[(String, String, Vec<(u32, u32)>)],
+    budget: u64,
+) -> HashMap<String, u32> {
+    let total = |sizes: &[(u32, u32)], times: u32| -> u64 {
+        sizes
+            .iter()
+            .map(|&size| {
+                let (w, h) = halved_times(size, times);
+                area(w, h)
+            })
+            .sum()
+    };
+    let mut texels: u64 = textures.iter().map(|(.., sizes)| total(sizes, 0)).sum();
+    let mut largest: BinaryHeap<_> = textures
+        .iter()
+        .enumerate()
+        .map(|(at, (.., sizes))| (total(sizes, 0), Reverse(at), 0))
+        .collect();
+    let mut planned = HashMap::new();
+    let mut named = BTreeMap::new();
+    while texels > budget {
+        let Some((size, Reverse(at), times)) = largest.pop() else {
+            break;
+        };
+        let (file, name, sizes) = &textures[at];
+        let smaller = total(sizes, times + 1);
+        // Already at its smallest.
+        if smaller == size {
+            continue;
+        }
+        texels -= size - smaller;
+        largest.push((smaller, Reverse(at), times + 1));
+        planned.insert(file.clone(), times + 1);
+        if let Some(&image) = sizes.first() {
+            named.insert(name.clone(), (image, halved_times(image, times + 1)));
+        }
+    }
+    log_reduced(&named);
+    planned
+}
+
 /// `pixels` (`from`, RGBA) at `to`, nearest texel.
-fn scaled(pixels: &[u8], from: (u32, u32), to: (u32, u32)) -> Vec<u8> {
+pub(super) fn scaled(pixels: &[u8], from: (u32, u32), to: (u32, u32)) -> Vec<u8> {
     let ((w, h), (nw, nh)) = (from, to);
     let mut out = Vec::with_capacity((nw * nh * 4) as usize);
     for y in 0..nh {
@@ -337,13 +467,15 @@ mod tests {
     use super::{HashMap, HashSet, HudAtlas, PackedImage};
     use crate::hud::{GLYPH_ROWS, MAX_ATLAS_SIZE, clamp_atlas_limit, wrap_border};
 
+    /// A square of `value`, but for its first texel, which tells images of one colour
+    /// apart: the atlas lays out repeats once, and these tests need every image placed.
     fn solid(name: &str, side: u32, value: u8) -> PackedImage {
-        (
-            name.into(),
-            side,
-            side,
-            vec![value; (side * side * 4) as usize],
-        )
+        let mut pixels = vec![value; (side * side * 4) as usize];
+        let marker = name
+            .bytes()
+            .fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(u32::from(b)));
+        pixels[..4].copy_from_slice(&marker.to_le_bytes());
+        (name.into(), side, side, pixels)
     }
 
     fn sorted(mut images: Vec<PackedImage>) -> Vec<PackedImage> {
@@ -380,8 +512,8 @@ mod tests {
         images.push(solid("entity/small", 32, 6));
         images.push(bordered_particle());
         let mut images = sorted(images);
-        assert!(HudAtlas::layout(&images, MAX_ATLAS_SIZE).is_ok());
-        assert!(HudAtlas::layout(&images, 4096).is_err());
+        assert!(HudAtlas::layout(&images, &HashSet::new(), MAX_ATLAS_SIZE).is_ok());
+        assert!(HudAtlas::layout(&images, &HashSet::new(), 4096).is_err());
         let bordered = HashSet::from(["particle/big".to_owned()]);
         let keep = HashSet::from(["particle/big".to_owned(), "entity/fontsheet".to_owned()]);
         let bitmap_fonts = HashSet::from(["entity/fontsheet".to_owned()]);
@@ -392,6 +524,7 @@ mod tests {
             &bordered,
             &keep,
             &bitmap_fonts,
+            &HashSet::new(),
             4096,
         )
         .unwrap();
@@ -399,7 +532,7 @@ mod tests {
         // Halved once (1024 -> 512), drawn at their original size.
         let mob = find(&images, "entity/mob0");
         assert_eq!((mob.1, mob.2, mob.3.len()), (512, 512, 512 * 512 * 4));
-        assert!(mob.3.iter().all(|&v| v == 9));
+        assert!(mob.3[4..].iter().all(|&v| v == 9));
         assert_eq!(sizes["entity/mob0"], (1024, 1024));
         // The blurred particle: its inside halved once (256 -> 128), the border
         // wrapped again from the halved edges, at its original size.
@@ -445,7 +578,7 @@ mod tests {
         let expected = font_sheet.clone();
         images.push(font_sheet);
         let mut images = sorted(images);
-        assert!(HudAtlas::layout(&images, 4096).is_err());
+        assert!(HudAtlas::layout(&images, &HashSet::new(), 4096).is_err());
         let bordered = HashSet::from(["entity/blurredfontsheet".to_owned()]);
         let keep = HashSet::from(["entity/blurredfontsheet".to_owned()]);
         let bitmap_fonts = HashSet::from(["entity/blurredfontsheet".to_owned()]);
@@ -456,6 +589,7 @@ mod tests {
             &bordered,
             &keep,
             &bitmap_fonts,
+            &HashSet::new(),
             4096,
         )
         .unwrap();
@@ -481,6 +615,7 @@ mod tests {
             &HashSet::new(),
             &HashSet::new(),
             &HashSet::new(),
+            &HashSet::new(),
             1024,
         )
         .unwrap();
@@ -500,6 +635,7 @@ mod tests {
         HudAtlas::layout_halving(
             &mut images,
             &mut sizes,
+            &HashSet::new(),
             &HashSet::new(),
             &HashSet::new(),
             &HashSet::new(),
@@ -525,6 +661,7 @@ mod tests {
             &HashSet::new(),
             &HashSet::new(),
             &HashSet::new(),
+            &HashSet::new(),
             1024,
         )
         .unwrap_err();
@@ -536,7 +673,9 @@ mod tests {
 
     #[test]
     fn the_atlas_limit_is_the_gpus_up_to_the_largest_atlas_side() {
-        assert_eq!(clamp_atlas_limit(32768), MAX_ATLAS_SIZE);
+        assert_eq!(clamp_atlas_limit(32768), 32768);
+        assert_eq!(clamp_atlas_limit(65536), 32768);
+        assert_eq!(clamp_atlas_limit(16384), 16384);
         assert_eq!(clamp_atlas_limit(8192), 8192);
         assert_eq!(clamp_atlas_limit(4096), 4096);
         assert_eq!(clamp_atlas_limit(1), 1);

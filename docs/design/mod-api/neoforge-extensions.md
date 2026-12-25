@@ -368,7 +368,7 @@ Horizon, as arismoko/horizon#3425 asks.
 | NeoForge | Verdict | Horizon route |
 | --- | --- | --- |
 | `ChunkEvent.Load` on the client (`isNewChunk` always false) | **Covered** | `client_chunk_load(dimension, chunk)`, once per adopted chunk packet after the column and its block entities are in the client level; a re-sent column is told again. |
-| `ChunkEvent.Unload` on the client | **Covered, wider** | `client_chunk_unload(dimension, chunk)`, before the column's data is freed, on every route a column leaves by: the forget packet (NeoForge's only route), the view centre moving, the view radius shrinking and the client level going. |
+| `ChunkEvent.Unload` on the client | **Covered, wider** | `client_chunk_unload(dimension, chunk)`, before the column's data is freed, on every route a column leaves by: the forget packet (NeoForge's only route), a new column taking its cache slot, the view radius shrinking and the client level going. |
 
 Both are client-only, so the server's `chunk_load` and `chunk_unload` listeners are not called on a client. An
 integrated world's own chunks are told only through the server hooks.
@@ -406,7 +406,7 @@ A minecart now treats any block in `#minecraft:rails` built on `BaseRailBlock` a
 | Surface | Status | Contract |
 |---|---|---|
 | `container_loot_filled` | Implemented; Horizon addition | Server-side rolled list before shuffle and placement; blocks, chest minecarts and chest boats; each double-chest half separately. Only a player open that starts the fill names an opener. Oversized counts are trimmed and excess stacks discarded. |
-| Global loot modifier data files (arismoko/horizon#1270) | Separate work | This hook exposes container results and does not load NeoForge modifier data files. |
+| Global loot modifier data files | Loaded | `neoforge:add_table` files under `data/<namespace>/loot_modifiers/` append after a root roll; see [global loot modifiers](../../modding/src/how-to/items/global-loot-modifiers.md). This hook still exposes container results and does not itself load those files. |
 
 ## Standalone model baking
 

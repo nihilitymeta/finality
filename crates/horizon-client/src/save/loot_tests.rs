@@ -30,7 +30,7 @@ pub(super) fn fixture() -> (BlockRegistry, Biomes) {
     .unwrap();
     fs::remove_dir_all(&root).unwrap();
     let registry = BlockRegistry::from_nbt(&Tag::compound([
-        ("DataVersion", Tag::Int(DATA_VERSION)),
+        ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
         (
             "states",
             Tag::List(vec![
@@ -106,6 +106,37 @@ fn pending_mod_loot_round_trip_keeps_occupied_slots() {
     };
     assert_eq!(entity.items[0].as_ref().unwrap().count, 3);
     assert!(!entity.nbt.contains_key(&"LootTable".into()));
+}
+
+/// What a player put into a container whose loot table is missing is saved beside the table, and
+/// both are read back.
+#[test]
+fn a_container_keeps_its_items_and_its_waiting_loot_table() {
+    let (registry, biomes) = fixture();
+    let pos = (1, 64, 2);
+    let waiting = PendingContainerLoot {
+        table: string("test:gone"),
+        seed: Some(Tag::Long(42)),
+    };
+    let mut chunk = reload_loot_case(&registry, &biomes, "test:gone", 42, 0);
+    let index = (chunk.block_entities.iter())
+        .position(|(at, _)| *at == pos)
+        .unwrap();
+    let crate::containers::BlockEntity::Chest(slots) = &mut chunk.block_entities[index].1 else {
+        panic!("chest");
+    };
+    slots[5] = Some(crate::items::ItemStack::new("minecraft:diamond", 3));
+    for _ in 0..2 {
+        chunk = decode(&encode(&chunk, &registry, &biomes), &registry, &biomes).unwrap();
+        assert_eq!(chunk.saved.as_ref().unwrap().pending_loot[&pos], waiting);
+        assert_eq!(
+            chunk.block_entities[index].1.slots()[5]
+                .as_ref()
+                .unwrap()
+                .count,
+            3
+        );
+    }
 }
 
 fn reload_loot_case(

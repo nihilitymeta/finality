@@ -130,8 +130,8 @@ fn a_chest_cart_broken_by_a_player_angers_the_piglins_that_see_them() {
             .bool_at(horizon_client::gamerules::vanilla::ENTITY_DROPS)
     );
     let at = Vec3::new(8.5, 64.0, 8.5);
-    game.carts.push(Minecart::new(1, CartKind::Chest, at));
-    game.carts.push(Minecart::new(2, CartKind::Chest, at));
+    game.carts.push(Minecart::new(901, CartKind::Chest, at));
+    game.carts.push(Minecart::new(902, CartKind::Chest, at));
     // A creative hit discards the cart: nothing drops, no one is angered.
     assert!(game.hurt_cart_result(0, 0.0, true, false, CartHit::player()));
     assert!(game.dropped.is_empty());
@@ -152,7 +152,7 @@ fn a_chest_cart_broken_by_a_player_angers_the_piglins_that_see_them() {
     );
     calm(&mut game, piglin);
     // A player's own hit that breaks it does.
-    game.carts.push(Minecart::new(3, CartKind::Chest, at));
+    game.carts.push(Minecart::new(903, CartKind::Chest, at));
     assert!(game.hurt_cart_result(0, 100.0, false, false, CartHit::player()));
     assert!(game.carts.is_empty());
     let m = &game.mobs[piglin];
@@ -189,8 +189,7 @@ fn a_tnt_cart_primed_by_the_player_blasts_as_theirs() {
     assert!(ignition.who == Who::Player && ignition.guest.is_none());
     assert_eq!(ignition.entity, game.own_entity_id() as u32);
     game.player = Some(
-        horizon_client::motion::PlayerMotion::new(game.motion, Vec3::new(10.5, 64.0, 8.5))
-            .unwrap(),
+        horizon_client::motion::PlayerMotion::new(game.motion, Vec3::new(10.5, 64.0, 8.5)).unwrap(),
     );
     let own = game.own_entity_id() as u32;
     let mut cart = game.carts[0].clone();

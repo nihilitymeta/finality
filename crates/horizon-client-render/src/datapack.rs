@@ -46,6 +46,12 @@ impl DataPack {
     pub fn source(&self) -> &ResourceSource {
         &self.source
     }
+    /// The mod that registered this pack (`add_pack_finders`, id `mod/<mod>:<path>`). A folder's
+    /// or zip's id is `file/<name>`, so a player's pack can't pass for one.
+    pub fn registering_mod(&self) -> Option<&str> {
+        let location = self.id.strip_prefix("mod/")?;
+        location.split(':').next()
+    }
     /// Every file path under `prefix` (relative to the pack root).
     pub fn list(&self, prefix: &str) -> Vec<String> {
         self.source.list(prefix)
@@ -65,6 +71,13 @@ impl DataPack {
     /// `list` names them; a folder pack walks only those folders.
     pub fn list_folder(&self, folder: &str) -> Vec<String> {
         self.list_kinds(&[folder])
+    }
+    /// The ids of the pack's `data/<namespace>/<kind>/<path>.json` files, unread.
+    pub fn ids(&self, kind: &str) -> Vec<String> {
+        self.list_folder(kind)
+            .iter()
+            .filter_map(|file| resource_id(file, kind, ".json"))
+            .collect()
     }
     pub fn read(&self, path: &str) -> Option<Vec<u8>> {
         self.source.read(path).ok()
@@ -824,6 +837,8 @@ pub struct DataStore {
     /// `<kind-dir>/<ns>:<path>`, each id's files in pack order. The tables
     /// merge them over what they read from the resource root.
     pub files: BTreeMap<String, Vec<Vec<u8>>>,
+    /// Which of the loaded packs (its place in the list) supplied each version in `files`.
+    pub suppliers: BTreeMap<String, Vec<usize>>,
     /// Functions that failed to parse (id, message), for logging.
     pub errors: Vec<(String, String)>,
     /// The loaded packs' `pack.mcmeta` filters, lowest pack first. Each has
@@ -864,6 +879,7 @@ const CONTENT_KINDS: &[&str] = &[
     "instrument",
     "item_modifier",
     "jukebox_song",
+    "loot_modifiers",
     "loot_table",
     "painting_variant",
     "predicate",
@@ -1028,7 +1044,7 @@ impl DataStore {
         // Ids with an entry in `s.errors`, so an override scans the errors only
         // when a lower pack's copy of that function failed.
         let mut failed_functions = std::collections::BTreeSet::<String>::new();
-        for pack in packs {
+        for (place, pack) in packs.iter().enumerate() {
             // `MultiPackResourceManager`: a pack's filter hides the matching
             // files of every pack pushed before it.
             if let Some(filter) = pack.filter() {
@@ -1068,6 +1084,7 @@ impl DataStore {
                     && (!builtin || s.files.contains_key(&id))
                     && let Some(bytes) = pack.read(&f)
                 {
+                    s.suppliers.entry(id.clone()).or_default().push(place);
                     s.files.entry(id).or_default().push(bytes);
                 }
                 if let Some(id) = resource_id(&f, "function", ".mcfunction") {
@@ -1171,6 +1188,7 @@ impl DataStore {
     /// pack and the packs above it start those ids afresh.
     fn hide_lower(&mut self, filter: &PackFilter) {
         self.files.retain(|key, _| !hides_content(filter, key));
+        self.suppliers.retain(|key, _| !hides_content(filter, key));
         self.functions
             .retain(|id, _| !filter.hides_resource("function", id, ".mcfunction"));
         self.errors
@@ -1196,6 +1214,13 @@ impl DataStore {
             .into_iter()
             .map(str::to_owned)
             .collect()
+    }
+    /// Whether `TagLoader.tryBuildTag` refused this function tag: a required
+    /// member (or a required child tag, transitively) is missing or invalid.
+    /// `FunctionArgument`'s runtime lookup reports such a tag, and an unknown
+    /// one, as `arguments.function.tag.unknown`.
+    pub fn function_tag_invalid(&self, id: &str) -> bool {
+        self.invalid_function_tags(id).contains(id)
     }
     /// `TagLoader.tryBuildTag`: missing required members invalidate their tag and
     /// required parents. Optional invalid children contribute nothing.
@@ -1672,12 +1697,27 @@ fn select_packs(
 /// this load selects `vanilla` alone, then the feature packs the world's saved flags force
 /// (`enableForcedFeaturePacks`) and the packs a source requires. Writes the `datapacks.json`
 /// that makes `enabled_ids` give exactly that (every pack of `packs` disabled, the world's
-/// own selection ignored) and returns what the file held before, `None` when there was none,
-/// for the caller to put back if the load fails: vanilla saves nothing then.
-pub fn select_safe_mode(world: &Path, packs: &[DataPack]) -> std::io::Result<Option<Vec<u8>>> {
+/// own selection ignored). First save and sync the original, so a failed load can undo
+/// the change with only a rename, even when the disk has filled up.
+pub fn select_safe_mode(world: &Path, packs: &[DataPack]) -> std::io::Result<Option<PathBuf>> {
+    select_safe_mode_with_mods(world, packs, None)
+}
+
+/// Singleplayer keeps the player's optional native packs in their saved order
+/// around vanilla. Only file packs come back automatically on the next open.
+pub fn select_safe_mode_with_mods(
+    world: &Path,
+    packs: &[DataPack],
+    saved: Option<&Selection>,
+) -> std::io::Result<Option<PathBuf>> {
+    let enabled: Vec<_> = saved
+        .into_iter()
+        .flat_map(|(on, _)| on)
+        .filter(|id| id.as_str() == "vanilla" || id.starts_with("mod/"))
+        .collect();
     let file = world.join("datapacks.json");
     let before = match std::fs::read(&file) {
-        Ok(bytes) => Some(bytes),
+        Ok(bytes) => Some(save_original_selection(world, &bytes)?),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
@@ -1685,11 +1725,52 @@ pub fn select_safe_mode(world: &Path, packs: &[DataPack]) -> std::io::Result<Opt
     std::fs::create_dir_all(world)?;
     replace_file(
         &file,
-        serde_json::json!({"enabled": [], "disabled": disabled})
+        serde_json::json!({"enabled": enabled, "disabled": disabled})
             .to_string()
             .as_bytes(),
-    )?;
+    )
+    .inspect_err(|_| {
+        if let Some(saved) = &before {
+            let _ = std::fs::remove_file(saved);
+        }
+    })?;
     Ok(before)
+}
+
+fn save_original_selection(world: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    use std::io::{ErrorKind, Write};
+    // A later safe-mode start reuses datapacks.json.tmp. Never let it overwrite
+    // the only remaining copy of a selection we couldn't put back.
+    for n in 1..=128 {
+        let saved = world.join(format!("datapacks.json.restore-{n}"));
+        let mut out = match std::fs::File::create_new(&saved) {
+            Ok(out) => out,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        let written = out.write_all(bytes).and_then(|()| out.sync_all());
+        drop(out);
+        written.inspect_err(|_| {
+            let _ = std::fs::remove_file(&saved);
+        })?;
+        horizon_world::fs_sync::sync_dir(world)?;
+        return Ok(saved);
+    }
+    Err(ErrorKind::AlreadyExists.into())
+}
+
+/// Restore the selection after a failed safe-mode load, still under the world lock.
+pub fn restore_safe_mode_selection(world: &Path, before: Option<&Path>) -> std::io::Result<()> {
+    let file = world.join("datapacks.json");
+    match before {
+        None => std::fs::remove_file(file),
+        Some(saved) => std::fs::rename(saved, file).map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!("{e}. Original selection saved at {}", saved.display()),
+            )
+        }),
+    }
 }
 
 /// Write `file` through a sibling and rename it over, so a failed write leaves the old
@@ -1775,7 +1856,7 @@ pub fn selected_split<'a>(
 /// The files of `packs` under `kinds`, lowest priority first, with each pack's
 /// `filter` section hiding matching files from every pack below it (and never
 /// its own), matching [`DataStore::load`].
-fn layered_pack_files<'a>(
+pub fn layered_pack_files<'a>(
     packs: &[&'a DataPack],
     kinds: &[&str],
 ) -> (Vec<(&'a DataPack, String)>, Vec<PackFilter>) {
@@ -1849,12 +1930,78 @@ pub fn worldgen_overrides_over(
     packs: &[&DataPack],
     biomes: impl Fn(&str) -> bool,
 ) -> (WorldgenOverrides, Vec<String>) {
+    layered_worldgen(mods, &[], packs, biomes)
+}
+
+/// [`worldgen_overrides`] with what the content mods of the content root
+/// `resources` give that no prepared bundle holds (`mod_layer_file`): below the
+/// levels mods registered in code and every pack. Their other worldgen files are
+/// already in the root's bundles.
+pub fn worldgen_overrides_in(
+    resources: &Path,
+    packs: &[&DataPack],
+    biomes: impl Fn(&str) -> bool,
+) -> (WorldgenOverrides, Vec<String>) {
+    let mut content = Vec::new();
+    let mut unread = Vec::new();
+    for bundle in [
+        overrides::DIMENSIONS,
+        overrides::DIMENSION_TYPES,
+        overrides::MULTI_NOISE_PARAMETER_LISTS,
+    ] {
+        let path = resources.join(overrides::mod_layer_file(bundle));
+        let entries = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice::<BTreeMap<String, String>>(&bytes)
+                .map_err(|e| e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => Err(e.to_string()),
+        };
+        match entries {
+            Ok(entries) => content.extend(entries.into_iter().map(|(id, json)| (bundle, id, json))),
+            Err(e) => unread.push(format!("{}: {e}", path.display())),
+        }
+    }
+    let (mut out, mut warnings) =
+        layered_worldgen(overrides::mod_dimensions(), &content, packs, biomes);
+    let filters: Vec<PackFilter> = packs.iter().filter_map(|pack| pack.filter()).collect();
+    if !filters.is_empty() {
+        for bundle in overrides::MOD_TERRAIN {
+            // The generator reports a bundle it can't read.
+            let entries: BTreeMap<String, String> =
+                std::fs::read(resources.join(format!("worldgen/{bundle}.json")))
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                    .unwrap_or_default();
+            for filter in &filters {
+                out.hide_mod_terrain(filter, bundle, entries.keys());
+            }
+        }
+    }
+    warnings.extend(unread);
+    (out, warnings)
+}
+
+fn layered_worldgen(
+    mods: &[overrides::ModDimension],
+    content: &[(&str, String, String)],
+    packs: &[&DataPack],
+    biomes: impl Fn(&str) -> bool,
+) -> (WorldgenOverrides, Vec<String>) {
     let mut out = WorldgenOverrides::default();
+    for (bundle, id, json) in content {
+        if *bundle == overrides::DIMENSIONS {
+            out.set_content_level(id, json.clone());
+        } else {
+            out.set(bundle, id, json.clone());
+        }
+    }
+    // A level that a mod registers in code keeps its generator when the mod also carries a file
+    // for it: the file was never read before, and worlds were saved with the code's terrain.
     for dimension in mods {
         out.add_mod_dimension(dimension);
     }
     let (files, filters) = layered_pack_files(packs, &overrides::PACK_KINDS);
-    // Mod dimensions sit below every pack, so any pack's filter can hide them.
+    // The mods' entries sit below every pack, so any pack's filter can hide them.
     for filter in &filters {
         out.hide_lower(filter);
     }
@@ -2087,6 +2234,33 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn singleplayer_safe_mode_keeps_optional_mod_packs_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let packs = ["mod/below", "mod/above", "mod/off", "file/broken"].map(|id| {
+            DataPack::from_source(id.into(), ResourceSource::directory(dir.path().join(id)))
+        });
+        let saved = (
+            vec![
+                "mod/below".into(),
+                "vanilla".into(),
+                "file/broken".into(),
+                "mod/above".into(),
+            ],
+            vec!["mod/off".into()],
+        );
+        select_safe_mode_with_mods(dir.path(), &packs[3..], Some(&saved)).unwrap();
+        let (loaded, below) =
+            enabled_ids_with_below(legacy_selection(dir.path()).as_ref(), &packs, &[]);
+        assert_eq!(loaded, ["mod/below", "mod/above"]);
+        assert_eq!(below, 1);
+        save_safe_mode_selection(dir.path(), &loaded).unwrap();
+        assert_eq!(
+            enabled_ids(legacy_selection(dir.path()).as_ref(), &packs, &[]),
+            ["mod/below", "mod/above", "file/broken"]
+        );
+    }
+
     /// `--safeMode` loads `vanilla` alone whatever the world selected, then saves that selection
     /// with nothing disabled, so a normal start loads the world's packs again (vanilla's
     /// `configurePackRepository` with `disableInactive = false` in safe mode).
@@ -2112,7 +2286,7 @@ mod tests {
         );
 
         let before = select_safe_mode(&dir, &packs).unwrap();
-        assert_eq!(before.as_deref(), Some(saved.as_bytes()));
+        assert_eq!(std::fs::read(before.unwrap()).unwrap(), saved.as_bytes());
         let loaded = enabled_ids(legacy_selection(&dir).as_ref(), &packs, &[]);
         assert!(loaded.is_empty(), "{loaded:?}");
 
@@ -2126,6 +2300,23 @@ mod tests {
             ["file/broken", "file/fine"]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn safe_mode_rollback_needs_no_space_for_another_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let world = dir.path();
+        let file = world.join("datapacks.json");
+        let before = br#"{"enabled":["file/fine"]}"#;
+        std::fs::write(&file, before).unwrap();
+        let saved = select_safe_mode(world, &[]).unwrap().unwrap();
+        assert_eq!(std::fs::read(&saved).unwrap(), before);
+        // Block another staged write, as when saving the final selection runs out of space.
+        std::fs::create_dir(world.join("datapacks.json.tmp")).unwrap();
+        save_safe_mode_selection(world, &[]).unwrap_err();
+        restore_safe_mode_selection(world, Some(&saved)).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        assert!(!saved.exists());
     }
 
     #[test]
@@ -2313,7 +2504,7 @@ mod tests {
         let second = manager(&after).template("example:nested/piece").unwrap();
         assert_eq!(first.size, [2, 3, 4]);
         assert_eq!(second.size, [5, 3, 4]);
-        let blocks = second.palettes()[0].blocks();
+        let blocks: Vec<_> = second.palettes()[0].blocks().collect();
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].pos, [1, 0, 1]);
         assert_eq!(blocks[0].state.0, 1);
@@ -2336,7 +2527,7 @@ mod tests {
             (
                 "full",
                 Some(
-                    r#"{"pack":{"description":"full","pack_format":121,"min_format":[121,0],"max_format":[121,0]}}"#,
+                    r#"{"pack":{"description":"full","pack_format":129,"min_format":[129,0],"max_format":[129,0]}}"#,
                 ),
             ),
             (
@@ -2759,7 +2950,7 @@ mod tests {
                 "overlays":{"entries":[
                     {"min_format":[94,0],"max_format":[200,0],"directory":"new"},
                     {"min_format":[95,0],"max_format":[100,0],"directory":"old"},
-                    {"min_format":121,"max_format":121,"directory":"newer"}]}}"#,
+                    {"min_format":129,"max_format":129,"directory":"newer"}]}}"#,
         );
         write("ov/data/ov/function/hello.mcfunction", "say base");
         write("ov/data/ov/function/kept.mcfunction", "say kept");
@@ -3420,13 +3611,13 @@ mod tests {
         write(
             "fns",
             "pack.mcmeta",
-            r#"{"pack":{"description":"fixture","min_format":121,"max_format":121}}"#,
+            r#"{"pack":{"description":"fixture","min_format":129,"max_format":129}}"#,
         );
         write("fns", "data/x/function/f.mcfunction", "say hi");
         write(
             "off",
             "pack.mcmeta",
-            r#"{"pack":{"description":"fixture","min_format":121,"max_format":121}}"#,
+            r#"{"pack":{"description":"fixture","min_format":129,"max_format":129}}"#,
         );
         std::fs::create_dir_all(&dir).unwrap();
         let mut zip = zip::ZipWriter::new(std::fs::File::create(dir.join("old.zip")).unwrap());

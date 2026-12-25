@@ -120,7 +120,7 @@ const fn a(id: &'static str, kind: Kind, default: Default, range: Range) -> Attr
 }
 
 /// `EnvironmentAttributes`, in registration order.
-pub static ATTRIBUTES: [Attribute; 51] = {
+pub static ATTRIBUTES: [Attribute; 52] = {
     use Default as D;
     use Kind::*;
     [
@@ -186,6 +186,12 @@ pub static ATTRIBUTES: [Attribute; 51] = {
             Range::Any,
         ),
         a("visual/star_brightness", Float, D::Float(0.0), UNIT),
+        a(
+            "visual/has_sky_occluder",
+            Boolean,
+            D::Bool(false),
+            Range::Any,
+        ),
         a(
             "visual/block_light_tint",
             RgbColor,
@@ -902,6 +908,15 @@ impl AttributeMap {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// Whether both maps hold the same entries in the same order, every number to its bits: `==`
+    /// tells two functions apart, and the printed form 0.0 from -0.0.
+    pub fn same_entries(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len()
+            && self.0.iter().zip(&other.0).all(|((a, x), (b, y))| {
+                a.id == b.id && x == y && format!("{x:?}") == format!("{y:?}")
+            })
     }
 
     pub fn get(&self, attribute: &Attribute) -> Option<&Entry> {

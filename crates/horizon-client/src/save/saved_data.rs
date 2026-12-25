@@ -1,5 +1,5 @@
 //! `SavedDataStorage`'s files under `data/minecraft/`, moved out of `save.rs` unchanged.
-use super::{DATA_VERSION, Tag, read_saved_dat, write_dat};
+use super::{Tag, WORLD_DATA_VERSION, read_saved_dat, write_dat};
 use horizon_core::nbt::JavaString;
 use std::path::{Component, Path, PathBuf};
 
@@ -70,7 +70,10 @@ pub(super) fn write_saved_data(world: &Path, name: &str, data: Tag) {
 pub(super) fn write_saved_data_checked(world: &Path, name: &str, data: Tag) -> crate::Result<()> {
     write_dat(
         &saved_data_path(world, name),
-        Tag::compound([("data", data), ("DataVersion", Tag::Int(DATA_VERSION))]),
+        Tag::compound([
+            ("data", data),
+            ("DataVersion", Tag::Int(WORLD_DATA_VERSION)),
+        ]),
     )
 }
 
@@ -112,5 +115,17 @@ mod tests {
             write_saved_data_checked(dir.path(), "weather", Tag::compound([("x", Tag::Int(0))]))
                 .is_err()
         );
+    }
+
+    /// A reset erases the terrain once the new seed is written, so a seed that was not is an error.
+    #[test]
+    fn a_seed_that_cannot_be_written_over_the_old_one_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        super::super::write_world_seed(dir.path(), 7).unwrap();
+        // The old file cannot make way: a folder has the name of its backup.
+        std::fs::create_dir(dir.path().join("data/minecraft/world_gen_settings.dat_old")).unwrap();
+        assert!(super::super::write_world_seed(dir.path(), 99).is_err());
+        let kept = read_saved_data(dir.path(), "world_gen_settings").unwrap();
+        assert_eq!(kept.get("seed"), Some(&Tag::Long(7)));
     }
 }

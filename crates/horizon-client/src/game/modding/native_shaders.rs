@@ -552,6 +552,11 @@ impl Game<'_> {
                     layers.map(|(name, layer)| (name.as_str(), *layer))
                 };
                 let tags = pack.manifest.sprite_tags(sprites());
+                // A sprite the game failed to load has the missing texture's layer: for a
+                // `[[textures]] sprites` entry it is no sprite at all.
+                let loaded =
+                    || sprites().filter(|(name, _)| !render.missing_sprites.contains(*name));
+                let sprite_textures = pack.manifest.sprite_textures(loaded());
                 let mut materials = pack.manifest.sprite_materials(sprites());
                 // `blocks` lists: the sprites their models draw with, where no pattern named them.
                 let listed = pack.manifest.material_blocks();
@@ -613,14 +618,46 @@ impl Game<'_> {
                         }
                     }
                 }
+                // Each block state's texel of the blocks around the camera (`blocks = true`), where
+                // a pass's files name them: its model's `[[materials]]` id and its fluid.
+                let block_words = report.stages.iter().any(|s| s.reads_blocks()).then(|| {
+                    use horizon_client::gfx::block_grid;
+                    let catalog = &render.model_catalog;
+                    let origin = horizon_core::position::BlockPos::new(0, 0, 0);
+                    let facts = res.facts();
+                    let words: Vec<u32> = (facts.states.iter().enumerate())
+                        .map(|(id, state)| {
+                            let state_id = horizon_world::registry::BlockStateId(id as u32);
+                            let air = facts.is_air(state_id);
+                            let models = match air {
+                                true => Vec::new(),
+                                false => catalog.collect(state_id, origin).unwrap_or_default(),
+                            };
+                            let layers = models
+                                .iter()
+                                .flat_map(|(_, m)| m.faces.iter().map(|f| f.layer));
+                            let material = block_grid::material(layers, &materials);
+                            block_grid::word((state.fluid, state.fluid_level), air, material)
+                        })
+                        .collect();
+                    block_grid::Words::from(words)
+                });
                 if cancel.load(Ordering::Relaxed) {
                     return Err(Vec::new());
                 }
                 Ok((
-                    (report, constants, tags, materials, (lights, sources)),
+                    (
+                        report,
+                        constants,
+                        tags,
+                        materials,
+                        sprite_textures,
+                        (lights, sources),
+                    ),
                     NativePackBuiltMeta {
                         manifest: pack.manifest,
                         translucent,
+                        block_words,
                     },
                 ))
             });
@@ -656,6 +693,9 @@ impl Game<'_> {
                 remember_look(&context.path, context.stamp, true, false, true);
                 self.sync_native_material_maps(meta.manifest.material.is_some());
                 self.set_translucent_layers(meta.translucent);
+                if let (Some(words), Some(renderer)) = (meta.block_words, &mut self.renderer) {
+                    renderer.set_block_words(words);
+                }
                 log::info!(
                     "shader pack {} {}: {} in {} ms",
                     meta.manifest.id,
@@ -750,6 +790,8 @@ struct NativePackJobContext {
 struct NativePackBuiltMeta {
     manifest: Manifest,
     translucent: Vec<bool>,
+    /// Each block state's texel of the blocks around the camera, for a pack that reads them.
+    block_words: Option<horizon_client::gfx::block_grid::Words>,
 }
 
 /// Validates a loaded pack snapshot against renderer compatibility (`not_drawn`) without a
@@ -793,17 +835,12 @@ pub(super) fn needs_material_maps(manifest: &Manifest) -> bool {
 }
 
 /// Why the game doesn't draw a pack the check may still pass: `[frame] primaries = "bt2020"`
-/// isn't served yet (#14584), and neither is `[motion]`. Serving `"bt2020"` must also keep HDR's
-/// Color Boost (`gfx::hdr::gamut`) off for that pack: it stretches BT.709 colours, and a BT.2020
-/// pack's are already where it meant them.
+/// isn't served yet (#14584). Serving `"bt2020"` must also keep HDR's Color Boost
+/// (`gfx::hdr::gamut`) off for that pack: it stretches BT.709 colours, and a BT.2020 pack's are
+/// already where it meant them.
 fn not_drawn(m: &Manifest) -> Option<&'static str> {
-    if m.primaries == Primaries::Bt2020 {
-        return Some(
-            "[frame] primaries = \"bt2020\" isn't served yet: leave it out, or set \"bt709\"",
-        );
-    }
-    m.motion.is_some().then_some(
-        "[motion] needs a later Horizon: this one checks the motion guide but doesn't draw it",
+    (m.primaries == Primaries::Bt2020).then_some(
+        "[frame] primaries = \"bt2020\" isn't served yet: leave it out, or set \"bt709\"",
     )
 }
 
@@ -1083,8 +1120,7 @@ mod tests {
             why.contains("primaries = \"bt2020\" isn't served yet"),
             "{why}"
         );
-        let why = not_drawn(&manifest("[motion]\n")).unwrap();
-        assert!(why.contains("[motion] needs a later Horizon"), "{why}");
+        assert_eq!(not_drawn(&manifest("[motion]\n")), None);
         let kept =
             "[[resource]]\nname = \"cache\"\nbuffer = 64\nelement = \"u32\"\nkeep = \"view\"\n";
         assert_eq!(not_drawn(&manifest(kept)), None);

@@ -55,6 +55,7 @@ fn tnt(id: u32) -> PrimedTnt {
         in_water: false,
         owner: None,
         guest: None,
+        primer: None,
         no_gravity: false,
         power: 4.0,
         block_state: None,
@@ -247,7 +248,7 @@ fn a_server_camera_takes_carts_falling_blocks_paintings_and_crystals() {
     cart.previous_yaw = 90.0;
     cart.pitch = -10.0;
     cart.previous_pitch = -5.0;
-    let falling = crate::game::FallingBlock {
+    let falling = Box::new(crate::game::FallingBlock {
         size_answer: None,
         attachment_lifetime: Default::default(),
         rotation: [30.0, -20.0],
@@ -266,9 +267,10 @@ fn a_server_camera_takes_carts_falling_blocks_paintings_and_crystals() {
         on_ground: false,
         support: Default::default(),
         stuck: Vec3::ZERO,
+        touched_water: false,
         damage: horizon_client::falling_block::Damage::default(),
         saved: None,
-    };
+    });
     let painting = Painting {
         size_answer: None,
         attachment_lifetime: Default::default(),
@@ -330,19 +332,33 @@ fn a_server_camera_takes_carts_falling_blocks_paintings_and_crystals() {
 
     let view = entities.view(41).expect("a minecart is a camera");
     assert_eq!(view.position, [1.5, 64.0, 2.5]);
-    assert_eq!((view.y_rot_o, view.y_rot, view.x_rot_o, view.x_rot), (90.0, 135.0, -5.0, -10.0));
-    assert!((view.eye_height - 0.595).abs() < 1e-6, "{}", view.eye_height);
+    assert_eq!(
+        (view.y_rot_o, view.y_rot, view.x_rot_o, view.x_rot),
+        (90.0, 135.0, -5.0, -10.0)
+    );
+    assert!(
+        (view.eye_height - 0.595).abs() < 1e-6,
+        "{}",
+        view.eye_height
+    );
 
     let view = entities.view(43).expect("a falling block is a camera");
     assert_eq!(view.position, [3.5, 70.25, -1.5]);
     assert_eq!((view.y_rot, view.x_rot), (30.0, -20.0));
-    assert!((view.eye_height - 0.833).abs() < 1e-6, "{}", view.eye_height);
+    assert!(
+        (view.eye_height - 0.833).abs() < 1e-6,
+        "{}",
+        view.eye_height
+    );
 
     let view = entities.view(47).expect("a painting is a camera");
     // North-facing at [2, 64, -5], 2 wide: the box centre pulled 0.46875
     // north of the block centre and half its width west (`bounds`).
     assert_eq!(view.position, [2.0, 64.5, -4.03125]);
-    assert_eq!((view.eye_height, view.y_rot, view.x_rot), (0.425, 180.0, 0.0));
+    assert_eq!(
+        (view.eye_height, view.y_rot, view.x_rot),
+        (0.425, 180.0, 0.0)
+    );
 
     let view = entities.view(53).expect("an end crystal is a camera");
     assert_eq!(view.position, [0.5, 65.0, 0.5]);
@@ -450,12 +466,16 @@ fn a_server_camera_takes_items_orbs_interactions_and_others() {
 fn a_sleeping_mob_holds_the_camera_asleep() {
     use horizon_client::mobs::Mob;
     fn mob(species: Species, id: &str) -> Mob {
-        let mut kind =
-            std::sync::Arc::try_unwrap(crate::game::perspective::server_player_type())
-                .expect("a fresh player type");
+        let mut kind = std::sync::Arc::try_unwrap(crate::game::perspective::server_player_type())
+            .expect("a fresh player type");
         kind.species = species;
         kind.id = id.into();
-        Mob::new(31, std::sync::Arc::new(kind), Vec3::new(10.5, 64.0, -3.5), 45.0)
+        Mob::new(
+            31,
+            std::sync::Arc::new(kind),
+            Vec3::new(10.5, 64.0, -3.5),
+            45.0,
+        )
     }
 
     let mut villager = mob(Species::Villager, "minecraft:villager");

@@ -104,12 +104,14 @@ pub struct SoundPlay {
     /// Applied from the first output buffer. Live `play_sound` edits (`starting == false`)
     /// glide across one output buffer. Ticking sounds refresh periodically; category volume
     /// changes can refresh any matching sound. An invalid edit stops the live channel.
+    #[wire(since = 3, absent = SoundEffects::NONE)]
     pub effects: SoundEffects,
 }
 
 impl SoundPlay {
-    /// Sound event `identifier` at the listener, not fading with distance, on the interface
-    /// source at volume and pitch 1 (`SimpleSoundInstance.forUI`).
+    /// Sound event `identifier` at the listener, on the interface source, without distance
+    /// attenuation. Volume and pitch both start at 1.0. Use [`Self::with_volume`]
+    /// with 0.25 for an ordinary vanilla button click.
     pub fn ui(identifier: &str) -> Self {
         Self {
             identifier: identifier.to_owned(),

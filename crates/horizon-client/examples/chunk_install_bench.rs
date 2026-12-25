@@ -19,37 +19,6 @@
 //! first) and compared against them. A mismatch (or a decode error) exits
 //! nonzero. Timing repeats the decode only and reports median/MAD.
 extern crate horizon_client_lib as horizon_client;
-// Test builds of this bench exclude the included production file: its own
-// `#[cfg(test)]` tests need the full game harness (`with_client_game` &c.),
-// which the bench deliberately does not recreate, and attributing them to
-// this target would also claim daily rows this bench cannot run. The stub
-// below only keeps `cargo test --bin` compiling; the bench binary is the
-// supported way to run the measurement.
-#[cfg(not(test))]
-#[path = "chunk_install_bench_game.rs"]
-mod game;
-#[cfg(test)]
-#[allow(dead_code)]
-mod game {
-    pub struct BenchFormat;
-
-    impl BenchFormat {
-        pub fn new(
-            _dimension: &horizon_protocol::registry::DimensionType,
-            _biome_map: Vec<u16>,
-            _biome_bits: u8,
-        ) -> Self {
-            Self
-        }
-
-        pub fn decode(
-            &self,
-            _packet: &horizon_protocol::packets::play::LevelChunkWithLight,
-        ) -> Result<horizon_client::chunk::Chunk, String> {
-            Err("chunk_install_bench decode is not available in test builds".into())
-        }
-    }
-}
 
 use horizon_client::chunk::{Chunk, Light};
 use horizon_protocol::{
@@ -208,6 +177,10 @@ fn synthetic(
     (packet, expected)
 }
 
+fn row_nibble(row: u64, i: usize) -> u8 {
+    ((row >> (4 * (i & 15))) & 15) as u8
+}
+
 fn fnv(hash: &mut u64, bytes: &[u8]) {
     for &b in bytes {
         *hash ^= u64::from(b);
@@ -232,8 +205,8 @@ fn check_light(section_light: &Light, sky: &[u8; 4096], block: &[u8; 4096]) -> R
         }
         Light::Sky(layer, uniform_block) => {
             for k in 0..2048 {
-                let lo = layer[k] & 15;
-                let hi = layer[k] >> 4;
+                let lo = row_nibble(layer.row(k >> 3), 2 * k);
+                let hi = row_nibble(layer.row(k >> 3), 2 * k + 1);
                 if lo != sky[2 * k] || hi != sky[2 * k + 1] {
                     return Err(format!("sky layer byte {k}: {lo}/{hi}"));
                 }
@@ -244,8 +217,8 @@ fn check_light(section_light: &Light, sky: &[u8; 4096], block: &[u8; 4096]) -> R
         }
         Light::Block(layer, uniform_sky) => {
             for k in 0..2048 {
-                let lo = layer[k] & 15;
-                let hi = layer[k] >> 4;
+                let lo = row_nibble(layer.row(k >> 3), 2 * k);
+                let hi = row_nibble(layer.row(k >> 3), 2 * k + 1);
                 if lo != block[2 * k] || hi != block[2 * k + 1] {
                     return Err(format!("block layer byte {k}: {lo}/{hi}"));
                 }
@@ -254,12 +227,14 @@ fn check_light(section_light: &Light, sky: &[u8; 4096], block: &[u8; 4096]) -> R
                 }
             }
         }
-        Light::Full(bytes) => {
+        Light::Full(full) => {
             for i in 0..4096 {
-                if bytes[i] != packed(i) {
+                let actual = (row_nibble(full.sky.row(i >> 4), i) << 4)
+                    | row_nibble(full.block.row(i >> 4), i);
+                if actual != packed(i) {
                     return Err(format!(
                         "full light cell {i}: {:#04x} != {:#04x}",
-                        bytes[i],
+                        actual,
                         packed(i)
                     ));
                 }
@@ -292,25 +267,23 @@ fn hash_column(hash: &mut u64, column: &Chunk) {
             }
             Light::Sky(layer, uniform_block) => {
                 for i in 0..4096 {
-                    let sky = if i & 1 == 0 {
-                        layer[i >> 1] & 15
-                    } else {
-                        layer[i >> 1] >> 4
-                    };
+                    let sky = row_nibble(layer.row(i >> 4), i);
                     fnv(hash, &[(sky << 4) | uniform_block]);
                 }
             }
             Light::Block(layer, uniform_sky) => {
                 for i in 0..4096 {
-                    let block = if i & 1 == 0 {
-                        layer[i >> 1] & 15
-                    } else {
-                        layer[i >> 1] >> 4
-                    };
+                    let block = row_nibble(layer.row(i >> 4), i);
                     fnv(hash, &[(uniform_sky << 4) | block]);
                 }
             }
-            Light::Full(bytes) => fnv(hash, bytes.as_ref()),
+            Light::Full(full) => {
+                for i in 0..4096 {
+                    let sky = row_nibble(full.sky.row(i >> 4), i);
+                    let block = row_nibble(full.block.row(i >> 4), i);
+                    fnv(hash, &[(sky << 4) | block]);
+                }
+            }
         }
     }
 }
@@ -596,4 +569,35 @@ fn main() -> Result<(), Error> {
         println!("{}", serde_json::to_string_pretty(&report)?);
     }
     Ok(())
+}
+// Test builds of this bench exclude the included production file: its own
+// `#[cfg(test)]` tests need the full game harness (`with_client_game` &c.),
+// which the bench deliberately does not recreate, and attributing them to
+// this target would also claim daily rows this bench cannot run. The stub
+// below only keeps `cargo test --bin` compiling; the bench binary is the
+// supported way to run the measurement.
+#[cfg(not(test))]
+#[path = "chunk_install_bench_game.rs"]
+mod game;
+#[cfg(test)]
+#[allow(dead_code)]
+mod game {
+    pub struct BenchFormat;
+
+    impl BenchFormat {
+        pub fn new(
+            _dimension: &horizon_protocol::registry::DimensionType,
+            _biome_map: Vec<u16>,
+            _biome_bits: u8,
+        ) -> Self {
+            Self
+        }
+
+        pub fn decode(
+            &self,
+            _packet: &horizon_protocol::packets::play::LevelChunkWithLight,
+        ) -> Result<horizon_client::chunk::Chunk, String> {
+            Err("chunk_install_bench decode is not available in test builds".into())
+        }
+    }
 }

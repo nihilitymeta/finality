@@ -42,7 +42,8 @@ pub enum Change {
     /// ClientboundSetEntityMotionPacket for the player itself: its new velocity, as the client
     /// decodes it.
     Velocity([f64; 3]),
-    /// ClientboundExplodePacket's player knockback, added to the velocity.
+    /// ClientboundAddEntityMotionPacket's impulse for the player itself (an
+    /// explosion's push), added to the velocity.
     Knockback([f64; 3]),
     /// ClientboundUpdateAttributesPacket for the player itself: the server's attributes as the
     /// packet left them ([`Worn`]), but for the movement speed's sprint modifier, which the
@@ -135,9 +136,9 @@ pub struct ClientTick {
     /// or, when its answers were more than [`UNANSWERED`] pings behind, the one [`UNANSWERED`] ticks
     /// before the last ping.
     pub seen: Option<u64>,
-    /// A Riptide launch the tick's packets told of ([`super::launch`]): the trident's level, and
-    /// whether the player stood on the ground (the lift).
-    pub launch: Option<(u8, bool)>,
+    /// A Riptide launch the tick's packets told of ([`super::launch`]): the trident's spin
+    /// strength, and whether the player stood on the ground (the lift).
+    pub launch: Option<(f64, bool)>,
     /// The tick's last ServerboundUseItemPacket (true) or RELEASE_USE_ITEM (false), if it had
     /// one: from a release on, the client uses no item until its next use, whatever the server
     /// has it using by the time the tick is played.
@@ -146,6 +147,10 @@ pub struct ClientTick {
     /// it started (the speed, and whether it stops a sprint), none where it started none.
     pub slowed: Option<(f32, bool)>,
 }
+
+/// The most use packets waiting for the game's judgement ([`Record::judged`]). The game judges
+/// each in the server tick that heard it, so only a flood reaches this.
+const JUDGING_KEPT: usize = 1024;
 
 /// A player's last client ticks.
 #[derive(Clone, Debug, Default)]
@@ -165,8 +170,8 @@ pub struct Record {
     /// The ticks ended before the client's last ServerboundUseItemPacket.
     pub(super) used: Option<u64>,
     /// The use packets heard that the game hasn't judged yet: each one's sequence and the ticks
-    /// ended before it, oldest first, at most [`KEPT`].
-    pub(super) judging: VecDeque<(i32, u64)>,
+    /// ended before it, oldest first, at most [`JUDGING_KEPT`].
+    pub(super) judging: VecDeque<(i32, u64, bool)>,
     /// Where an accepted teleport put the player, until the replay starts again from there.
     pub(super) restart: Option<Restart>,
     /// What the server changed, with the server tick that sent it, oldest first.
@@ -191,6 +196,12 @@ pub struct Record {
     pub(super) log: Option<Vec<Op>>,
     /// The backlog credit while no replay plays ([`super::LagCredit`]).
     pub(crate) lag: super::LagCredit,
+    /// The server ticks a shulker box's lid near the player moved in lately
+    /// ([`crate::lan::lids::Near::span`]), set by the game before each turn.
+    pub lids: Option<(u64, u64)>,
+    /// The geysers near the player that blew lately ([`crate::lan::geysers::Geysers::near`]), set
+    /// the same way.
+    pub geysers: Vec<crate::lan::geysers::Run>,
 }
 
 impl Record {
@@ -253,6 +264,16 @@ impl Record {
         self.note(|| Op::Pinged(server_tick));
         self.pinged = Some(server_tick);
         self.unanswered += 1;
+    }
+
+    /// The pings sent after the last one the client answered.
+    pub fn unanswered(&self) -> u64 {
+        self.unanswered
+    }
+
+    /// The last server tick pinged to the client, if any.
+    pub fn last_pinged(&self) -> Option<u64> {
+        self.pinged
     }
 
     /// The pings sent after the last one the client answered, when they are more than [`UNANSWERED`].
@@ -329,23 +350,42 @@ impl Record {
         self.note(|| Op::Used(sequence));
         self.used = Some(self.ended);
         (self.current.used, self.current.slowed) = (Some(true), None);
-        if self.judging.len() == KEPT {
-            self.judging.pop_front();
+        self.await_judgement(sequence, false);
+    }
+
+    /// ServerboundUseItemOnPacket `sequence`, heard in the tick being heard. It may start a use
+    /// (food that plants, a brush), which only the game can tell: the tick is a use's once
+    /// [`Self::judged`] says one started.
+    pub fn block_used(&mut self, sequence: i32) {
+        self.note(|| Op::BlockUsed(sequence));
+        self.await_judgement(sequence, true);
+    }
+
+    fn await_judgement(&mut self, sequence: i32, on_block: bool) {
+        // The new one is left out: the older ones, a meal's start among them, keep their place.
+        if self.judging.len() < JUDGING_KEPT {
+            self.judging.push_back((sequence, self.ended, on_block));
         }
-        self.judging.push_back((sequence, self.ended));
     }
 
     /// What the server made of use packet `sequence` once it handled it: the slowdown of the item it
     /// started (the speed, and whether it stops a sprint), none where it started none (refused, or a
-    /// use over at once). The tick the use came in moves so from the use on, while it is kept.
+    /// use over at once). The tick the use came in moves so from the use on, while it is kept. A
+    /// packet on a block that started none leaves its tick as it was.
     pub fn judged(&mut self, sequence: i32, slowed: Option<(f32, bool)>) {
         self.note(|| Op::Judged(sequence, slowed));
-        let Some(k) = self.judging.iter().position(|&(s, _)| s == sequence) else {
+        let Some(k) = self.judging.iter().position(|&(s, ..)| s == sequence) else {
             return;
         };
-        let Some((_, at)) = self.judging.remove(k) else {
+        let Some((_, at, on_block)) = self.judging.remove(k) else {
             return;
         };
+        if on_block {
+            if slowed.is_none() {
+                return;
+            }
+            self.used = self.used.max(Some(at));
+        }
         let first = self.ended - self.ticks.len() as u64;
         let tick = if at == self.ended {
             Some(&mut self.current)
@@ -355,7 +395,23 @@ impl Record {
         };
         if let Some(tick) = tick {
             tick.slowed = slowed;
+            if on_block {
+                tick.used = Some(true);
+            }
         }
+    }
+
+    /// The game is done with use packet `sequence`: one it dropped or refused before judging it
+    /// started nothing.
+    pub fn dismiss(&mut self, sequence: i32) {
+        if self.judging.iter().any(|&(s, ..)| s == sequence) {
+            self.judged(sequence, None);
+        }
+    }
+
+    /// Use packets still waiting for the game's judgement.
+    pub fn awaiting_judgement(&self) -> usize {
+        self.judging.len()
     }
 
     /// The ticks ended before the client's last ServerboundUseItemPacket.
@@ -385,20 +441,20 @@ impl Record {
     }
 
     /// ServerboundPlayerActionPacket RELEASE_USE_ITEM that lets go of a Riptide trident of
-    /// `level` after a full charge, wet: the tick being heard is a launch's, with the lift off
+    /// `strength` after a full charge, wet: the tick being heard is a launch's, with the lift off
     /// the ground where the player stood (`lift`).
     ///
     /// The game says so after the hub heard the release, and maybe the end of its tick: the
     /// launch is the tick's that had the release.
-    pub fn launched(&mut self, level: u8, lift: bool) {
-        self.note(|| Op::Launched(level, lift));
+    pub fn launched(&mut self, strength: f64, lift: bool) {
+        self.note(|| Op::Launched(strength, lift));
         let tick = if self.current.used == Some(false) {
             Some(&mut self.current)
         } else {
             self.ticks.iter_mut().rev().find(|t| t.used == Some(false))
         };
         if let Some(tick) = tick {
-            tick.launch = Some((level, lift));
+            tick.launch = Some((strength, lift));
         }
     }
 

@@ -45,6 +45,7 @@ fn scoped_host_reads_live_other_mob_before_stale_snapshot() {
             m: &mut actor,
             w: &world,
             host: game,
+            blows: None,
         };
         assert_eq!(entity.rotation(&context), Some([37.0, -12.0]));
         assert_eq!(LivingRef::new(entity).max_health(&context), Some(73.0));
@@ -91,6 +92,7 @@ fn scoped_host_known_uuid_reads_none_for_goal_mobs_without_minting() {
             m: &mut actor,
             w: &world,
             host: game,
+            blows: None,
         };
         // A fresh mob has no UUID: neither mob has been given one.
         assert!(!game.persist.uuids.contains_key(&9001));
@@ -137,6 +139,7 @@ fn scoped_host_known_uuid_answers_saved_uuids_for_goal_mobs() {
             m: &mut actor,
             w: &world,
             host: game,
+            blows: None,
         };
         // Inside a goal the ticking mob and a disjoint live mob answer the
         // UUID the game already knows them by (#21548).
@@ -182,6 +185,7 @@ fn scoped_host_known_uuid_answers_snapshot_mobs_and_none_without_one() {
             m: &mut actor,
             w: &world,
             host: game,
+            blows: None,
         };
         assert_eq!(
             own.known_uuid(&context),
@@ -252,6 +256,7 @@ fn scoped_host_known_uuid_still_answers_for_players_in_a_goal() {
             m: &mut actor,
             w: &world,
             host: game,
+            blows: None,
         };
         let selected = context.lookup_player(12).expect("selected guest is online");
         let other = context.lookup_player(13).expect("other guest is online");
@@ -311,6 +316,7 @@ fn scoped_host_resolves_other_real_players_from_the_game() {
             m: &mut actor,
             w: &world,
             host: game,
+            blows: None,
         };
         let player = context.lookup_player(13).expect("other guest is online");
         assert_eq!(player.entity().id(), 13);
@@ -325,5 +331,100 @@ fn scoped_host_resolves_other_real_players_from_the_game() {
             player.entity().position(game)
         );
         assert!(context.lookup_player(999).is_none());
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn scoped_host_reads_collision_flags_and_fall_distance() {
+    use horizon_client::lan::{Joined, PlayerSender, guest::Guest};
+    use horizon_protocol::packets::configuration::ClientInformation;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicI32, AtomicUsize},
+    };
+
+    with_game(|game| {
+        crate::game::native_item_places::tests::open_to_lan(game);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut guest = Guest::new(
+            Joined {
+                conn: 13,
+                uuid: 13,
+                name: "guest13".into(),
+                properties: Vec::new(),
+                info: ClientInformation::new(8),
+                brand: String::new(),
+                sender: PlayerSender::new(tx, Arc::new(AtomicUsize::new(0))),
+                latency: Arc::new(AtomicI32::new(0)),
+                address: "127.0.0.1:1".parse().unwrap(),
+                expected: false,
+            },
+            13,
+            [3.0, 64.0, 5.0],
+            10,
+        );
+        guest.placed = true;
+        guest.horizontal_collision = true;
+        guest.vertical_collision = true;
+        guest.vertical_collision_below = false;
+        let mut motion =
+            horizon_client::motion::PlayerMotion::new(game.motion, Vec3::new(3.0, 64.0, 5.0))
+                .unwrap();
+        motion.fall_distance = 2.75;
+        guest.motion = Some(Box::new(motion));
+        game.lan.as_mut().unwrap().hub.guests.push(guest);
+
+        let kind = game
+            .res
+            .mob_types()
+            .get("minecraft:zombie")
+            .unwrap()
+            .clone();
+        let mut actor = Mob::new(9001, kind.clone(), Vec3::ZERO, 0.0);
+        actor.horizontal_collision = false;
+        actor.vertical_collision = true;
+        actor.vertical_collision_below = true;
+        actor.fall_distance = 1.25;
+
+        let mut peer = Mob::new(9002, kind, Vec3::new(2.0, 64.0, 2.0), 0.0);
+        peer.horizontal_collision = true;
+        peer.vertical_collision = false;
+        peer.vertical_collision_below = false;
+        peer.fall_distance = 4.5;
+
+        let snapshot = vec![crate::game::creatures::seen(
+            &peer,
+            game.level.player_uuid,
+            game.items(),
+        )];
+        let live = OneMob(&peer);
+        let mut world = game.mob_world_base(&snapshot);
+        world.goal_host = Some(game);
+        world.live_mobs = Some(&live);
+
+        let context = GoalCx {
+            m: &mut actor,
+            w: &world,
+            host: game,
+            blows: None,
+        };
+        let own = context.mob_handle().entity();
+        assert_eq!(own.horizontal_collision(&context), Some(false));
+        assert_eq!(own.vertical_collision(&context), Some(true));
+        assert_eq!(own.vertical_collision_below(&context), Some(true));
+        assert_eq!(own.fall_distance(&context), Some(1.25));
+
+        let seen = context.lookup_entity(9002).unwrap();
+        assert_eq!(seen.horizontal_collision(&context), Some(true));
+        assert_eq!(seen.vertical_collision(&context), Some(false));
+        assert_eq!(seen.vertical_collision_below(&context), Some(false));
+        assert_eq!(seen.fall_distance(&context), Some(4.5));
+
+        let player = context.lookup_player(13).unwrap().entity();
+        assert_eq!(player.horizontal_collision(&context), Some(true));
+        assert_eq!(player.vertical_collision(&context), Some(true));
+        assert_eq!(player.vertical_collision_below(&context), Some(false));
+        assert_eq!(player.fall_distance(&context), Some(2.75));
     });
 }

@@ -188,7 +188,7 @@ fn finality_navigation_groups() {
                         runtime.lock().unwrap().tick_scheduler(Some(tick as u64));
                         let start = Instant::now();
                         for (m, goal) in group.iter_mut().zip(&mut goals) {
-                            let mut backend = GoalCx {
+                            let mut backend = GoalCx { blows: None,
                                 m,
                                 w: &world,
                                 host: game,
@@ -299,6 +299,7 @@ fn finality_cover_load() {
                     let points: Vec<_> =
                         candidates.iter().map(|candidate| candidate.point).collect();
                     let cx = GoalCx {
+                        blows: None,
                         m: &mut *mob,
                         w: &world,
                         host: game,

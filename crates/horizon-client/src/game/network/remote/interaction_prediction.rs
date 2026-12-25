@@ -38,6 +38,10 @@ impl Game<'_> {
             let is_painting = self.paintings.iter().any(|p| p.id as i32 == hit.id);
             let is_tnt = self.tnts.iter().any(|t| t.id as i32 == hit.id);
             let is_falling = self.falling.iter().any(|f| f.id as i32 == hit.id);
+            let is_general = self
+                .remote
+                .as_ref()
+                .is_some_and(|r| r.general_entities.shown(hit.id).is_some());
             let held = self.with_hand(hand, |g| g.held().cloned());
             let frame_passes = self
                 .item_frames
@@ -84,6 +88,7 @@ impl Game<'_> {
             let passes = is_painting
                 || is_tnt
                 || is_falling
+                || is_general
                 || frame_passes.unwrap_or(false)
                 || boat_passes
                 || cart_passes
@@ -205,8 +210,7 @@ impl Game<'_> {
         let d = [eye[0] - centre[0], eye[1] - centre[1], eye[2] - centre[2]];
         let axis = (0..3)
             .max_by(|&a, &b| {
-                d[a]
-                    .abs()
+                d[a].abs()
                     .partial_cmp(&d[b].abs())
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
@@ -615,10 +619,9 @@ impl Game<'_> {
                 return true;
             }
             if item_used && held_block {
-                let consumable = held
+                let info = held
                     .as_ref()
-                    .and_then(|stack| self.items().get(&stack.item).cloned())
-                    .filter(|info| info.consumable.is_some());
+                    .and_then(|stack| self.items().get(&stack.item).cloned());
                 let placed = if reacts {
                     None
                 } else {
@@ -628,11 +631,12 @@ impl Game<'_> {
                 // BlockItem.useOn: a consumable that could not be placed is used
                 // (Item.use), which the server does for this same packet. CONSUME
                 // does not swing, and a full player's FAIL still ends the click.
-                // Adventure's can_place_on leaves the placing to the server.
+                // `start_eating` asks the stack, so a head the server made edible is
+                // eaten too. Adventure's can_place_on leaves the placing to the server.
                 if !reacts
                     && placed.is_none()
                     && self.may_build()
-                    && let Some(info) = &consumable
+                    && let Some(info) = &info
                 {
                     self.with_hand(hand, |g| g.start_eating(info));
                 }

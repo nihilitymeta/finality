@@ -5,6 +5,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from tools import parity_fuzz as fuzz
 from tools import parity_fuzz_scenarios as families
@@ -49,7 +50,11 @@ class DispenserSyncTests(unittest.TestCase):
         ops = fuzz.render(pulse, 0)
         syncs = [i for i, op in enumerate(ops) if op['op'] == 'sync_randoms']
         self.assertEqual(len(syncs), 2)  # the scenario's own, then the one at the fire
-        self.assertEqual(ops[syncs[0]], ops[syncs[1]])  # the same state, drawn from again at the fire
+        initial, resync = (ops[index] for index in syncs)
+        self.assertEqual(initial['uniquifier'], resync['uniquifier'])
+        self.assertEqual(initial['level_seed'], resync['level_seed'])
+        self.assertGreater(resync['entity_id'], initial['entity_id'])
+        self.assertEqual(resync['entity_id'] % 4, initial['entity_id'] % 4)
         self.assertEqual(ops[syncs[1] + 1]['op'], 'tick')  # the firing tick is the next op
         quiet = next(s for s in scenarios if not fires_a_dispenser(s))
         self.assertEqual(sum(op['op'] == 'sync_randoms' for op in fuzz.render(quiet, 0)), 1)
@@ -90,6 +95,49 @@ class SnbtDiffTests(unittest.TestCase):
                          'UUID: [I; 1, 2, 3, 4], Tags: ["a b"], Motion: [0.0d, 0.1d, 0.0d]}')
         self.assertEqual(fuzz.compare(vanilla, vanilla), [])
         self.assertEqual(fuzz.compare(vanilla, horizon), [('OnGround', '1b', '0b')])
+
+    def test_quoted_compound_keys_keep_quote_characters_inside_delimiters(self):
+        # TextComponentTagVisitor prints the opposite quote delimiter for a key
+        # containing a quote. Stripping both quote characters loses the real key.
+        for label, left, right, expected in (
+                ('ordinary key next to apostrophe',
+                 '{owner: 1, "owner\'": 2}', '{owner: 9, "owner\'": 2}',
+                 [('owner', '1', '9')]),
+                ('trailing apostrophe key',
+                 '{owner: 1, "owner\'": 2}', '{owner: 1, "owner\'": 9}',
+                 [("owner'", '2', '9')]),
+                ('lost apostrophe key',
+                 '{owner: 1, "owner\'": 2}', '{owner: 2}',
+                 [('owner', '1', '2'), ("owner'", '2', None)]),
+                ('leading apostrophe key',
+                 '{owner: 2, "\'owner": 1}', '{owner: 2, "\'owner": 9}',
+                 [("'owner", '1', '9')]),
+                ('ordinary key next to double quote',
+                 '{owner: 1, \'owner"\': 2}', '{owner: 9, \'owner"\': 2}',
+                 [('owner', '1', '9')]),
+                ('trailing double quote key',
+                 '{owner: 1, \'owner"\': 2}', '{owner: 1, \'owner"\': 9}',
+                 [('owner"', '2', '9')]),
+                ('leading double quote key',
+                 '{owner: 2, \'"owner\': 1}', '{owner: 2, \'"owner\': 9}',
+                 [('"owner', '1', '9')]),
+                ('nested compound',
+                 '{outer: {owner: 1, "owner\'": 2}}', '{outer: {owner: 9, "owner\'": 2}}',
+                 [('outer.owner', '1', '9')]),
+                ('canonical escaped backslash',
+                 '{owner: 1, "owner\\\\": 3, "owner\'": 2}', '{owner: 1, "owner\\\\": 9, "owner\'": 2}',
+                 [('owner\\\\', '3', '9')]),
+                ('identical quoted keys',
+                 '{owner: 1, "owner\'": 2}', '{owner: 1, "owner\'": 2}',
+                 []),
+                ('ordinary key control',
+                 '{owner: 2}', '{owner: 7}',
+                 [('owner', '2', '7')]),
+        ):
+            with self.subTest(case=label):
+                self.assertEqual(fuzz.compare(
+                    record('Pig has the following entity data: ' + left),
+                    record('Pig has the following entity data: ' + right)), expected)
 
     def test_list_lengths_names_and_missing_data_differ(self):
         self.assertEqual(fuzz.diff({'Items': ['1', '2']}, {'Items': ['1']}), [('Items[#]', 2, 1)])
@@ -317,6 +365,29 @@ class StackTests(unittest.TestCase):
             # The slices' work folders are the stand-in checkout's.
             self.assertEqual(sorted(path.name for path in (out / 'checkout/.local/parity-fuzz').iterdir()),
                              ['slice-10', 'slice-20', 'slice-30', 'slice-7', 'slice-9'])
+
+    def test_a_timed_out_slice_stages_the_results_it_wrote(self):
+        import argparse
+        import io
+
+        stub = ('import sys, time\n'
+                'from pathlib import Path\n'
+                'work = Path(sys.argv[sys.argv.index("--work-dir") + 1])\n'
+                f'(work / "found.json").write_text({FOUND!r}, encoding="utf-8")\n'
+                'print("compared one scenario", flush=True)\n'
+                'time.sleep(30)\n')
+        with stand_in(stub) as (probe, folder):
+            out = folder / 'results'
+            args = argparse.Namespace(family='commands', seed=5, count=1, slices=1, seeds=None,
+                                      shrink_rounds=0, ordinary=False, binary=folder / 'game', limit=3, out=out)
+            log = io.StringIO()
+            with contextlib.redirect_stdout(log), self.assertRaises(SystemExit) as finished:
+                probe.slices(args)
+            self.assertEqual(finished.exception.code, 0)
+            self.assertIn('slice 5: stopped after 3 s', log.getvalue())
+            self.assertEqual(json.loads((out / 'slice-5/found.json').read_text(encoding='utf-8')),
+                             json.loads(FOUND))
+            self.assertIn('compared one scenario', (out / 'slice-5/output.txt').read_text(encoding='utf-8'))
 
     def test_slices_refuse_a_seed_twice_no_slice_and_a_results_folder_they_must_not_remove(self):
         import argparse
@@ -620,6 +691,32 @@ class StackTests(unittest.TestCase):
         self.assertEqual(merged['totals']['scenarios'], 50)
         self.assertEqual(merged['lost'], ['fuzz_probe#3.first-run.log'])
 
+    def test_merge_prefers_the_newest_complete_shard_report(self):
+        import subprocess
+        import sys
+        from tools import parity_fuzz_probe as probe
+
+        first_report = {'scenarios': 25, 'invalid': [], 'refused': [], 'groups': [
+            {'signature': 'commands|read|live|match', 'seeds': [9], 'where': [[9, '/say x', [['match', 'a', 'b']]]]},
+        ]}
+        incomplete = {'scenarios': 15, 'groups': []}
+        complete = {**incomplete, 'invalid': [], 'refused': []}
+        with tempfile.TemporaryDirectory() as folder:
+            first = Path(folder) / 'fuzz_probe#1.first-run.log'
+            retry = Path(folder) / 'fuzz_probe#1.log'
+            first.write_text('=== found.json ===\n' + json.dumps(first_report), encoding='utf-8')
+            for report, expected_scenarios, expected_groups in ((incomplete, 25, 1), (complete, 15, 0)):
+                with self.subTest(report=report):
+                    retry.write_text('=== found.json ===\n' + json.dumps(report), encoding='utf-8')
+                    run = subprocess.run([sys.executable, probe.__file__, 'merge', '--expect', '1', first, retry],
+                                         capture_output=True, encoding='utf-8', timeout=10)
+                    self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                    summary = json.loads(run.stdout.splitlines()[0])
+                    self.assertEqual(summary['counted'], 1)
+                    self.assertEqual(summary['lost'], [])
+                    self.assertEqual(summary['totals']['scenarios'], expected_scenarios)
+                    self.assertEqual(summary['distinct'], expected_groups)
+
     def test_a_stack_patched_where_it_lies_is_placed_within_the_bare_items_limit(self):
         from tools import parity_fuzz_data as data
         old = dict(data.PROTOTYPES), dict(data.GAME)
@@ -704,6 +801,22 @@ class CommandTreeTests(unittest.TestCase):
         finally:
             commands.TREE.clear()
             commands.TREE.update(old)
+
+    def test_a_walk_reads_nested_argument_types_and_selector_flags(self):
+        from tools import parity_fuzz_commands as commands
+
+        def branch(players_only):
+            return {'type': 'literal', 'children': {'target': {
+                'type': 'argument', 'argument': {'type': 'minecraft:entity', 'players_only': players_only,
+                                                 'single_result': True}, 'children': {'add': {
+                    'type': 'literal', 'children': {'name': {
+                        'type': 'argument', 'argument': {'type': 'minecraft:word'}, 'executable': True}}}}}}}
+
+        tree = {'type': 'root', 'children': {'effect': branch(True), 'tag': branch(False)}}
+        with patch.object(commands, 'TREE', tree):
+            made = [commands.command(random.Random(seed), 7) for seed in range(40)]
+        self.assertIn(('tag @e[tag=fz7,limit=1,sort=nearest] add fz', 'tag add'), made)
+        self.assertTrue(all(result[0].startswith('tag ') and result[0].endswith(' add fz') for result in made))
 
 
 class ShulkerHitTests(unittest.TestCase):

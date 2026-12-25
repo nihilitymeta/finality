@@ -9,7 +9,7 @@ use std::path::Path;
 
 /// What an agent reads before its first call.
 const INSTRUCTIONS: &str = concat!(
-    "Run and moderate a Horizon (Minecraft Java Edition 26.3) server. Start with status and players. Moderation tools (kick, ban, pardon, ban_ip, op, whitelist...) run vanilla's console commands and answer `changed` and the console's lines; events and logs read what happened since a number they return. Destructive and privilege-granting tools (run_command, kick, ban, ban_ip, op, deop, delete_backup, restore, restart, stop) need confirm: true, once the server owner agreed. ",
+    "Run and moderate a Horizon (Minecraft: Java Edition) server. Start with status and players. Moderation tools (kick, ban, pardon, ban_ip, op, whitelist...) run vanilla's console commands and answer `changed` and the console's lines; events and logs read what happened since a number they return. Destructive and privilege-granting tools (run_command, kick, ban, ban_ip, op, deop, delete_backup, restore, restart, stop) need confirm: true, once the server owner agreed. ",
     horizon_mcp::untrusted_rule!()
 );
 
@@ -168,7 +168,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "restore",
-        what: "Restart the server with a backup's world, or with one dimension of it (what it replaces is kept in backups/)",
+        what: "Restart the server with a backup's world, or with one dimension of it (what it replaces is kept in the backups folder)",
         args: &[
             (
                 "name",
@@ -394,9 +394,12 @@ fn call(dir: &Path, name: &str, args: &Value) -> (Value, bool) {
     if name == "start" {
         // `start` prints as it waits: its output goes in the result, not on the protocol's stdout.
         let started = std::env::current_exe().and_then(|exe| {
-            std::process::Command::new(exe)
-                .arg("--dir")
-                .arg(dir)
+            let mut command = std::process::Command::new(exe);
+            command.arg("--dir").arg(dir);
+            if let Some(path) = crate::backup::path_override() {
+                command.arg("--backups-path").arg(path);
+            }
+            command
                 .arg("start")
                 .stdin(std::process::Stdio::null())
                 .output()

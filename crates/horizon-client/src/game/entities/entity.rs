@@ -159,6 +159,10 @@ pub(super) trait Entity: EntityRules {
     fn is_removed(&self) -> bool {
         false
     }
+    /// `Entity.isSpectator` (a player in spectator mode).
+    fn is_spectator(&self) -> bool {
+        false
+    }
     /// `instanceof LivingEntity`.
     fn is_living(&self) -> bool {
         false
@@ -711,6 +715,8 @@ impl horizon_client::block_contact::InsideWalk for ItemInside<'_, '_> {
 pub(in crate::game) struct ProjectileInside<'a, 'g> {
     pub(in crate::game) game: &'a mut Game<'g>,
     pub(in crate::game) shot: &'a mut Projectile,
+    fall_distance: f64,
+    reset_at: Option<horizon_core::position::BlockPos>,
 }
 
 impl horizon_client::block_contact::InsideWalk for ProjectileInside<'_, '_> {
@@ -749,7 +755,7 @@ impl horizon_client::block_contact::InsideWalk for ProjectileInside<'_, '_> {
             Some(definition) => horizon_client::block_contact::entity_inside_shape(
                 &definition.name,
                 &definition.properties,
-                self.shot.fall_distance,
+                self.fall_distance,
                 at,
             ),
             None => horizon_client::block_contact::InsideShape::Full,
@@ -763,6 +769,11 @@ impl horizon_client::block_contact::InsideWalk for ProjectileInside<'_, '_> {
         precise: bool,
         effects: &mut mod_api::InsideEffects,
     ) -> std::result::Result<(), ()> {
+        // Honey and inside bubble columns reset immediately in their own
+        // entityInside call, before the part on that block and later contacts.
+        if self.reset_at == Some(at) {
+            self.fall_distance = 0.0;
+        }
         let shot = &*self.shot;
         self.game.fire_batch_inside(
             horizon_client::block_contact::Contact {
@@ -780,7 +791,7 @@ impl horizon_client::block_contact::InsideWalk for ProjectileInside<'_, '_> {
                     shot.velocity,
                     false,
                     false,
-                    shot.fall_distance,
+                    self.fall_distance,
                     false,
                 )
             },
@@ -797,20 +808,11 @@ mod render_bounds_tests {
         let mut stand = ArmorStand::new(1, Vec3::new(4.0, 64.0, -2.0), 90.0);
         stand.show_arms = true;
         stand.pose[2] = [180.0, 0.0, 45.0];
-        stand.equipment[0] = Some(horizon_client::items::ItemStack {
-            stack_id: horizon_core::provenance::StackId::NONE,
-            item: "minecraft:iron_sword".into(),
-            count: 1,
-            damage: 0,
-            extra: None,
-        });
-        stand.equipment[5] = Some(horizon_client::items::ItemStack {
-            stack_id: horizon_core::provenance::StackId::NONE,
-            item: "minecraft:banner".into(),
-            count: 1,
-            damage: 0,
-            extra: None,
-        });
+        stand.equipment[0] = Some(horizon_client::items::ItemStack::new(
+            "minecraft:iron_sword",
+            1,
+        ));
+        stand.equipment[5] = Some(horizon_client::items::ItemStack::new("minecraft:banner", 1));
         let bounds = stand.render_bounds(0.5);
         assert!(bounds.min_position().x <= 2.0);
         assert!(bounds.max_position().x >= 6.0);
@@ -991,6 +993,13 @@ impl Game<'_> {
     /// item's is: the shared walk over its move, the staged fire over a lent
     /// level, and the flush into this projectile's own tick.
     pub(in crate::game) fn sweep_projectile_inside(&mut self, shot: &mut Projectile) {
+        let fall = shot.take_block_contact_fall_distances().unwrap_or(
+            horizon_client::projectiles::ProjectileContactFall {
+                before: shot.fall_distance,
+                after_reset: 0.0,
+                reset_at: None,
+            },
+        );
         if !horizon_client::block_contact::HOOKS
             .get()
             .is_some_and(|hooks| (hooks.any_inside)())
@@ -998,7 +1007,12 @@ impl Game<'_> {
             return;
         }
         let mut effects = mod_api::InsideEffects::default();
-        let mut inside = ProjectileInside { game: self, shot };
+        let mut inside = ProjectileInside {
+            game: self,
+            shot,
+            fall_distance: fall.before,
+            reset_at: fall.reset_at,
+        };
         let movement = horizon_world::entity_move::MovementRecord {
             from: inside.shot.previous,
             to: inside.shot.position,
@@ -1011,13 +1025,13 @@ impl Game<'_> {
             &mut visited,
             &mut effects,
         );
-        let ProjectileInside { game, shot } = inside;
+        let ProjectileInside { game, shot, .. } = inside;
         for planned in effects.take_planned() {
             if !shot_alive(shot) {
                 break;
             }
             if let mod_api::PlannedInside::Write(write) = planned {
-                game.apply_projectile_write(shot, write);
+                game.apply_projectile_write(shot, write, fall.after_reset);
             }
         }
     }
@@ -1026,7 +1040,12 @@ impl Game<'_> {
     /// projectile takes no effects, no damage table and keeps no stuck
     /// multiplier: `Hurt` and `AddEffect` are skipped, `StuckIn` scales the
     /// movement once, as vanilla's projectiles keep none of the three.
-    fn apply_projectile_write(&mut self, shot: &mut Projectile, write: mod_api::EntityWrite) {
+    fn apply_projectile_write(
+        &mut self,
+        shot: &mut Projectile,
+        write: mod_api::EntityWrite,
+        fall_distance_after_reset: f64,
+    ) {
         let triple = |v: [f64; 3]| Vec3::new(v[0], v[1], v[2]);
         match write {
             mod_api::EntityWrite::Push(v) => {
@@ -1040,7 +1059,9 @@ impl Game<'_> {
                     shot.velocity.z * v[2],
                 );
             }
-            mod_api::EntityWrite::ResetFallDistance => shot.fall_distance = 0.0,
+            mod_api::EntityWrite::ResetFallDistance => {
+                shot.fall_distance = fall_distance_after_reset
+            }
             mod_api::EntityWrite::SetFireTicks(ticks) => shot.fire_ticks = ticks,
             mod_api::EntityWrite::Hurt { .. } | mod_api::EntityWrite::AddEffect { .. } => {}
         }
@@ -1102,7 +1123,13 @@ impl Game<'_> {
         entity_boxes: &[Aabb],
         client: bool,
         splash: &mut impl FnMut(horizon_client::entities::ItemSplash),
-    ) -> (bool, bool, super::ahead::Landed, Option<Vec3>, Vec<BlockPos>) {
+    ) -> (
+        bool,
+        bool,
+        super::ahead::Landed,
+        Option<Vec3>,
+        Vec<BlockPos>,
+    ) {
         let no_physics = escape_speed.is_some();
         let (step, landed) = self
             .item_tables()
@@ -1146,10 +1173,16 @@ impl Game<'_> {
             }
         }
         let mut bubble_surfaces = Vec::new();
-        let alive = self
-            .item_tables()
-            .settle_item(item, no_physics, step, splash, &mut bubble_surfaces);
-        (alive, false, landed, step.original_movement(), bubble_surfaces)
+        let alive =
+            self.item_tables()
+                .settle_item(item, no_physics, step, splash, &mut bubble_surfaces);
+        (
+            alive,
+            false,
+            landed,
+            step.original_movement(),
+            bubble_surfaces,
+        )
     }
 }
 
@@ -1165,7 +1198,7 @@ macro_rules! entity_lists {
             Cart(Minecart) carts: carts,
             ArmorStand(ArmorStand) armor_stands: armor_stands,
             Tnt(PrimedTnt) tnts: tnts,
-            Falling(FallingBlock) falling: falling,
+            Falling(Box<FallingBlock>) falling: falling,
             Orb(ExperienceOrb) orbs: orbs,
             Projectile(Projectile) projectiles: creatures.projectiles,
             Rocket(Rocket) rockets: rockets,
@@ -1224,13 +1257,23 @@ macro_rules! define_entity_handles {
         }
 
 
+        impl super::resident_state::ResidentEntities {
+            /// Fallback when the resident table cannot place an ID. Search only
+            /// the supplied level's lists, in the shared walk's storage order.
+            pub(super) fn walk_handle(lists: EntityLists<'_>, id: u32) -> Option<EntityHandle> {
+                $(if let Some(i) = lists.$field.iter().position(|e| e.id() == id) {
+                    return Some(EntityHandle::$kind(i));
+                })*
+                None
+            }
+        }
+
         impl EntityLists<'_> {
             /// Visits every entity once, in the order they joined, whatever the
             /// kind: a merge of the lists, each already in join order, by a
             /// cursor per list. Static dispatch and nothing allocated. Checked:
             /// a list out of join order, or an entity that never joined, stops
             /// the walk with the entity at fault.
-            #[allow(dead_code, reason = "the tick order work that reads this has not landed yet")]
             pub(super) fn walk_in_join_order(
                 self,
                 visit: impl FnMut(EntityHandle, JoinSeq),
@@ -1290,23 +1333,49 @@ macro_rules! define_entity_handles {
             /// Verify a stable identity before returning any index-bearing handle.
             /// Removed next identities resume at the next surviving original join.
             /// The captured join ceiling excludes entities spawned by callbacks.
-            pub(super) fn next_entity_id(&self, cursor: &mut EntityIdCursor) -> Option<(u32, EntityHandle)> {
+            /// Entities `passed` says by their position the caller would do
+            /// nothing to are stepped over in one run over their list: the same
+            /// as the caller skipping each. Projectiles are all returned.
+            pub(super) fn next_entity_id(
+                &self,
+                cursor: &mut EntityIdCursor,
+                passed: impl Fn(Vec3) -> bool,
+            ) -> Option<(u32, EntityHandle)> {
                 $({
                     let (next, hint, remaining) = &mut cursor.$field;
                     if *remaining > 0 {
                         if let Some((id, join)) = *next {
-                            let index = if self$(.$list)+.get(*hint).is_some_and(|e| e.id() == id && e.join_seq() == join) {
+                            // The next one is where it was, or one place down once the
+                            // caller has removed the one just visited (an item a blast
+                            // destroys): asked before the list is searched.
+                            let at = |i: usize| self$(.$list)+.get(i).is_some_and(|e| e.id() == id && e.join_seq() == join);
+                            let index = if at(*hint) {
                                 Some(*hint)
+                            } else if *hint > 0 && at(*hint - 1) {
+                                Some(*hint - 1)
                             } else {
                                 self$(.$list)+.iter().position(|e| e.id() == id && e.join_seq() == join).or_else(|| {
                                     self$(.$list)+.iter().position(|e| e.join_seq() > join && e.join_seq() < cursor.before)
                                 })
                             };
-                            if let Some(i) = index {
-                                *remaining -= 1;
-                                *hint = i + 1;
-                                *next = self$(.$list)+.get(i + 1).filter(|e| e.join_seq() < cursor.before).map(|e| (e.id(), e.join_seq()));
-                                return Some((self$(.$list)+[i].id(), EntityHandle::$kind(i)));
+                            if let Some(mut i) = index {
+                                if !matches!(EntityHandle::$kind(0), EntityHandle::Projectile(_)) {
+                                    let run = self$(.$list)+[i..]
+                                        .iter()
+                                        .take(*remaining)
+                                        .take_while(|e| e.join_seq() < cursor.before && passed(Entity::position(*e)))
+                                        .count();
+                                    i += run;
+                                    *remaining -= run;
+                                }
+                                if *remaining > 0
+                                    && let Some(e) = self$(.$list)+.get(i).filter(|e| e.join_seq() < cursor.before)
+                                {
+                                    *remaining -= 1;
+                                    *hint = i + 1;
+                                    *next = self$(.$list)+.get(i + 1).filter(|e| e.join_seq() < cursor.before).map(|e| (e.id(), e.join_seq()));
+                                    return Some((e.id(), EntityHandle::$kind(i)));
+                                }
                             }
                         }
                         *remaining = 0;
@@ -1347,10 +1416,6 @@ pub(crate) use define_entity_handles;
 
 /// Why [`EntityLists::walk_in_join_order`] stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(
-    dead_code,
-    reason = "the tick order work that reads this has not landed yet"
-)]
 pub(super) enum JoinOrderError {
     /// Never put in its list through the list's own `push`, so it has no
     /// join number.
@@ -1364,10 +1429,6 @@ pub(super) enum JoinOrderError {
 /// lengths, `seq(list, i)` the join number of entity `i` of a list, `handle`
 /// names it. Each step takes the lowest next number among the `N` cursors
 /// (a stack array; no allocation).
-#[allow(
-    dead_code,
-    reason = "the tick order work that reads this has not landed yet"
-)]
 fn merge_in_join_order<const N: usize>(
     lens: [usize; N],
     seq: impl Fn(usize, usize) -> JoinSeq,
@@ -1460,27 +1521,105 @@ macro_rules! acting_player_body_of {
     };
 }
 pub(super) use acting_player_body_of;
+/// Borrow the live body of the placed guest with entity id `$id`, one whose turn is not
+/// running (disjoint from `mobs`, `dragon`, and `world`).
+macro_rules! guest_body_of {
+    ($game:ident, $id:expr) => {
+        $game.lan.as_ref().and_then(|lan| {
+            let guest = lan
+                .hub
+                .guests
+                .iter()
+                .find(|guest| guest.placed && guest.entity_id == $id)?;
+            let motion = guest.motion.as_ref()?;
+            Some(horizon_client::health::LivingBody::Player(
+                horizon_client::health::PlayerBody {
+                    entity_id: guest.entity_id,
+                    uuid: Some(guest.uuid),
+                    health: motion.health.health(),
+                    absorption: motion.health.absorption(),
+                    attributes: Some(&motion.attributes),
+                    effects: Some(&guest.effects),
+                    main_hand: guest.inventory.get(guest.selected).and_then(Option::as_ref),
+                    off_hand: guest.offhand.as_ref(),
+                    attachments: Some(&guest.attachments),
+                },
+            ))
+        })
+    };
+}
+pub(super) use guest_body_of;
+/// Borrow the live body of the player with entity id `$id` whose place a guest's turn took: the
+/// host's or an outer guest's, who is not in the hub's records meanwhile.
+macro_rules! outer_body_of {
+    ($game:ident, $id:expr) => {
+        $game.lan_outer_players.iter().find_map(|outer| {
+            let player = outer.player.as_ref().filter(|p| p.entity_id == $id)?;
+            // `enter_guest` swapped the rest of them into the record of the turn's guest.
+            let record = $game.lan.as_ref()?.hub.guest(outer.conn)?;
+            Some(horizon_client::health::LivingBody::Player(
+                horizon_client::health::PlayerBody {
+                    entity_id: player.entity_id,
+                    uuid: outer.uuid,
+                    health: player.health.health(),
+                    absorption: player.health.absorption(),
+                    attributes: Some(&player.attributes),
+                    effects: Some(&record.effects),
+                    main_hand: record
+                        .inventory
+                        .get(outer.selected)
+                        .and_then(Option::as_ref),
+                    off_hand: record.offhand.as_ref(),
+                    attachments: Some(&outer.attachments),
+                },
+            ))
+        })
+    };
+}
+pub(super) use outer_body_of;
+/// Borrow the live body of the player with entity id `$id`, unless they are the one acting: a
+/// guest, or a player whose place a guest's turn took.
+macro_rules! other_player_body_of {
+    ($game:ident, $id:expr) => {
+        crate::game::entity::guest_body_of!($game, $id)
+            .or_else(|| crate::game::entity::outer_body_of!($game, $id))
+    };
+}
+pub(super) use other_player_body_of;
+/// Borrow the live body of the player with entity id `$id`: the acting one, else another.
+/// None for 0 (no attacker) and for a mob's id.
+macro_rules! player_body_of {
+    ($game:ident, $id:expr) => {
+        crate::game::entity::acting_player_body_of!($game)
+            .filter(|body| $id != 0 && body.entity_id() == $id)
+            .or_else(|| crate::game::entity::other_player_body_of!($game, $id))
+    };
+}
+pub(super) use player_body_of;
 
 /// The level `$game` ticks, lent to a hit's damage hooks with its block registry and merged
 /// tag tables, so a mob or the player beside them can take the hit. With `$attack` (an
-/// [`Attack`](horizon_client::health::Attack) the site took first), the level of that attack.
+/// [`Attack`](horizon_client::health::Attack) the site took first), the level of that attack:
+/// when a player made it, `HitHost::causing` answers with that player's live body.
 macro_rules! damage_level_of {
     // The level of the hit inside `Game::with_attack`: the attack that scope lends.
     ($game:ident, scoped) => {
-        &mut horizon_client::health::DamageLevel::of(
-            &mut $game.world,
-            $game.pack.assets.registry,
-            Some(world_items!($game)),
-            Some(&$game.pack.block_registries),
-            &$game.damage_hooks,
-        )
-        .with_attributes(&$game.motion.attributes)
-        .with_epoch($game.native_lifecycle.epoch())
-        .with_entity_attachments(&$game.entity_attachments)
-        .attacked_by($game.combat.attack())
+        crate::game::entity::damage_level_of!($game, $game.combat.attack())
+    };
+    // The acting player takes the hit, so their body is not free to lend: only another's is.
+    ($game:ident, scoped on player) => {
+        crate::game::entity::damage_level_of!($game, $game.combat.attack(), on player)
     };
     ($game:ident, $attack:expr) => {
-        &mut horizon_client::health::DamageLevel::of(
+        &mut crate::game::entity::damage_level_of!(@attack $game, $attack)
+            .with_causing(crate::game::entity::player_body_of!($game, $attack.attacker))
+    };
+    ($game:ident, $attack:expr, on player) => {
+        &mut crate::game::entity::damage_level_of!(@attack $game, $attack)
+            .with_causing(crate::game::entity::other_player_body_of!($game, $attack.attacker))
+    };
+    (@attack $game:ident, $attack:expr) => {
+        horizon_client::health::DamageLevel::of(
             &mut $game.world,
             $game.pack.assets.registry,
             Some(world_items!($game)),
@@ -1801,7 +1940,7 @@ impl Game<'_> {
         });
 
         // Off-walk entity lists (all lists encoded outside `entity_lists!` plus non-saveable kinds).
-        if let Some(d) = self.dragon.as_ref() {
+        for d in self.dragon.iter() {
             out.push(SaveEntityEntry {
                 id: d.id,
                 kind: Cow::Borrowed("minecraft:ender_dragon"),
@@ -2042,6 +2181,17 @@ impl Game<'_> {
     }
 }
 
+/// A non-finite yaw keeps its old value. Only NaN does so for pitch, so infinities clamp.
+macro_rules! validated_rotation {
+    ($entity:expr, $rotation:expr) => {{
+        let [old_yaw, old_pitch] = $entity.rotation();
+        let [yaw, pitch] = $rotation;
+        let yaw = if yaw.is_finite() { yaw } else { old_yaw };
+        let pitch = if pitch.is_nan() { old_pitch } else { pitch };
+        [yaw, pitch.clamp(-90.0, 90.0)]
+    }};
+}
+
 impl Entity for Mob {
     const SERIALIZES_ATTACHMENTS: bool = true;
 
@@ -2074,14 +2224,12 @@ impl Entity for Mob {
     fn rotation(&self) -> [f32; 2] {
         [self.yaw, self.head_pitch]
     }
-    fn set_rotation(&mut self, [yaw, pitch]: [f32; 2]) {
-        let previous = self.rotation();
-        let yaw = if yaw.is_finite() { yaw } else { previous[0] };
-        let pitch = if pitch.is_nan() { previous[1] } else { pitch };
+    fn set_rotation(&mut self, rotation: [f32; 2]) {
+        let [yaw, pitch] = validated_rotation!(self, rotation);
         self.yaw = yaw;
         self.body_yaw = yaw;
         self.head_yaw = yaw;
-        self.head_pitch = pitch.clamp(-90.0, 90.0);
+        self.head_pitch = pitch;
         self.previous_yaw = self.yaw;
         self.previous_head_pitch = self.head_pitch;
     }
@@ -2144,6 +2292,9 @@ impl Entity for Mob {
     }
     fn is_removed(&self) -> bool {
         self.removed
+    }
+    fn is_spectator(&self) -> bool {
+        self.extra.spectator
     }
     fn is_living(&self) -> bool {
         true
@@ -2251,11 +2402,8 @@ impl Entity for ItemEntity {
     fn rotation(&self) -> [f32; 2] {
         self.rotation
     }
-    fn set_rotation(&mut self, [yaw, pitch]: [f32; 2]) {
-        let previous = self.rotation();
-        let yaw = if yaw.is_finite() { yaw } else { previous[0] };
-        let pitch = if pitch.is_nan() { previous[1] } else { pitch };
-        self.rotation = [yaw, pitch.clamp(-90.0, 90.0)];
+    fn set_rotation(&mut self, rotation: [f32; 2]) {
+        self.rotation = validated_rotation!(self, rotation);
     }
     fn fluid_eye_y(&self) -> f64 {
         ItemEntity::fluid_eye_y(self)
@@ -2335,11 +2483,8 @@ impl Entity for ExperienceOrb {
     fn rotation(&self) -> [f32; 2] {
         self.rotation
     }
-    fn set_rotation(&mut self, [yaw, pitch]: [f32; 2]) {
-        let previous = self.rotation();
-        let yaw = if yaw.is_finite() { yaw } else { previous[0] };
-        let pitch = if pitch.is_nan() { previous[1] } else { pitch };
-        self.rotation = [yaw, pitch.clamp(-90.0, 90.0)];
+    fn set_rotation(&mut self, rotation: [f32; 2]) {
+        self.rotation = validated_rotation!(self, rotation);
     }
     fn ticks_after_projectiles(&self) -> bool {
         true
@@ -2408,13 +2553,11 @@ impl Entity for Boat {
     fn rotation(&self) -> [f32; 2] {
         [self.yaw, self.pitch]
     }
-    fn set_rotation(&mut self, [yaw, pitch]: [f32; 2]) {
-        let previous = self.rotation();
-        let yaw = if yaw.is_finite() { yaw } else { previous[0] };
-        let pitch = if pitch.is_nan() { previous[1] } else { pitch };
+    fn set_rotation(&mut self, rotation: [f32; 2]) {
+        let [yaw, pitch] = validated_rotation!(self, rotation);
         self.yaw = yaw;
         self.previous_yaw = yaw;
-        self.pitch = pitch.clamp(-90.0, 90.0);
+        self.pitch = pitch;
         self.previous_pitch = self.pitch;
     }
     fn native_type(&self) -> Cow<'static, str> {
@@ -2498,12 +2641,10 @@ impl Entity for Minecart {
     fn rotation(&self) -> [f32; 2] {
         [self.yaw, self.pitch]
     }
-    fn set_rotation(&mut self, [yaw, pitch]: [f32; 2]) {
-        let previous = self.rotation();
-        let yaw = if yaw.is_finite() { yaw } else { previous[0] };
-        let pitch = if pitch.is_nan() { previous[1] } else { pitch };
+    fn set_rotation(&mut self, rotation: [f32; 2]) {
+        let [yaw, pitch] = validated_rotation!(self, rotation);
         self.yaw = yaw;
-        self.pitch = pitch.clamp(-90.0, 90.0);
+        self.pitch = pitch;
     }
     fn native_type(&self) -> Cow<'static, str> {
         self.kind.id().into()
@@ -2595,13 +2736,11 @@ impl Entity for ArmorStand {
     fn rotation(&self) -> [f32; 2] {
         [self.yaw, self.pitch]
     }
-    fn set_rotation(&mut self, [yaw, pitch]: [f32; 2]) {
-        let previous = self.rotation();
-        let yaw = if yaw.is_finite() { yaw } else { previous[0] };
-        let pitch = if pitch.is_nan() { previous[1] } else { pitch };
+    fn set_rotation(&mut self, rotation: [f32; 2]) {
+        let [yaw, pitch] = validated_rotation!(self, rotation);
         self.yaw = yaw;
         self.previous_yaw = yaw;
-        self.pitch = pitch.clamp(-90.0, 90.0);
+        self.pitch = pitch;
         self.previous_pitch = self.pitch;
     }
     fn fluid_eye_y(&self) -> f64 {
@@ -2743,11 +2882,8 @@ impl Entity for PrimedTnt {
     fn rotation(&self) -> [f32; 2] {
         self.rotation
     }
-    fn set_rotation(&mut self, [yaw, pitch]: [f32; 2]) {
-        let previous = self.rotation();
-        let yaw = if yaw.is_finite() { yaw } else { previous[0] };
-        let pitch = if pitch.is_nan() { previous[1] } else { pitch };
-        self.rotation = [yaw, pitch.clamp(-90.0, 90.0)];
+    fn set_rotation(&mut self, rotation: [f32; 2]) {
+        self.rotation = validated_rotation!(self, rotation);
     }
     fn ticks_after_projectiles(&self) -> bool {
         true
@@ -2812,7 +2948,8 @@ impl Entity for PrimedTnt {
     }
 }
 
-impl Entity for FallingBlock {
+/// The listed row is boxed (`Game::falling`), so the row is the entity.
+impl Entity for Box<FallingBlock> {
     nonliving_ground!();
     fn reset_fall_distance(&mut self) {
         self.fall_distance = 0.0;
@@ -2827,11 +2964,8 @@ impl Entity for FallingBlock {
     fn rotation(&self) -> [f32; 2] {
         self.rotation
     }
-    fn set_rotation(&mut self, [yaw, pitch]: [f32; 2]) {
-        let previous = self.rotation();
-        let yaw = if yaw.is_finite() { yaw } else { previous[0] };
-        let pitch = if pitch.is_nan() { previous[1] } else { pitch };
-        self.rotation = [yaw, pitch.clamp(-90.0, 90.0)];
+    fn set_rotation(&mut self, rotation: [f32; 2]) {
+        self.rotation = validated_rotation!(self, rotation);
     }
     fn ticks_after_projectiles(&self) -> bool {
         true
@@ -2882,6 +3016,8 @@ impl Entity for FallingBlock {
 impl Entity for Projectile {
     nonliving_ground!();
     fn reset_fall_distance(&mut self) {
+        // An explicit reset after flight supersedes what its contact sweep kept.
+        let _ = self.take_block_contact_fall_distances();
         self.fall_distance = 0.0;
         if let Some(arrow) = self.arrow.as_deref_mut() {
             arrow.fall_distance = 0.0;
@@ -2897,12 +3033,10 @@ impl Entity for Projectile {
     fn rotation(&self) -> [f32; 2] {
         [self.yaw, self.pitch]
     }
-    fn set_rotation(&mut self, [yaw, pitch]: [f32; 2]) {
-        let previous = self.rotation();
-        let yaw = if yaw.is_finite() { yaw } else { previous[0] };
-        let pitch = if pitch.is_nan() { previous[1] } else { pitch };
+    fn set_rotation(&mut self, rotation: [f32; 2]) {
+        let [yaw, pitch] = validated_rotation!(self, rotation);
         self.yaw = yaw;
-        self.pitch = pitch.clamp(-90.0, 90.0);
+        self.pitch = pitch;
         self.previous_yaw = self.yaw;
         self.previous_pitch = self.pitch;
     }
@@ -3064,11 +3198,8 @@ impl Entity for Rocket {
     fn rotation(&self) -> [f32; 2] {
         self.rotation
     }
-    fn set_rotation(&mut self, [yaw, pitch]: [f32; 2]) {
-        let previous = self.rotation();
-        let yaw = if yaw.is_finite() { yaw } else { previous[0] };
-        let pitch = if pitch.is_nan() { previous[1] } else { pitch };
-        self.rotation = [yaw, pitch.clamp(-90.0, 90.0)];
+    fn set_rotation(&mut self, rotation: [f32; 2]) {
+        self.rotation = validated_rotation!(self, rotation);
     }
     fn native_type(&self) -> Cow<'static, str> {
         "minecraft:firework_rocket".into()
@@ -3141,12 +3272,10 @@ impl Entity for ThrownTrident {
     fn rotation(&self) -> [f32; 2] {
         [self.yaw, self.pitch]
     }
-    fn set_rotation(&mut self, [yaw, pitch]: [f32; 2]) {
-        let previous = self.rotation();
-        let yaw = if yaw.is_finite() { yaw } else { previous[0] };
-        let pitch = if pitch.is_nan() { previous[1] } else { pitch };
+    fn set_rotation(&mut self, rotation: [f32; 2]) {
+        let [yaw, pitch] = validated_rotation!(self, rotation);
         self.yaw = yaw;
-        self.pitch = pitch.clamp(-90.0, 90.0);
+        self.pitch = pitch;
     }
     fn native_type(&self) -> Cow<'static, str> {
         "minecraft:trident".into()
@@ -3227,6 +3356,15 @@ impl Entity for ThrownTrident {
     /// `GameLevel::tick_blocks` sweeps tridents itself.
     fn sweeps_blocks_inside(&self) -> bool {
         false
+    }
+}
+
+impl EntityRules for Box<FallingBlock> {
+    fn is_no_gravity(&self) -> bool {
+        (**self).is_no_gravity()
+    }
+    fn get_default_gravity(&self) -> f64 {
+        (**self).get_default_gravity()
     }
 }
 
@@ -3318,6 +3456,7 @@ mod portal_bounds_tests {
             armor_toughness: 0.0,
             knockback_resistance: 0.0,
             jump_strength: 0.42,
+            spawn_reinforcements: 0.0,
             attributes: Arc::default(),
             item_stack_limits: Default::default(),
             attribute_bounds: Default::default(),
@@ -3328,6 +3467,8 @@ mod portal_bounds_tests {
             water_slowdown: 0.8,
             air_speed: 0.02,
             baby_scale: 0.5,
+            always_baby: false,
+            experience_multiplier: 1.0,
             head_rot_speed: 10.0,
             max_head_x_rot: 40.0,
             max_head_y_rot: 180.0,
@@ -3434,6 +3575,10 @@ mod trident_selector_tests {
 mod restore_tests;
 
 #[cfg(test)]
+#[path = "entity/passing_walk_tests.rs"]
+mod passing_walk_tests;
+
+#[cfg(test)]
 mod join_order_tests {
     use super::{EntityHandle, EntityLists, JoinOrderError};
     use crate::game::{boats::Boat, fireworks::Rocket, trident::ThrownTrident};
@@ -3445,6 +3590,7 @@ mod join_order_tests {
         Vec3::new(0.5, 100.0, 0.5)
     }
 
+    #[derive(Default)]
     struct Lists {
         stands: JoinList<ArmorStand>,
         tridents: JoinList<ThrownTrident>,
@@ -3478,12 +3624,7 @@ mod join_order_tests {
 
     /// Joins five kinds' entities interleaved, the way a level gets them.
     fn mixed() -> (Lists, Vec<EntityHandle>) {
-        let mut l = Lists {
-            stands: JoinList::default(),
-            tridents: JoinList::default(),
-            rockets: JoinList::default(),
-            boats: JoinList::default(),
-        };
+        let mut l = Lists::default();
         l.trident(1);
         l.rocket(2);
         l.stand(3);
@@ -3517,6 +3658,30 @@ mod join_order_tests {
         fn boat(&mut self, id: u32) {
             self.boats.push(Boat::new(id, "oak".into(), at(), 0.0));
         }
+    }
+
+    #[test]
+    fn walk_handle_tracks_removal_and_transfer_between_level_lists() {
+        let find = |level: &Lists, id| {
+            crate::game::resident_state::ResidentEntities::walk_handle(level.view(), id)
+        };
+        let mut source = Lists::default();
+        let mut destination = Lists::default();
+        source.boat(10);
+        source.boat(11);
+        source.rocket(12);
+        assert_eq!(find(&source, 11), Some(EntityHandle::Boat(1)));
+        assert_eq!(find(&source, 12), Some(EntityHandle::Rocket(0)));
+
+        source.boats.remove(0);
+        assert_eq!(find(&source, 10), None);
+        assert_eq!(find(&source, 11), Some(EntityHandle::Boat(0)));
+
+        destination.boat(13);
+        destination.boats.push(source.boats.remove(0));
+        assert_eq!(find(&source, 11), None);
+        assert_eq!(find(&destination, 11), Some(EntityHandle::Boat(1)));
+        assert_eq!(find(&destination, 12), None);
     }
 
     /// The walk visits entities in the order they joined, not list by list.

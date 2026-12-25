@@ -93,6 +93,7 @@ fn emit_packed_terrain_quad(
     v_out: u32,
 ) -> array<vec4<f32>, 4> {
     let rect = (hi.z & 0x40000000u) != 0u;
+    let greedy = rect && (hi.z & 0x20000000u) != 0u;
     let orient = (hi.z >> 12u) & 0x3ffffu;
     let block = vec3<u32>(orient & 15u, (orient >> 4u) & 15u, (orient >> 8u) & 15u);
     let axis = select((orient >> 12u) & 3u, (hi.z >> 20u) & 3u, rect);
@@ -107,7 +108,10 @@ fn emit_packed_terrain_quad(
     let u_ext = ((lo.y >> 27u) & 15u) + 1u;
     let w_base = (lo.y >> 18u) & 511u;
     let w_ext = ((hi.z >> 16u) & 15u) + 1u;
-    let scale = select(1.0, 0.0625, rect);
+    let scale = select(select(1.0, 0.0625, rect), 1.0, greedy);
+    let uv_swap = greedy && (hi.z & 0x02000000u) != 0u;
+    let u_scale = select(1u, select(u_ext, w_ext, uv_swap), greedy);
+    let v_scale = select(1u, select(w_ext, u_ext, uv_swap), greedy);
 
     let sel = lo.z >> 24u;
     let u0 = lo.z & 63u;
@@ -139,8 +143,8 @@ fn emit_packed_terrain_quad(
 
         let us = (sel >> (2u * corner)) & 1u;
         let vs = (sel >> (2u * corner + 1u)) & 1u;
-        let u = select(u0, u1, us != 0u);
-        let v = select(v0, v1, vs != 0u);
+        let u = select(u0, u1 * u_scale, us != 0u);
+        let v = select(v0, v1 * v_scale, vs != 0u);
         let uv_packed = vec2<u32>(u << 10u, v << 10u);
 
         var light = hi.z;
@@ -215,22 +219,19 @@ fn ms_terrain(
         let p_out = lane * 2u;
         var clips: array<vec4<f32>, 4>;
 
-        if q_base >= PACKED_BASE && q_base < FAR_BASE {
-            let slot = (q_base - PACKED_BASE) >> 2u;
-            let a = arena_page[slot * 3u];
-            let b = arena_page[slot * 3u + 1u];
-            let c = arena_page[slot * 3u + 2u];
-            if (c.y & 0x80000000u) == 0u {
+        if q_base >= PACKED_BASE && (q_base < FAR_BASE || q_base >= NARROW_BASE) {
+            let q = vertex_record(q_base);
+            if (q.hi.z & 0x80000000u) == 0u {
                 clips = emit_packed_terrain_quad(
-                    vec3<u32>(a.x, a.y, b.x),
-                    vec3<u32>(b.y, c.x, c.y),
+                    q.lo,
+                    q.hi,
                     origin,
                     v_out,
                 );
             } else {
-                let spill_base = slot + a.x;
                 for (var k = 0u; k < 4u; k++) {
-                    let wire = to_wire(corner_vertex(arena_vertex(spill_base + k), origin));
+                    let ac = full_corner(q.slot, q.lo, q.hi, k);
+                    let wire = to_wire(corner_vertex(ac, origin));
                     terrain_mesh_out.vertices[v_out + k] = wire;
                     clips[k] = wire.clip;
                 }

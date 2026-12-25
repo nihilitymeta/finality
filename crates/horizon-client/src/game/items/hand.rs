@@ -313,9 +313,10 @@ impl Game<'_> {
     /// a swing starts, and cleared the moment `tick_hand` expires it, even on
     /// a tick whose model update is skipped.
     fn sync_swing_mirror(&mut self) {
-        let swing_right_arm = self.swing.swinging().then(|| {
-            (self.swing.attack_hand() == Hand::Main) != self.settings.main_hand_left
-        });
+        let swing_right_arm = self
+            .swing
+            .swinging()
+            .then(|| (self.swing.attack_hand() == Hand::Main) != self.settings.main_hand_left);
         let swing_stab = self.swing.current.is_some_and(|c| c.animation.kind == 2);
         if let Some(m) = self.player_model.as_mut() {
             m.extra.swing_right_arm = swing_right_arm;
@@ -1242,7 +1243,11 @@ impl Game<'_> {
         if self.block_is_empty_lectern_at(pos) {
             return false;
         }
-        let id = &*self.res.facts().get(self.world.block(pos[0], pos[1], pos[2])).name;
+        let id = &*self
+            .res
+            .facts()
+            .get(self.world.block(pos[0], pos[1], pos[2]))
+            .name;
         let name = id.trim_start_matches("minecraft:");
         match name {
             // BlockBehaviour.getMenuProvider.
@@ -1266,7 +1271,13 @@ impl Game<'_> {
             // A templated barrel, hopper, furnace and kin: stock container
             // behaviour from its declared vanilla template.
             _ if horizon_client::containers::default_name_key(id).is_some() => true,
-            _ => horizon_client::containers::is_shulker_block(id),
+            // A content block declaring a mod menu opens it on use, whatever
+            // its template: `BaseEntityBlock.useWithoutItem` opens the
+            // container's menu for any block that has one.
+            _ => {
+                self.mod_menu_at((pos[0], pos[1], pos[2])).is_some()
+                    || horizon_client::containers::is_shulker_block(id)
+            }
         }
     }
     /// `Attributes.ATTACK_SPEED` with the main-hand item's modifier and the
@@ -1362,7 +1373,7 @@ struct GameHands<'g, 'a> {
     error: Option<Box<dyn std::error::Error>>,
 }
 impl GameHands<'_, '_> {
-    /// The main-hand item's `kinetic_weapon` and `piercing_weapon`, a spear's.
+    /// The main-hand spear's `kinetic_weapon`.
     fn attack_kinetic(&self) -> Option<horizon_client::spear::Kinetic> {
         self.game
             .held()
@@ -1440,7 +1451,11 @@ impl HandWorld for GameHands<'_, '_> {
         self.game.cannot_attack_with_item(ticker, 0)
     }
     fn piercing_weapon(&mut self) -> bool {
-        self.attack_kinetic().is_some()
+        // `getItemInHand(MAIN_HAND).has(PIERCING_WEAPON)`: the held stack's
+        // component, its item's defaults included — a spear that lost the
+        // component (or another stack that gained it) through /item takes
+        // the other path, as vanilla re-reads it.
+        self.game.holds_piercing_weapon()
     }
     fn attack_animation(&mut self) -> SwingAnimation {
         self.attack_kinetic()
@@ -1645,12 +1660,11 @@ mod tests {
         // DataComponents.DAMAGE ignores the swap animation: a sword with
         // other damage swapped in shows at once.
         let sword = (OFFHAND, stack("minecraft:iron_sword", 1, 3));
-        let worn = (OFFHAND, stack("minecraft:iron_sword", 1, 40));
+        let mut worn = (OFFHAND, stack("minecraft:iron_sword", 1, 40));
         assert!(shows_held_stack(&sword, &worn, true));
         // Another component (an anvil's repair cost) differs.
-        let mut named = worn.clone();
-        named.1.as_mut().unwrap().data_mut().repair_cost = 1;
-        assert!(!shows_held_stack(&sword, &named, true));
+        worn.1.as_mut().unwrap().data_mut().repair_cost = 1;
+        assert!(!shows_held_stack(&sword, &worn, true));
         // The main hand changing hotbar slot to an equal stack: instant; to
         // a different count: animation.
         let (a, b) = (
@@ -1661,6 +1675,50 @@ mod tests {
         let c = (1, stack("minecraft:torch", 5, 0));
         assert!(!shows_held_stack(&a, &c, false));
         assert!(shows_held_stack(&(0, None), &(OFFHAND, None), true));
+    }
+
+    /// `Minecraft.startAttack`/`continueAttack`: the guard is the held
+    /// stack's `piercing_weapon` component, not the spear item table — a
+    /// spear that lost the component attacks normally, and a stick that
+    /// gained it through /item takes the piercing path.
+    #[test]
+    #[ignore = "daily"]
+    fn piercing_follows_the_component_not_the_spear_table() {
+        use horizon_core::nbt::Tag;
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::server_game(&mut resources);
+        let piercing = |game: &mut Game<'_>| {
+            let mut hands = GameHands { game, error: None };
+            hands.piercing_weapon()
+        };
+        let hold = |game: &mut Game<'_>, stack: ItemStack| {
+            game.inventory[game.selected] = Some(stack);
+        };
+        // A spear carries the component by default.
+        hold(&mut game, ItemStack::new("minecraft:iron_spear", 1));
+        assert!(piercing(&mut game), "a plain spear pierces");
+        // The same spear with the component removed does not.
+        let mut removed = ItemStack::new("minecraft:iron_spear", 1);
+        removed.data_mut().set_other(
+            "!minecraft:piercing_weapon",
+            Some(Tag::Compound(Default::default())),
+        );
+        hold(&mut game, removed);
+        assert!(
+            !piercing(&mut game),
+            "a spear without the component does not"
+        );
+        // A stick has neither the component nor a spear's kinetic weapon.
+        hold(&mut game, ItemStack::new("minecraft:stick", 1));
+        assert!(!piercing(&mut game), "a plain stick does not");
+        // The stick with the component patched on pierces.
+        let mut added = ItemStack::new("minecraft:stick", 1);
+        added.data_mut().set_other(
+            "minecraft:piercing_weapon",
+            Some(Tag::Compound(Default::default())),
+        );
+        hold(&mut game, added);
+        assert!(piercing(&mut game), "a stick with the component pierces");
     }
 
     #[test]

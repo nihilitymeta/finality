@@ -56,7 +56,10 @@ fn hub_answered(uuids: &[u128], answer: Answer) -> (Hub, Vec<Receiver<Out>>) {
     let mut sync = SyncData::empty();
     sync.builtin.registries.insert(
         "minecraft:entity_type".into(),
-        horizon_protocol::registry::Ids::from_names(vec!["minecraft:player".into()]),
+        horizon_protocol::registry::Ids::from_names(vec![
+            "minecraft:player".into(),
+            "minecraft:snowball".into(),
+        ]),
     );
     let sync = std::sync::Arc::new(sync);
     let lan = crate::lan::Lan::start_with(sync.clone(), config).unwrap();
@@ -285,6 +288,39 @@ fn a_nether_area_is_sent_wrapped_in_a_plain_batch() {
         })
         .collect();
     assert_eq!(updates, vec![(NETHER_INDEX, [3, 64, 3])]);
+}
+
+/// A snowball that broke in its first tick, or joined after the tracking pass, is shown to the
+/// clients viewing its level from another as to the players in it: spawn, crumbs, removal.
+#[test]
+fn a_late_joining_entity_is_shown_to_a_viewing_client() {
+    let (mut hub, rx) = hub_with(&[1], 2);
+    hub.set_viewed_areas(1, "test:portal", nether(2)).unwrap();
+    hub.set_dimension(NETHER);
+    let mut world = lit_columns(3);
+    run_level(&mut hub, &mut world);
+    got(&rx[0]);
+    assert!(hub.level_tracked(), "nobody is in it, but it is viewed");
+    hub.note_joined(&[crate::lan::entity::EntityState {
+        id: 50,
+        uuid: 50,
+        kind: "minecraft:snowball".into(),
+        position: [0.5, 64.0, 0.5],
+        ..Default::default()
+    }]);
+    let viewers = hub.entity_event_viewers(50, || None);
+    hub.queued_entity_event(50, 3, viewers.as_ref());
+    run_level(&mut hub, &mut world);
+    let seen: Vec<_> = got(&rx[0])
+        .into_iter()
+        .filter_map(|g| match g {
+            Got::Wrapped { level, id, .. } => Some((level, id)),
+            _ => None,
+        })
+        .filter(|(_, id)| [ids::ADD_ENTITY, ids::ENTITY_EVENT, ids::REMOVE_ENTITIES].contains(id))
+        .collect();
+    let expected = [ids::ADD_ENTITY, ids::ENTITY_EVENT, ids::REMOVE_ENTITIES];
+    assert_eq!(seen, expected.map(|id| (NETHER_INDEX, id)));
 }
 
 /// A vanilla client (no capability answer, so 0 levels) gets no area in another level and
@@ -660,6 +696,18 @@ fn columns_of(got: &[Got], level: i32, kind: i32) -> Vec<(i32, i32)> {
         .collect()
 }
 
+#[track_caller]
+fn travel_to_nether(hub: &mut Hub, world: &mut World, rx: &Receiver<Out>) {
+    run_level(hub, world);
+    assert_eq!(
+        wrapped_columns(&got(rx), ids::LEVEL_CHUNK_WITH_LIGHT).len(),
+        9
+    );
+    in_ctx(world, |ctx| {
+        hub.change_level(0, [8.5, 64.0, 8.5], 0.0, None, false, 0, ctx);
+    });
+}
+
 /// A travel (`change_level`, Respawn keep 3) into the Nether the client views: the Nether's
 /// sent chunks are the player's own and are not sent again; the Overworld's two sent chunks are
 /// a view of level 0, forgotten wrapped once they lingered 52 ticks, then closed. A second
@@ -673,14 +721,7 @@ fn a_travel_into_a_viewed_level_swaps_it_with_the_level_left() {
         .update(0, |g| g.sent_chunks.extend([(0, 0), (1, 0)]));
     hub.set_dimension(NETHER);
     let mut nether_world = lit_columns(1);
-    run_level(&mut hub, &mut nether_world);
-    assert_eq!(
-        wrapped_columns(&got(&rx[0]), ids::LEVEL_CHUNK_WITH_LIGHT).len(),
-        9
-    );
-    in_ctx(&mut nether_world, |ctx| {
-        hub.change_level(0, [8.5, 64.0, 8.5], 0.0, None, false, 0, ctx);
-    });
+    travel_to_nether(&mut hub, &mut nether_world, &rx[0]);
     let g = &hub.guests[0];
     assert_eq!(g.dimension, NETHER);
     let mut own: Vec<_> = g.sent_chunks.iter().copied().collect();
@@ -765,15 +806,7 @@ fn a_revision_1_client_is_not_switched() {
         .update(0, |g| g.sent_chunks.extend([(0, 0), (1, 0)]));
     hub.set_dimension(NETHER);
     let mut nether_world = lit_columns(1);
-    run_level(&mut hub, &mut nether_world);
-    assert_eq!(
-        wrapped_columns(&got(&rx[0]), ids::LEVEL_CHUNK_WITH_LIGHT).len(),
-        9,
-        "a revision-1 client still views levels"
-    );
-    in_ctx(&mut nether_world, |ctx| {
-        hub.change_level(0, [8.5, 64.0, 8.5], 0.0, None, false, 0, ctx);
-    });
+    travel_to_nether(&mut hub, &mut nether_world, &rx[0]);
     let g = &hub.guests[0];
     assert!(g.viewed.views.is_empty(), "no view kept, none taken over");
     assert!(g.sent_chunks.is_empty());
@@ -1136,14 +1169,7 @@ fn a_travel_out_of_a_level_opened_after_login_does_not_swap_an_older_client() {
     hub.set_viewed_areas(1, "test:portal", nether(1)).unwrap();
     hub.set_dimension(NETHER);
     let mut nether_world = lit_columns(1);
-    run_level(&mut hub, &mut nether_world);
-    assert_eq!(
-        wrapped_columns(&got(&rx[0]), ids::LEVEL_CHUNK_WITH_LIGHT).len(),
-        9
-    );
-    in_ctx(&mut nether_world, |ctx| {
-        hub.change_level(0, [8.5, 64.0, 8.5], 0.0, None, false, 0, ctx);
-    });
+    travel_to_nether(&mut hub, &mut nether_world, &rx[0]);
     let g = &hub.guests[0];
     assert_eq!(g.dimension, NETHER);
     assert!(

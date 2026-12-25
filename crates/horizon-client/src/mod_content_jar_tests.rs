@@ -162,6 +162,7 @@ fn jar_data_layers_merge_tags_and_replace_recipes_below_world_datapacks() {
         resources.data().read(recipe).unwrap(),
         later_recipe.as_bytes()
     );
+    assert_eq!(resources.data_changes().owner_of(recipe), Some("beta"));
     assert!(
         resources
             .data()

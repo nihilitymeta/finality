@@ -2,7 +2,7 @@
 
 Optional conveniences built into the client: fullbright, dynamic lights, your own name tag, hiding block-break particles, auto-reconnect,
 Mouse Tweaks-style inventory controls, inventory sorting, a smooth chat and a music page. **Every one is off by default**: a fresh
-install looks and behaves exactly like vanilla 26.3, and turning an extra off
+install looks and behaves exactly like vanilla 26.4.1, and turning an extra off
 again restores vanilla's behaviour completely.
 
 ## Where they live
@@ -16,8 +16,8 @@ again restores vanilla's behaviour completely.
 | Minimap colours, tiles and image (for the Minimap native mod) | `crates/horizon-client-render/src/minimap.rs` |
 | Reconnect policy and backoff | `crates/horizon-client/src/reconnect.rs`, a hook on the engine's connection lifecycle (`horizon_hooks`: `connecting`, `joined`, `left`, `ended`), registered in `game/interface/player_hooks.rs`; the engine shows and runs the attempt it plans (`last_server.rs`, `game/world/world_session.rs`); `game/interface/extras/reconnect.rs` hands it the setting |
 | Game glue (input hooks, per-frame update) | `crates/horizon-client/src/game/interface/extras.rs`; each extra's own glue in a child module, `game/interface/extras/` |
-| Mouse Tweaks-style controls, sort buttons | `crates/horizon-client/src/game/interface/extras/mouse_tweaks.rs`, `game/interface/extras/sorting.rs` |
-| Sort order and its clicks | `crates/horizon-client/src/inv_sort.rs` (pure, unit tested) |
+| Mouse Tweaks-style controls, sort buttons | `extras/mods/inventory/src/tweaks.rs`, `extras/mods/inventory/src/sorting.rs` (the built-in `horizon_inventory` mod) |
+| Sort order and its clicks | `extras/mods/inventory/src/plan.rs` (pure, unit tested) |
 | The music page's rows, and the pools it filters | `options_ui.rs` (`Page::Music`), `crates/horizon-client/src/music.rs` (`track_groups`, `MusicManager::set_off`), `sound_events.rs` (`sound_except`) |
 | The settings page | `options_ui.rs` (`Page::Extras`): **Options → Horizon Settings... → Extras...**; fullbright, dynamic lights and hiding block-break particles are on the graphics screen's Quality page instead (`graphics_ui.rs`, **Options → Video Settings...**) |
 
@@ -77,8 +77,8 @@ in Controls, and adding one would put a non-vanilla mapping into `options.txt`.
   time of day and effects. The brightness slider keeps its normal range.
 - Held off on another's server (#3823): a multiplayer server or another player's LAN world draws the normal
   lightmap and the graphics screen hides the row, while the saved choice stays for the next world. Single
-  player, a LAN host, a splitscreen seat in P1's world and Replay Studio keep it (`fullbright_held`,
-  `game/options.rs`).
+  player, a LAN host, a splitscreen seat in P1's world and a replay keep it (`fullbright_held`,
+  `game/interface/options.rs`).
 - Its own key, `key.fullbright` (Controls, unbound by default, saved in `horizon-extras.txt` as
   `fullbrightKey`), toggles it in play; client mods read and set it through the host's `fullbright` and
   `set_fullbright` (area `client_options`). Both change nothing while it is held off.
@@ -109,9 +109,17 @@ keys and `movedToMods`. A port reads its extra's old keys once through the mod A
 (the keys of each mod id are `MOVED_KEYS` in `crates/horizon-client-render/src/extras.rs`). The Extras page keeps a **Zoom** row: the mod's switch and Settings button when
 it is built in, else a note saying to install it from the Mods page.
 
+**Replay Studio**, the replay editor (the recordings browser, timeline, free camera and camera paths), is the
+official Replay Studio mod (horizon-rust/horizon-mods#3482). The game keeps what it builds on: recording, `.mcpr`
+playback, `/studio record|replay`, and the mod API for both ([recording](modding/src/how-to/client/recording.md),
+[replay playback](modding/src/how-to/client/replay-playback.md)). A camera path the built-in editor saved stays in
+its recording and opens in the mod.
+
 The game still draws the minimap, for the native mod (`native_minimap` in `native_hooks/`, [mods.md](modding/src/how-to/content-mods.md)):
 - a corner map (top right by default), square or round, small/medium/large, zoom 0.5 to 4 blocks per pixel, rotating
   with the player or north up, with the player arrow (vanilla's map decoration sprite);
+- markers from `minimap_markers`: any listening mod pushes world positions, and the engine projects, clips, clamps
+  and draws them over the image and under the arrow and the north letter;
 - vanilla's `MapColor` per block, as map items use, with the map item's height shading and water-depth dithering;
 - underground, in the Nether and under any roof, the floor around the player's height instead of the top block;
 - one cached 16x16 tile per loaded chunk (packed map colour and height), filled nearest first and refreshed when
@@ -329,20 +337,26 @@ of P1: the others follow P1's answer.
 - Rebound click-then-press on the Extras page (Escape unbinds it), and stored in `horizon-extras.txt` beside `lastShaderPack` so the toggled-off state and remembered pack survive restarting.
 - Shared with the Shader Packs screen via `Settings::set_shader_pick`; `HORIZON_SHADER_PACK` overrides the pick and leaves the key a no-op.
 
-### Finer far terrain while zoomed (`lodZoomDetail`, default off)
-- No Extras page entry yet: set `lodZoomDetail:true` in `horizon-extras.txt` with
-  the game closed. While a zoom magnifies far terrain (LOD Distance on), its tiles
+### Finer far terrain while zoomed (`lodZoomDetail`, default on)
+- Exposed as **LOD zoom detail** under **Video → Performance → Distant terrain**
+  (kept with the renderer in `horizon-extras.txt`, not on the Extras page or in
+  the Zoom mod). While a zoom magnifies far terrain (LOD Distance on), its tiles
   are planned finer, at the cost of more tiles while the zoom is held
-  (`lod::ZoomAim`, `fov.rs`). Off until a measurement shows those tiles arrive
-  while the zoom is still held.
+  (`lod::ZoomAim`, `fov.rs`), and released afterward. Set `lodZoomDetail:false`
+  or toggle it off in settings to disable.
 
-### 3D title banner parallax (`titleBannerParallax`, default off)
-- Off — the default — the title screen's 3D `"RUST EDITION"` banner stays at neutral
-  perspective (matching vanilla's static placement and silhouette).
-- On (`titleBannerParallax:true` under Extras → Menus), after a minute idle on the
-  main title screen (`60 s → 240 s`, excluding time spent in sub-screens), the
-  banner smoothly wakes into cursor-following 3D parallax (`±3.2°` yaw, `±2.5°`
-  pitch). Custom resource-pack `edition.png` textures remain untouched.
+### 3D title banner (`titleBannerMode`, default off)
+- `Off` (default) — the title screen's 3D "Rust Edition" banner stays clean
+  carved stone at neutral perspective (matching vanilla's static placement and
+  silhouette).
+- `Tilt` — after a minute idle on the main title screen (`60 s → 240 s`,
+  excluding time spent in sub-screens), the banner smoothly wakes into
+  cursor-following 3D tilt (`±3.2°` yaw, `±2.5°` pitch). Legacy
+  `titleBannerParallax:true` configs map here.
+- `Rust` — after a minute idle on the main title screen (`60 s → 240 s`), the
+  "rust" letters creep with seeded organic rust oxidation while staying level.
+- `Both` — enables idle 3D tilt and rust oxidation together. Custom
+  resource-pack `edition.png` textures remain untouched in all modes.
 
 ## Shared rules
 

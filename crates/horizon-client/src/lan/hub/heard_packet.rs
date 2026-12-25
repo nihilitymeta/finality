@@ -1,11 +1,13 @@
-//! A play packet the mods may veto (`serverbound_packet`): held by the hub, ruled on by the game.
+//! A play packet the mods may veto or rewrite (`serverbound_packet`, `serverbound_packet_body`):
+//! held by the hub, ruled on by the game.
 //!
-//! With a listener ([`Hub::packets_listened`]) the hub does not handle a packet the moment it reads
-//! it from a player's input queue. It keeps the packet and its input credit in one slot, tells the
-//! game ([`HostEvent::PacketHeard`]) and pauses the turn the way a raw payload does, so the player's
-//! later packets stay in order behind it. The game fires the hook with nothing of the hub borrowed
-//! and calls [`Hub::rule_packet`]: the packet goes back to the head of the queue and is handled
-//! without being asked again, or it is dropped with its credit. With no listener nothing is held.
+//! With a listener ([`Hub::packets_listened`], or a packet selected by [`Hub::body_packet_ids`]) the
+//! hub does not handle a packet the moment it reads it from a player's input queue. It keeps the
+//! packet and its input credit in one slot, tells the game ([`HostEvent::PacketHeard`]) and pauses
+//! the turn the way a raw payload does, so the player's later packets stay in order behind it. The
+//! game fires the hooks with nothing of the hub borrowed and calls [`Hub::rule_packet`]: the packet
+//! goes back to the head of the queue and is handled without being asked again, or it is dropped
+//! with its credit. With no listener for it nothing is held.
 
 use super::{HostEvent, Hub, InboxItem};
 use crate::{lan::NetEvent, net::ingress::ReceiveLease};
@@ -15,7 +17,7 @@ type Credit = Option<ReceiveLease<NetEvent>>;
 
 /// The packet the game is ruling on, and whose it is.
 pub(super) struct HeardPacket {
-    conn: u32,
+    pub(super) conn: u32,
     packet: S,
     credit: Credit,
 }
@@ -32,7 +34,8 @@ impl Hub {
         credits: &mut Vec<ReceiveLease<NetEvent>>,
         events: &mut Vec<HostEvent>,
     ) -> Option<(S, Credit)> {
-        if !self.packets_listened || self.heard_pass.take() == Some(conn) {
+        let body_listened = self.body_packet_ids.binary_search(&packet.id()).is_ok();
+        if !(self.packets_listened || body_listened) || self.heard_pass.take() == Some(conn) {
             return Some((packet, credit));
         }
         self.heard = Some(HeardPacket {
@@ -67,15 +70,20 @@ impl Hub {
         let Some(held) = self.heard.take_if(|held| held.conn == conn) else {
             return;
         };
-        let Some(i) = self.guests.iter().position(|g| g.conn == conn) else {
-            return;
-        };
-        if pass {
-            self.guests.update(i, |g| {
-                g.inbox
-                    .push_front(InboxItem::Packet(held.packet, held.credit));
-            });
+        if pass && self.requeue_heard(held) {
             self.heard_pass = Some(conn);
         }
+    }
+
+    /// `held` back at the head of its guest's queue; false when the guest is not here.
+    pub(super) fn requeue_heard(&mut self, held: HeardPacket) -> bool {
+        let Some(i) = self.guests.iter().position(|g| g.conn == held.conn) else {
+            return false;
+        };
+        self.guests.update(i, |g| {
+            g.inbox
+                .push_front(InboxItem::Packet(held.packet, held.credit));
+        });
+        true
     }
 }

@@ -16,6 +16,7 @@ fn dynamic_texture_repeats_without_glint_after_a_region_write() {
             handle: 1,
             size: [2, 1],
             pixels: [255, 0, 0, 255].repeat(2),
+            sampler: mod_api::DynamicTextureSampler::default(),
         },
         DynamicTextureCommand::UpdateRegion {
             handle: 1,
@@ -46,6 +47,69 @@ fn dynamic_texture_repeats_without_glint_after_a_region_write() {
     let (pixels, _) = gpu.draw(&batch, 0.0, 0.0, false);
     assert_eq!(&pixels[..4], &[255, 0, 0, 255]);
     assert_eq!(&pixels[8..12], &[0, 255, 0, 255]);
+}
+
+#[test]
+fn dynamic_texture_sampler_options_filter_and_clamp() {
+    use dynamic_textures::DynamicTextureCommand;
+    use mod_api::{DynamicTextureAddress, DynamicTextureFilter, DynamicTextureSampler};
+    let _gpu = crate::gfx::test_gpu::lock();
+    let Some(mut gpu) = Gpu::new() else {
+        eprintln!("no HUD adapter: skipped");
+        return;
+    };
+    let mut batch = HudBatch::scratch([4, 2]);
+    batch.dynamic_store = Some(Default::default());
+    let commands = [
+        DynamicTextureCommand::Create {
+            handle: 1,
+            size: [2, 1],
+            pixels: vec![255, 0, 0, 255, 0, 255, 0, 255],
+            sampler: DynamicTextureSampler::new(
+                DynamicTextureFilter::Nearest,
+                DynamicTextureAddress::ClampToEdge,
+            ),
+        },
+        DynamicTextureCommand::Create {
+            handle: 2,
+            size: [2, 1],
+            pixels: vec![255, 0, 0, 255, 0, 255, 0, 255],
+            sampler: DynamicTextureSampler::new(
+                DynamicTextureFilter::Linear,
+                DynamicTextureAddress::Repeat,
+            ),
+        },
+    ];
+    let mut uploads = crate::gfx::upload::Uploads::new(&gpu.device);
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    batch.dynamic_store.as_ref().unwrap().lock().unwrap().apply(
+        &gpu.device,
+        &mut uploads,
+        &mut encoder,
+        &commands,
+    );
+    uploads.finish(&encoder);
+    gpu.queue.submit([encoder.finish()]);
+    // u = 2.25 clamps to the last texel (green) instead of repeating to the first (red).
+    quad(&mut batch, Blend::DynamicTexture(1), u32::MAX, 0.0, 2.25);
+    // u = 0.5 is halfway between the two texels, so linear filtering blends red and green.
+    quad(&mut batch, Blend::DynamicTexture(2), u32::MAX, 2.0, 0.5);
+    // u = 0.4 with nearest filtering picks the red texel instead of blending with green. Over the
+    // inner half of the other two, as the target is four pixels wide.
+    quad(&mut batch, Blend::DynamicTexture(1), u32::MAX, 1.0, 0.4);
+    gpu.prepare(&batch);
+    let (pixels, _) = gpu.draw(&batch, 0.0, 0.0, false);
+    assert_eq!(&pixels[..4], &[0, 255, 0, 255], "clamp-to-edge");
+    let filtered = &pixels[12..16];
+    assert!(
+        (100..=155).contains(&filtered[0]) && (100..=155).contains(&filtered[1]),
+        "linear filtering blended {filtered:?}"
+    );
+    assert_eq!(
+        &pixels[4..8],
+        &[255, 0, 0, 255],
+        "nearest filtering keeps the red texel"
+    );
 }
 
 #[test]
@@ -571,7 +635,7 @@ void main() {
     gpu.hud.set_text_shaders(&gpu.device, &atlas.text_shaders);
     assert!(gpu.hud.pack_text.is_some() && gpu.hud.pack_text_grayscale.is_none());
     let mut batch = HudBatch::scratch([4, 2]);
-    for (world, expected) in [(true, [128, 64, 191, 255]), (false, [0, 0, 0, 255])] {
+    for world in [true, false] {
         batch.reset(
             [4, 2],
             GuiScale {
@@ -617,7 +681,16 @@ void main() {
             &color[..4],
             mask[0]
         );
-        assert_eq!(&color[..4], &expected);
+        if world {
+            // UNORM can choose either neighbor of 255 times (0.5, 0.25, 0.75).
+            assert!(
+                matches!(&color[..4], [127..=128, 63..=64, 191..=192, 255]),
+                "text color {:?}",
+                &color[..4]
+            );
+        } else {
+            assert_eq!(&color[..4], &[0, 0, 0, 255]);
+        }
         assert_eq!(mask[0], 255);
     }
 }
@@ -936,9 +1009,16 @@ void main() {
     let points = [[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]];
     let mut stock = HudBatch::scratch([4, 2]);
     stock.quad(points, [[0.875, 0.5]; 4], tint);
-    let (control, _) = gpu.draw(&stock, 0.0, 0.0, true);
-    assert_eq!(&control[0..4], &[8, 94, 20, 255]);
+    let (control, stock_mask) = gpu.draw(&stock, 0.0, 0.0, true);
+    // The stock shader multiplies (60, 120, 250) by (32, 200, 20) / 255.
+    // Only these fractional products can round either way on UNORM output.
+    assert!(
+        matches!(&control[..4], [7..=8, 94..=95, 19..=20, 255]),
+        "stock tint {:?}",
+        &control[..4]
+    );
     assert_eq!(&control[8..12], &[0; 4]);
+    assert_eq!(stock_mask, [255, 255, 0, 0].repeat(2));
 
     let (gui, installed) = Gui::new(
         &gpu.device,

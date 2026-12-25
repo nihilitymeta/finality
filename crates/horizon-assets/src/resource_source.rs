@@ -88,7 +88,7 @@ enum Storage {
 /// A winning resource keeps its source alive; merged resources keep only their
 /// derived bytes. Reading an archive entry remains lazy after pack resolution.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Resource(ResourceStorage);
+pub struct Resource(ResourceStorage, Option<Arc<str>>);
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum ResourceStorage {
     File {
@@ -99,10 +99,22 @@ enum ResourceStorage {
 }
 impl Resource {
     pub fn file(source: ResourceSource, name: String) -> Self {
-        Self(ResourceStorage::File { source, name })
+        Self(ResourceStorage::File { source, name }, None)
+    }
+    /// Names the mod this file belongs to ([`ResourceSource::owner_of`]).
+    pub fn owned_by(mut self, id: Arc<str>) -> Self {
+        self.1 = Some(id);
+        self
     }
     pub fn bytes(bytes: Vec<u8>) -> Self {
-        Self(ResourceStorage::Bytes(bytes.into()))
+        Self(ResourceStorage::Bytes(bytes.into()), None)
+    }
+    pub fn owner(&self) -> Option<&str> {
+        self.1.as_deref()
+    }
+    /// The same file, of the same mod, with other contents.
+    pub fn with_bytes(&self, bytes: Vec<u8>) -> Self {
+        Self(ResourceStorage::Bytes(bytes.into()), self.1.clone())
     }
     pub fn read(&self) -> io::Result<Vec<u8>> {
         match &self.0 {
@@ -690,6 +702,13 @@ impl ResourceSource {
             Storage::Overlaid(stack) => stack.iter().any(|layer| layer.contains(name)),
         }
     }
+    /// The mod an index's file belongs to, when its builder said ([`Resource::owned_by`]).
+    pub fn owner_of(&self, name: &str) -> Option<&str> {
+        match self.0.as_ref() {
+            Storage::Index { files, .. } => files.get(name)?.1.as_deref(),
+            _ => None,
+        }
+    }
     /// Read only when the complete resource fits the limit. Bounds actual bytes
     /// read, including deflate output and folder files changed during the read.
     pub fn read_limited(&self, name: &str, max: u64) -> io::Result<Vec<u8>> {
@@ -778,7 +797,7 @@ impl ResourceSource {
     fn forwards_to(&self, name: &str, base: &ResourceSource) -> bool {
         self.same_generation(base)
             || matches!(self.0.as_ref(), Storage::Index { files, .. }
-                if matches!(files.get(name), Some(Resource(ResourceStorage::File { source, name: inner }))
+                if matches!(files.get(name), Some(Resource(ResourceStorage::File { source, name: inner }, _))
                     if inner == name && source.forwards_to(name, base)))
     }
     fn read_stack_into(&self, name: &str, max: u64, out: &mut Vec<Vec<u8>>) {

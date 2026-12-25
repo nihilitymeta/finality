@@ -1,7 +1,11 @@
 //! `PLAYER_HURT_ENTITY` at every player-caused mob hurt (melee, mace smash,
 //! sweep, spear, thorns) and `ENTITY_HURT_PLAYER` for mob and environmental
 //! player hurts, each exactly where `LivingEntity.hurtServer` fires them.
-use crate::game::{Game, native_machines::tests::server_game};
+use crate::game::{
+    Game,
+    dragon::{Dragon, SPECIAL},
+    native_machines::tests::server_game,
+};
 use horizon_client::{
     advancements::{Advancement, Criterion, Rewards, Tree},
     items::ItemStack,
@@ -28,7 +32,10 @@ fn tree_with(criteria: &[(&str, &str, serde_json::Value)]) -> Tree {
             rewards: Rewards::default(),
         });
         tree.by_id.insert((*id).into(), i);
-        tree.by_trigger.entry((*trigger).into()).or_default().push((i, 0));
+        tree.by_trigger
+            .entry((*trigger).into())
+            .or_default()
+            .push((i, 0));
     }
     tree
 }
@@ -83,7 +90,10 @@ fn player_hurt_entity_fires_for_melee_smash_spear_and_thorns_hurts() {
             !game.adv.progress.has("test:hurt", "hit"),
             "{label}: granted before any hurt"
         );
-        assert!(game.hurt_by_player(0, amount, source), "{label}: hurt refused");
+        assert!(
+            game.hurt_by_player(0, amount, source),
+            "{label}: hurt refused"
+        );
         assert!(
             game.adv.progress.has("test:hurt", "hit"),
             "{label}: player_hurt_entity did not grant"
@@ -222,8 +232,15 @@ fn an_immune_sulfur_cube_spear_hit_fires_no_player_hurt_entity() {
         "minecraft:player_hurt_entity",
         serde_json::json!({"damage": {"dealt": 4.0}}),
     )]);
-    mob(&mut game, 42, "minecraft:sulfur_cube", Vec3::new(1.5, 64.0, 0.5));
-    game.mobs[0].extra.set_body(Some("minecraft:magma_block".into()));
+    mob(
+        &mut game,
+        42,
+        "minecraft:sulfur_cube",
+        Vec3::new(1.5, 64.0, 0.5),
+    );
+    game.mobs[0]
+        .extra
+        .set_body(Some("minecraft:magma_block".into()));
     assert!(
         game.hurt_by_player(0, 4.0, Damage::spear(at)),
         "the cube shrugs the hit off, reporting success"
@@ -238,8 +255,16 @@ fn an_immune_sulfur_cube_spear_hit_fires_no_player_hurt_entity() {
         "minecraft:player_hurt_entity",
         serde_json::json!({"damage": {"dealt": 4.0}}),
     )]);
-    mob(&mut game, 42, "minecraft:sulfur_cube", Vec3::new(1.5, 64.0, 0.5));
-    assert!(game.hurt_by_player(0, 4.0, Damage::spear(at)), "spear hurt refused");
+    mob(
+        &mut game,
+        42,
+        "minecraft:sulfur_cube",
+        Vec3::new(1.5, 64.0, 0.5),
+    );
+    assert!(
+        game.hurt_by_player(0, 4.0, Damage::spear(at)),
+        "spear hurt refused"
+    );
     assert!(
         game.adv.progress.has("test:cube", "hit"),
         "spear hit on a block-less cube fired no player_hurt_entity"
@@ -330,7 +355,12 @@ fn entity_hurt_player_takes_the_stashed_view_after_difficulty_scaling() {
         ),
     ]);
     game.world.health_rules.difficulty = horizon_world::food::Difficulty::Hard;
-    mob(&mut game, 42, "minecraft:skeleton", Vec3::new(2.5, 64.0, 0.5));
+    mob(
+        &mut game,
+        42,
+        "minecraft:skeleton",
+        Vec3::new(2.5, 64.0, 0.5),
+    );
     assert!(game.hurt_player_from(
         4.0,
         Some([2.5, 64.0, 0.5]),
@@ -370,7 +400,12 @@ fn entity_hurt_player_fallback_view_is_indirect_for_indirect_magic() {
             serde_json::json!({"damage": {"type": {"is_direct": true}}}),
         ),
     ]);
-    mob(&mut game, 42, "minecraft:skeleton", Vec3::new(2.5, 64.0, 0.5));
+    mob(
+        &mut game,
+        42,
+        "minecraft:skeleton",
+        Vec3::new(2.5, 64.0, 0.5),
+    );
     game.note_attacker("minecraft:indirect_magic", 42);
     game.hurt_player_by("minecraft:indirect_magic", 3.0);
     let events = std::mem::take(&mut game.player.as_mut().unwrap().events);
@@ -383,4 +418,50 @@ fn entity_hurt_player_fallback_view_is_indirect_for_indirect_magic() {
         !game.adv.progress.has("test:direct", "hit"),
         "indirect_magic fallback hurt granted an is_direct: true criterion"
     );
+}
+
+/// A hit on the dragon fires with the damage of the part it met
+/// (`EnderDragon.hurt`): whole on the head, a quarter plus one on the body. So a
+/// smash of 100 on the head earns `adventure/overoverkill`. A hit the damage
+/// cooldown absorbs returns before the trigger.
+#[test]
+#[ignore = "daily"]
+fn a_hit_on_the_dragon_fires_player_hurt_entity_with_the_parts_damage() {
+    let smash = |dealt: serde_json::Value| {
+        serde_json::json!({"damage": {
+            "dealt": dealt,
+            "type": {"tags": [{"expected": true, "id": "#minecraft:mace_smash"}]},
+        }})
+    };
+    let hurt = "minecraft:player_hurt_entity";
+    // The player's 1 and a 100 block smash: 3 * 4 + 5 * 2 + 92 = 114.
+    for (part, dealt, overkill) in [(0, 115.0, true), (2, 115.0 / 4.0 + 1.0, false)] {
+        let mut game = game_with(&[
+            (
+                "test:overkill",
+                hurt,
+                smash(serde_json::json!({"min": 100.0})),
+            ),
+            ("test:dealt", hurt, smash(serde_json::json!(dealt))),
+            (
+                "test:absorbed",
+                hurt,
+                serde_json::json!({"damage": {"dealt": {"max": 2.0}}}),
+            ),
+        ]);
+        let mut dragon = Dragon::new(Vec3::new(0.5, 64.0, 8.5), 0.0, 0);
+        dragon.id = 225_300;
+        game.dragon.replace(dragon);
+        game.creative = false;
+        game.inventory[game.selected] = Some(ItemStack::new("minecraft:mace", 1));
+        for fall in [100.0, 0.0] {
+            game.attack_ticks = 100;
+            game.player.as_mut().unwrap().fall_distance = fall;
+            assert!(game.strike_dragon(SPECIAL + part));
+        }
+        let has = |id| game.adv.progress.has(id, "hit");
+        assert!(has("test:dealt"), "part {part}");
+        assert_eq!(has("test:overkill"), overkill, "part {part}");
+        assert!(!has("test:absorbed"), "part {part}");
+    }
 }

@@ -66,6 +66,8 @@ fn powder_snow_walk(boots: &str) -> Vec<f64> {
                 ..Default::default()
             };
             config.prediction.enabled = true;
+            // Wall clock since the tick began, and no tick begins here.
+            config.budget.max_tick_budget_us = 0;
             assert_eq!(config.prediction.tolerance, 0.03);
             game.lan.as_mut().unwrap().hub.set_anticheat(config);
             let root =

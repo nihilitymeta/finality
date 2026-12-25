@@ -86,9 +86,10 @@ impl Game<'_> {
         p.health.totem_used = false;
         let supplied = p.health.totem_item.take();
         let _ = p.set_health(1.0, false);
-        let body = Body {
+        let mut body = Body {
             bounds: player_tracking_body(p),
             protector: None,
+            hand: 2,
         };
         let protector = if let Some(protector) = supplied {
             // The hook that supplied a non-hand stack owns consuming its slot.
@@ -99,6 +100,7 @@ impl Game<'_> {
             // the use is counted and the activation animation shown with, taken
             // before the use takes one off the stack.
             let main = self.held().is_some_and(|s| self.has_death_protection(s));
+            body.hand = if main { 0 } else { 1 };
             let cell = if main {
                 &mut self.inventory[self.selected]
             } else {
@@ -165,6 +167,7 @@ impl Game<'_> {
                 Body {
                     bounds,
                     protector: None,
+                    hand: 2,
                 },
             );
         }
@@ -197,8 +200,11 @@ impl Game<'_> {
             // half hands over the stack it used up; only an event from a
             // remote server, whose item is still in the hand, looks one up.
             let totem = body.protector.unwrap_or_else(|| self.find_totem());
-            self.item_activation
-                .activate(totem, self.particles.random());
+            // Client-only: a mod may show another item, or skip the animation.
+            if let Some(totem) = self.ask_item_activation(totem) {
+                self.item_activation
+                    .activate(totem, self.particles.random());
+            }
         }
     }
     /// `Entity.getSoundSource` of the totem's holder: PLAYERS for this
@@ -578,6 +584,8 @@ mod death_protection_tests {
 pub(super) struct Body {
     pub bounds: TrackingBody,
     pub(super) protector: Option<ItemStack>,
+    /// `0 = mainhand`, `1 = offhand`, `2 = other/mod-supplied`.
+    pub(super) hand: u8,
 }
 
 #[cfg(test)]

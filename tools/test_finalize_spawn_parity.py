@@ -35,7 +35,7 @@ REASONS = ['NATURAL', 'CHUNK_GENERATION', 'SPAWNER', 'STRUCTURE', 'BREEDING', 'M
            'CONVERSION', 'REINFORCEMENT', 'TRIGGERED', 'BUCKET', 'SPAWN_ITEM_USE', 'COMMAND', 'DISPENSER', 'PATROL',
            'TRIAL_SPAWNER', 'LOAD', 'DIMENSION_TRAVEL']
 # Mobs whose finalizeSpawn draws, by how often the corpus picks them.
-GEARED = ['zombie', 'husk', 'drowned', 'zombie_villager', 'zombified_piglin', 'skeleton', 'stray', 'bogged', 'parched',
+GEARED = ['zombie', 'husk', 'drowned', 'zombie_villager', 'zombified_piglin', 'frostbite', 'skeleton', 'stray', 'bogged', 'parched',
           'wither_skeleton', 'pillager', 'vindicator', 'piglin', 'piglin_brute', 'vex', 'fox', 'spider', 'illusioner',
           'evoker', 'ravager', 'witch']
 OTHERS = ['pig', 'cow', 'mooshroom', 'sheep', 'chicken', 'rabbit', 'horse', 'donkey', 'mule', 'llama', 'trader_llama',

@@ -256,6 +256,8 @@ impl Game<'_> {
         event: WindowEvent,
         origin: input_trace::InputOrigin,
     ) {
+        // A pointer a mod's screen moved (`set_pointer`) moves before this event is heard.
+        self.apply_pointer_request(event_loop);
         let input = matches!(
             event,
             WindowEvent::KeyboardInput { .. }
@@ -457,6 +459,8 @@ impl Game<'_> {
     /// winit's `about_to_wait`: what happens between frames (stop requests, the closing
     /// save, world entry, the control socket, pads), then the next frame.
     pub(super) fn idle(&mut self, event_loop: &dyn EventLoopCtl) {
+        // A pointer a mod's screen moved (`set_pointer`) moves before the next frame.
+        self.apply_pointer_request(event_loop);
         // This frame's draw has not answered yet; pacing falls back to asking (see
         // `frame_limit_answer`) only for a frame that never draws.
         self.framerate_limit_answer = None;
@@ -620,8 +624,9 @@ impl ApplicationHandler for Game<'_> {
         let fullscreen = self.settings.fullscreen || self.options.fullscreen;
         let size = self.options.window_size.map(f64::from);
         self.fullscreen = horizon_client::window::FullscreenState::new(fullscreen);
-        let attributes =
-            horizon_client::window::with_icon(Window::default_attributes().with_title("Horizon"));
+        let attributes = horizon_client::window::with_icon(
+            Window::default_attributes().with_title(native_window_icon::window_title()),
+        );
         // Wayland names the window by its app id, which the horizon.desktop entry matches.
         #[cfg(target_os = "linux")]
         let attributes = winit::platform::wayland::WindowAttributesExtWayland::with_name(
@@ -755,7 +760,7 @@ impl ApplicationHandler for Game<'_> {
                 return;
             }
             // A replay's first-person view belongs to the recording, not to the mouse.
-            if self.replay.playing() && !self.studio.flying() {
+            if self.replay.playing() {
                 return;
             }
             if x != 0.0 || y != 0.0 {

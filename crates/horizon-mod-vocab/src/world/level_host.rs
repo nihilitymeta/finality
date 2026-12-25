@@ -35,9 +35,21 @@ pub trait LevelHost {
     ) -> Option<bool> {
         None
     }
+    /// `BlockState.isSolidRender(level, pos)` of the block at `pos`: an opaque full cube that
+    /// hides the faces beside it (stone yes; glass, leaves, ice and slabs no). Differs from a
+    /// full face ([`face_sturdy`](Self::face_sturdy)): glass has one but is not solid-render.
+    /// None when the level cannot answer (unloaded, or a level view without block facts).
+    fn is_solid_render(&self, _pos: [i32; 3]) -> Option<bool> {
+        None
+    }
     /// Read a block entity's saved data without identity metadata from this level.
     /// Stale generations and handles from another level or world return None.
     fn block_entity_data(&self, _entity: crate::BlockEntityRef) -> Option<crate::Compound> {
+        None
+    }
+    /// Read the block entity at `pos` as saved data without identity metadata.
+    /// None when no block entity is there, the position is unloaded, or this view cannot read one.
+    fn block_entity_data_at(&self, _pos: [i32; 3]) -> Option<crate::Compound> {
         None
     }
 
@@ -148,8 +160,11 @@ pub trait LevelHost {
     /// without constructing a handler, inspecting slots, opening loot, or loading chunks.
     /// `None` for `side` is an unsided query, not a search through faces.
     /// Returns `Some(true)` when a provider offers an item handler, `Some(false)` when the
-    /// position is resident with no provider, and `None` when the view cannot resolve the
+    /// position is resident and none does, and `None` when the view cannot resolve the
     /// position (unloaded chunk, outside world bounds, or unavailable residency context).
+    /// A mod's provider counts only if it was registered with `block_capability_offer` or
+    /// `block_entity_capability_offer`. One registered without `_offer` needs the server host,
+    /// so this doesn't ask it: `Some(false)` can be a block whose items `LevelRef::capability` finds.
     fn has_item_capability(&self, _pos: [i32; 3], _side: Option<Direction>) -> Option<bool> {
         None
     }

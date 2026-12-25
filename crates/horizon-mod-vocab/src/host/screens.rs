@@ -205,6 +205,17 @@ pub trait ScreensClientHost {
     #[access(WorldOnly)]
     fn open_inventory(&mut self) -> bool;
     /// Side: client.
+    /// Opens the pause menu over any screen (`setScreen(new PauseScreen(true))`;
+    /// Escape opens it only over the game): the pointer is freed, and in
+    /// single-player the world pauses. Replaces any other screen, including a
+    /// mod's own, and closes a container and a sign or book editor as Escape
+    /// does, the server told. `screen_opening` hears the change as it does Escape.
+    /// True when the pause menu is open after the call; false with no local
+    /// player, on the death screen and the credits, or when `screen_opening`
+    /// kept the current screen.
+    #[access(WorldOnly)]
+    fn open_pause_screen(&mut self) -> bool;
+    /// Side: client.
     /// The sign the sign editor is on, its block position and side; None when
     /// no sign editor is open or outside a world.
     #[access(ClientSetup)]
@@ -268,7 +279,9 @@ pub trait ScreensClientHost {
     /// The identity of the stock screen a mod's own screen replaced, or the
     /// container screen a mod's own screen covers: the screen that was up when
     /// `screen_opening` answered `ModScreen` or `mod_screen_open_over_menu`
-    /// opened over a server menu. `None` while a mod screen opened over the
+    /// opened over a server menu. It also reports the covered title mode's
+    /// id (`title`, `world_select`, ...) while a mod screen covers the title.
+    /// `None` while a mod screen opened over the
     /// world is up, and once the mod screen closes, another screen replaces it,
     /// the covered server menu closes, or the player disconnects. The `menu`
     /// field tracks the live menu type where it can be derived.

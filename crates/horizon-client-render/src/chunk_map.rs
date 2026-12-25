@@ -333,6 +333,18 @@ impl ChunkMap {
         self.mutate_chunk_with(key, true, f)
     }
 
+    /// [`Self::mutate_chunk`] for a change of how a column is stored, never of what it holds
+    /// (`terrain_tiers`' packing and unpacking): the consumers that keep what they read
+    /// (`touched_since`) are not told, as nothing they read changed.
+    #[inline]
+    pub fn mutate_storage<R>(
+        &mut self,
+        key: Key,
+        f: impl FnOnce(&mut Arc<Chunk>) -> R,
+    ) -> Option<R> {
+        self.mutate_chunk_with(key, false, f)
+    }
+
     #[inline]
     fn mutate_chunk_with<R>(
         &mut self,
@@ -687,6 +699,29 @@ impl ChunkMap {
             self.min_valid_revision = self.revision;
         }
     }
+    /// Shrinks backing storage of resident membership tables after a large
+    /// view-distance shrink settles, leaving `grid` untouched so `grid_mask` /
+    /// `grid_missing` invariants stay intact (#19332).
+    pub fn shrink_to_fit(&mut self) {
+        if self.columns.capacity() > self.columns.len().saturating_mul(2).max(256) {
+            self.columns.shrink_to_fit();
+        }
+        if self.near.capacity() > self.near.len().saturating_mul(2).max(256) {
+            self.near.shrink_to_fit();
+        }
+        if self.fresh.capacity() > self.fresh.len().saturating_mul(2).max(256) {
+            self.fresh.shrink_to_fit();
+        }
+        if self.transferred.capacity() > self.transferred.len().saturating_mul(2).max(256) {
+            self.transferred.shrink_to_fit();
+        }
+        if self.recent_deltas.capacity() > self.recent_deltas.len().saturating_mul(2).max(256) {
+            self.recent_deltas.shrink_to_fit();
+        }
+        if self.touched.capacity() > self.touched.len().saturating_mul(2).max(256) {
+            self.touched.shrink_to_fit();
+        }
+    }
     /// Whether the column at `key` and its eight neighbours are all resident. With an alias the
     /// count can't tell: two resident columns can name the same neighbour, so each of the nine
     /// is looked up at the column it names.
@@ -831,7 +866,7 @@ impl ChunkMap {
             // Every returned column, not only the ones touched while lent: `lend` logged none, so a consumer
             // that fell back to a full re-read during the lend rebuilt without them and would never read an
             // untouched one again.
-            for key in lent.columns.keys().copied().collect::<Vec<_>>() {
+            for &key in lent.columns.keys() {
                 self.touch(key);
             }
         }
@@ -1464,28 +1499,19 @@ pub(crate) mod tests {
 
     #[test]
     fn surrounded_counts_each_neighbour_once_under_an_alias() {
-        /// Only chunk 100 0 is an alias, of 0 0.
-        #[derive(Debug)]
-        struct One;
-        impl horizon_core::chunk_alias::ChunkAlias for One {
-            fn stored(&self, cx: i32, cz: i32) -> [i32; 2] {
-                if (cx, cz) == (100, 0) {
-                    [0, 0]
-                } else {
-                    [cx, cz]
-                }
-            }
-        }
+        // X repeats every 100 chunks: 0 0's west neighbour is stored at 99 0.
         let mut map = ChunkMap::default();
-        map.set_alias(LevelAlias::new(Some(Arc::new(One))));
+        map.set_alias(LevelAlias::new(Some(Arc::new(
+            horizon_core::chunk_alias::RepeatX(100),
+        ))));
         for z in -1..=1 {
-            for x in -1..=1 {
+            for x in [99, 0, 1] {
                 map.insert((x, z), Arc::new(Chunk::empty(x, z)));
             }
         }
         assert!(map.surrounded((0, 0)));
-        // 99 0 neighbours 100 0, which names 0 0: still the same nine columns around 0 0.
-        map.insert((99, 0), Arc::new(Chunk::empty(99, 0)));
+        // 98 0 neighbours 99 0 too: still the same nine columns around 0 0.
+        map.insert((98, 0), Arc::new(Chunk::empty(98, 0)));
         assert!(map.surrounded((0, 0)));
         // One real neighbour gone: no longer surrounded, whatever else names 0 0.
         map.remove(&(1, 0));
@@ -1921,14 +1947,7 @@ pub(crate) mod tests {
         assert_grid_invariants(&map);
     }
 
-    /// A stand-in alias: X repeats every `.0` chunks.
-    #[derive(Debug)]
-    pub(crate) struct RepeatX(pub(crate) i32);
-    impl horizon_core::chunk_alias::ChunkAlias for RepeatX {
-        fn stored(&self, cx: i32, cz: i32) -> [i32; 2] {
-            [cx.rem_euclid(self.0), cz]
-        }
-    }
+    use horizon_core::chunk_alias::RepeatX;
     pub(crate) fn repeat_x(chunks: i32) -> LevelAlias {
         LevelAlias::new(Some(Arc::new(RepeatX(chunks))))
     }
@@ -1959,5 +1978,51 @@ pub(crate) mod tests {
         assert!(map.remove(&(-8, 0)).is_some());
         assert!(!map.contains_key(&(0, 0)) && !map.surrounded((1, 0)) && !map.surrounded((7, 0)));
         assert_grid_invariants(&map);
+    }
+
+    #[test]
+    fn shrink_to_fit_shrinks_columns_and_near_while_keeping_grid_complete() {
+        let mut map = ChunkMap::default();
+        for cz in -32..=32 {
+            for cx in -32..=32 {
+                let mut c = Chunk::empty(cx, cz);
+                c.set(0, 64, 0, ((cx + 100) * 1000 + (cz + 100)) as u32);
+                map.insert((cx, cz), Arc::new(c));
+            }
+        }
+        assert!(map.grid_complete());
+        let cols_cap_peak = map.columns.capacity();
+        let near_cap_peak = map.near.capacity();
+
+        for cz in -32i32..=32 {
+            for cx in -32i32..=32 {
+                if cx.abs() > 4 || cz.abs() > 4 {
+                    map.remove(&(cx, cz));
+                }
+            }
+        }
+        assert_eq!(map.len(), 81);
+        assert!(map.grid_complete());
+
+        map.shrink_to_fit();
+
+        assert!(map.columns.capacity() < cols_cap_peak);
+        assert!(map.near.capacity() < near_cap_peak);
+        assert!(map.grid_complete());
+        assert_grid_invariants(&map);
+        assert!(map.surrounded((0, 0)));
+        assert!(!map.surrounded((4, 4)));
+        for cz in -5i32..=5 {
+            for cx in -5i32..=5 {
+                let kept = cx.abs() <= 4 && cz.abs() <= 4;
+                assert_eq!(map.contains_key(&(cx, cz)), kept);
+                if kept {
+                    assert_eq!(
+                        map.get_chunk(cx, cz).unwrap().get(0, 64, 0),
+                        ((cx + 100) * 1000 + (cz + 100)) as u32
+                    );
+                }
+            }
+        }
     }
 }

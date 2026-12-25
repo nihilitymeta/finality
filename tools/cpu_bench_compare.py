@@ -38,9 +38,7 @@ unless --stop-on-error).  Results land in <out-dir>/summary.json.
 
 import argparse
 import base64
-import hashlib
 import json
-import math
 import re
 import statistics
 import subprocess
@@ -444,6 +442,23 @@ def _find_json(text: str):
     return None
 
 
+def _json_value(candidates, key):
+    """Find the requested path in the first JSON source that has a value there (null is none)."""
+    for candidate in candidates:
+        if not candidate:
+            continue
+        data = _find_json(candidate)
+        if data is None:
+            continue
+        try:
+            value = _walk(data, key)
+        except (KeyError, IndexError, TypeError, ValueError):
+            continue
+        if value is not None:
+            return value
+    raise KeyError(key)
+
+
 def extract_value(run_dir: Path, stem: str, cfg: dict, what: str):
     """Extract metric (or checksum) for one run stem per cfg.
 
@@ -456,13 +471,12 @@ def extract_value(run_dir: Path, stem: str, cfg: dict, what: str):
     if jf.is_file():
         json_text = jf.read_text(errors="replace")
     if what == "metric":
-        if cfg.get("metric_json_key"):
-            for cand in (json_text, text):
-                if cand:
-                    data = _find_json(cand)
-                    if data is not None:
-                        return float(_walk(data, cfg["metric_json_key"]))
-            raise ValueError(f"{stem}: metric key {cfg['metric_json_key']!r} not found")
+        key = cfg.get("metric_json_key")
+        if key:
+            try:
+                return float(_json_value((json_text, text), key))
+            except KeyError:
+                raise ValueError(f"{stem}: metric key {key!r} not found") from None
         if cfg.get("metric_regex"):
             m = re.search(cfg["metric_regex"], text)
             if not m:
@@ -479,11 +493,10 @@ def extract_value(run_dir: Path, stem: str, cfg: dict, what: str):
         if not key and not regex:
             return None
         if key:
-            for cand in (json_text, text):
-                if cand:
-                    data = _find_json(cand)
-                    if data is not None:
-                        return str(_walk(data, key))
+            try:
+                return str(_json_value((json_text, text), key))
+            except KeyError:
+                pass
         if regex:
             m = re.search(regex, text)
             return m.group("value") if m else None
@@ -502,11 +515,11 @@ def analyze(results_dir: Path, cfg: dict) -> dict:
         m = RUN_RE.match(path.name)
         if not m:
             continue
-        pair, side = int(m.group(1)), m.group(2)
+        pair, side, repeat = int(m.group(1)), m.group(2), int(m.group(3))
         stem = path.name[: -len(".out")]
         exit_file = runs_dir / f"{stem}.exit"
         rc = int(exit_file.read_text().strip()) if exit_file.is_file() else None
-        entry = {"stem": stem, "exit": rc}
+        entry = {"stem": stem, "repeat": repeat, "exit": rc}
         # Failed executions are invalid evidence, never faster samples:
         # their metric/checksum are not accepted at all.
         if rc != 0:
@@ -541,6 +554,7 @@ def analyze(results_dir: Path, cfg: dict) -> dict:
             vals = [e["metric"] for e in entries if "metric" in e]
             row[side] = vals
             row[f"{side}_valid"] = len(entries)
+            row[f"{side}_valid_repeats"] = sorted(e["repeat"] for e in entries)
             (base_vals if side == "base" else branch_vals).extend(vals)
             valid_runs += len(entries)
             for e in entries:
@@ -564,11 +578,13 @@ def analyze(results_dir: Path, cfg: dict) -> dict:
 
     spread = max(spread_pct(base_vals), spread_pct(branch_vals))
     expected_pairs = int(cfg.get("pairs") or len(pairs_out))
-    # Complete evidence: every requested pair, both repetitions per side valid.
-    complete = len(pairs_out) == expected_pairs and all(
-        r.get("base_valid") == 2 and r.get("branch_valid") == 2
+    # Offline analysis accepts smoke runs, but a win needs at least four pairs
+    # and every requested pair number (1..n), covering both ABBA and BAAB orders.
+    # Each side must have its two actual repetitions, not just two valid files.
+    complete = expected_pairs >= 4 and len(pairs_out) == expected_pairs and all(
+        r["pair"] == number and r["base_valid_repeats"] == [1, 2] and r["branch_valid_repeats"] == [1, 2]
         and r.get("delta_pct") is not None
-        for r in pairs_out
+        for number, r in enumerate(pairs_out, 1)
     )
     pair_deltas = [r["delta_pct"] for r in pairs_out if r.get("delta_pct") is not None]
     every_better = bool(pair_deltas) and len(pair_deltas) == len(pairs_out) and all(d < 0 for d in pair_deltas)
@@ -600,7 +616,8 @@ def analyze(results_dir: Path, cfg: dict) -> dict:
     elif verdict.startswith("INCONCLUSIVE (incomplete"):
         evidence = (
             "incomplete evidence: failed/missing runs excluded, WIN requires "
-            "every requested pair with both repetitions per side"
+            "at least four pairs, every requested pair number (1..n) "
+            "with exactly repetitions 1 and 2 valid per side"
         )
     elif verdict == "INCONCLUSIVE (checksum oracle mismatch)":
         evidence = "checksum oracle readings differ across valid runs; a faster run that changes output is not a win"
@@ -656,9 +673,11 @@ def print_table(summary: dict) -> None:
     print("\npair  order      base mean      branch mean    delta %")
     for row in summary["pairs"]:
         order = "ABBA" if row["pair"] % 2 == 1 else "BAAB"
+        delta = row.get("delta_pct", float("nan"))
+        delta_text = "n/a" if delta is None else f"{delta:.3f}"
         print(
             f"{row['pair']:>4}  {order}  {row.get('base_mean', float('nan')):>12.6g} "
-            f"{row.get('branch_mean', float('nan')):>14.6g}  {row.get('delta_pct', float('nan')):>8.3f}"
+            f"{row.get('branch_mean', float('nan')):>14.6g}  {delta_text:>8}"
         )
 
 

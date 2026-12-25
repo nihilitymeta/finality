@@ -1,5 +1,6 @@
 """Unit tests for tools/state_digest_compare.py."""
 import io
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -26,9 +27,10 @@ def _digest_line(
     counters='10/10',
     scheduled='0/0:0000000000000007',
     run='1',
+    dim='minecraft:overworld',
 ):
     return (
-        f'tick={tick} dim=minecraft:overworld run={run} '
+        f'tick={tick} dim={dim} run={run} '
         f'entities={entities} randoms={randoms} block_entities={block_entities} '
         f'players={players} seats={seats} retained={retained} '
         f'level_random={level_random} counters={counters} scheduled={scheduled}\n'
@@ -144,6 +146,90 @@ class StateDigestCompareTests(unittest.TestCase):
         self.assertNotIn('(only in A)', out)
         self.assertNotIn('(only in B)', out)
         self.assertNotIn('p guest:0001', out)
+
+    def test_one_sided_detail_names_the_component_when_the_other_group_is_empty(self):
+        empty = _digest_line(1, seats='0:0000000000000001')
+        occupied = _digest_line(1, seats='1:0000000000000002') + '  s player_seat:guest:0001 vehicle=20 order=1\n'
+        for side, left, right in (('A', occupied, empty), ('B', empty, occupied)):
+            with self.subTest(side=side):
+                pa, pb = self._write_pair(left, right)
+                result = subprocess.run(
+                    [sys.executable, TOOLS_DIR / 'state_digest_compare.py', pa, pb],
+                    capture_output=True, encoding='utf-8', timeout=15,
+                )
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(f'first differing component: s player_seat:guest:0001 (only in {side})', result.stdout)
+
+
+class PlayerDigestCompareCliTests(unittest.TestCase):
+    def compare_runs(self, left, right):
+        players = "Alice0 Pos [16.5d, 70.0d, 9.5d]\nAlice0 Health 20.0f\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, digest in (("left", left), ("right", right)):
+                run = root / name
+                run.mkdir()
+                (run / "digest.txt").write_text(digest, encoding="utf-8")
+                (run / "players.txt").write_text(players, encoding="utf-8")
+            return subprocess.run(
+                [sys.executable, TOOLS_DIR / "state_digest_players.py", "--compare", root / "left", root / "right"],
+                cwd=root, capture_output=True, encoding="utf-8", timeout=15,
+            )
+
+    def test_compares_nested_dimension_ids_without_using_them_as_paths(self):
+        overworld = _digest_line(30)
+        nested = _digest_line(30, dim='pack:nested/level')
+        different = _digest_line(30, dim='pack:nested/level', entities='2:000000000000beef')
+        # Both dimensions have evidence, and a difference in the second must
+        # not be hidden by the first's identical verdict or a filename error.
+        for right, status, verdict in ((nested, 0, 'IDENTICAL'), (different, 1, 'DIFFERENT'),
+                                       (nested, 0, 'IDENTICAL')):
+            with self.subTest(status=status):
+                result = self.compare_runs(overworld + nested, overworld + right)
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                self.assertEqual(result.stderr, '')
+                self.assertIn('== minecraft:overworld', result.stdout)
+                self.assertIn('== pack:nested/level', result.stdout)
+                nested_result = result.stdout.split('== pack:nested/level\n', 1)[1]
+                self.assertIn(verdict, nested_result.splitlines())
+                if status:
+                    self.assertIn('earliest differing group: entities', nested_result)
+
+    def test_nested_dimension_one_sided_and_frozen_controls(self):
+        overworld = _digest_line(30)
+        frozen = _digest_line(30, dim='pack:nested/frozen', run='0')
+        stepped = _digest_line(30, dim='pack:nested/level')
+        for left, right, status, message in (
+            (overworld + frozen, overworld + frozen, 0, 'no stepped tick digested in this level'),
+            (overworld + stepped, overworld, 1, 'only in one run'),
+            (overworld, overworld + stepped, 1, 'only in one run'),
+        ):
+            with self.subTest(status=status, message=message):
+                result = self.compare_runs(left, right)
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                self.assertEqual(result.stderr, '')
+                self.assertIn(message, result.stdout)
+                self.assertIn('IDENTICAL', result.stdout.splitlines())  # overworld evidence survives
+                self.assertIn('== pack:nested/', result.stdout)
+
+    def test_requires_at_least_one_stepped_level_comparison(self):
+        for digest in ("", _digest_line(30, run="0")):
+            with self.subTest(digest=digest):
+                result = self.compare_runs(digest, digest)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("no stepped ticks were compared", result.stdout)
+
+    def test_compares_stepped_levels_alongside_frozen_ones(self):
+        frozen = _digest_line(31, run="0", dim="minecraft:the_nether")
+        stepped = _digest_line(31)
+        different = _digest_line(31, entities="2:000000000000beef")
+        for right, status, verdict in ((stepped, 0, "IDENTICAL"), (different, 1, "DIFFERENT")):
+            with self.subTest(status=status):
+                result = self.compare_runs(frozen + stepped, frozen + right)
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                self.assertIn("== minecraft:the_nether\nno stepped tick digested in this level", result.stdout)
+                self.assertIn(verdict, result.stdout.splitlines())
+                self.assertNotIn("no stepped ticks were compared", result.stdout)
 
 
 if __name__ == '__main__':

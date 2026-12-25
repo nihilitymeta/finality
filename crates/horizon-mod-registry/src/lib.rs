@@ -9,6 +9,7 @@ mod archive;
 pub mod github;
 pub mod page;
 pub mod ratings;
+mod signed_index;
 
 use axum::{
     Extension, Json, Router,
@@ -35,7 +36,7 @@ use serde_json::json;
 use sha2::Sha256;
 use std::{
     collections::{HashMap, VecDeque},
-    net::SocketAddr,
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -143,6 +144,34 @@ impl Config {
     }
 }
 
+/// The address to listen on, from `HOST` and `PORT` as `get` gives them (`main.rs` gives the environment,
+/// the tests a table). Unset or empty, `HOST` is `0.0.0.0` and `PORT` is 8080; a value that does not parse
+/// is an error naming it, not the default kept without a word: `HOST=localhost` would listen on every
+/// interface, where a client that reaches the port directly writes the header that
+/// `REGISTRY_TRUST_PROXY` counts.
+pub fn listen_address(get: impl Fn(&str) -> Option<String>) -> Result<SocketAddr, String> {
+    fn var<T: std::str::FromStr>(
+        text: Option<String>,
+        name: &str,
+        expected: &str,
+    ) -> Result<Option<T>, String> {
+        let text = text.unwrap_or_default();
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(None);
+        }
+        text.parse()
+            .map(Some)
+            .map_err(|_| format!("{name} is {text:?}: use {expected}"))
+    }
+    let host = var(get("HOST"), "HOST", "an IP address, such as 127.0.0.1")?;
+    let port = var(get("PORT"), "PORT", "a port from 0 to 65535")?;
+    Ok(SocketAddr::new(
+        host.unwrap_or(IpAddr::from([0, 0, 0, 0])),
+        port.unwrap_or(8080),
+    ))
+}
+
 #[derive(Clone)]
 pub struct App(Arc<Inner>);
 
@@ -164,6 +193,7 @@ struct Inner {
     ratings: Mutex<Ratings>,
     /// `GET /api/mods/ratings`' body, and when it was made.
     totals: Mutex<Option<(Instant, String)>>,
+    signed_index: signed_index::Cache,
 }
 
 impl App {
@@ -171,6 +201,7 @@ impl App {
     pub fn new(config: Config) -> Result<App, String> {
         let ratings = Ratings::open(&config.database)
             .map_err(|e| format!("{}: {e}", config.database.display()))?;
+        let signed_index = signed_index::Cache::new(&config.database);
         Ok(App(Arc::new(Inner {
             config,
             recent: Mutex::default(),
@@ -180,6 +211,7 @@ impl App {
             poll_windows: Mutex::default(),
             ratings: Mutex::new(ratings),
             totals: Mutex::default(),
+            signed_index,
         })))
     }
 }
@@ -202,6 +234,7 @@ pub fn router(app: App) -> Router {
         .route("/api/mods/auth/logout", post(logout))
         .route("/api/mods/me", get(me))
         .route("/api/mods/ratings", get(totals))
+        .route("/api/mods/index", get(signed_index::serve))
         .route("/api/mods/{id}/rating", get(my_rating).post(rate))
         .route(
             "/api/mods/submit",
@@ -1282,7 +1315,8 @@ pub fn publish(
 /// The client's address, for the rate limits. Behind a proxy (`trust_proxy`) the TCP peer is the
 /// proxy, so it is Cloudflare's `CF-Connecting-IP` (its edge overwrites one a client sends), else
 /// the last `X-Forwarded-For` hop (the one the proxy appended; the first is whatever the client
-/// sent). Otherwise the headers are the client's own and only the TCP peer counts.
+/// sent). Otherwise the headers are the client's own and only the TCP peer counts. An IPv6 address
+/// counts as its /64 ([`rate_key`]).
 fn client_ip(config: &Config, headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
     let forwarded = || {
         let real = headers
@@ -1299,13 +1333,26 @@ fn client_ip(config: &Config, headers: &HeaderMap, peer: Option<SocketAddr>) -> 
         real.or_else(hops)
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
+            .map(|s| s.parse().map_or(s, |ip| rate_key(ip).to_string()))
     };
     config
         .trust_proxy
         .then(forwarded)
         .flatten()
-        .or_else(|| peer.map(|p| p.ip().to_string()))
+        .or_else(|| peer.map(|p| rate_key(p.ip()).to_string()))
         .unwrap_or_else(|| "anonymous".to_string())
+}
+
+/// What a rate limit counts an address as: an IPv4 address as itself (also written as IPv6), an
+/// IPv6 one as its /64, which one customer usually holds whole.
+fn rate_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+        }
+        v4 => v4,
+    }
 }
 
 fn is_hex_str(s: &str, len: usize) -> bool {
@@ -1343,6 +1390,50 @@ pub struct NativeBuildQuery {
     pub target: String,
     pub base: String,
     pub key: String,
+}
+
+async fn native_build_status(
+    inner: &Inner,
+    key: &str,
+    base: &str,
+    target: &str,
+) -> Result<(bool, Json<serde_json::Value>), Refusal> {
+    let tag = native_build::release_tag(base);
+    let archive_name = native_build::archive(key, target);
+    let sig_name = native_build::signature(key, target);
+
+    let gh = inner.config.github.clone();
+    let tag_clone = tag.clone();
+    let archive_clone = archive_name.clone();
+
+    let exists =
+        tokio::task::spawn_blocking(move || gh.release_asset_exists(&tag_clone, &archive_clone))
+            .await
+            .map_err(|e| Refusal::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .map_err(github_down)?;
+
+    let base_url = format!(
+        "https://github.com/{}/releases/download/{}",
+        inner.config.github.repo, tag
+    );
+    let archive_url = format!("{base_url}/{archive_name}");
+    let sig_url = format!("{base_url}/{sig_name}");
+
+    if exists {
+        // A finished build no longer takes a running build's place.
+        inner.dispatched.lock().unwrap().remove(key);
+    }
+    let status = if exists { "ready" } else { "queued" };
+    let response = Json(json!({
+        "status": status,
+        "key": key,
+        "tag": tag,
+        "archive": archive_name,
+        "signature": sig_name,
+        "url": archive_url,
+        "sig_url": sig_url,
+    }));
+    Ok((exists, response))
 }
 
 async fn request_native_build(
@@ -1389,47 +1480,10 @@ async fn request_native_build(
     let request = BuildRequest::new(&payload.target, &payload.base, mods).map_err(bad)?;
 
     let key = request.key();
-    let tag = native_build::release_tag(&request.base);
-    let archive_name = native_build::archive(&key, &request.target);
-    let sig_name = native_build::signature(&key, &request.target);
-
-    let gh = inner.config.github.clone();
-    let tag_clone = tag.clone();
-    let archive_clone = archive_name.clone();
-
-    let exists =
-        tokio::task::spawn_blocking(move || gh.release_asset_exists(&tag_clone, &archive_clone))
-            .await
-            .map_err(|e| Refusal::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-            .map_err(github_down)?;
-
-    let base_url = format!(
-        "https://github.com/{}/releases/download/{}",
-        inner.config.github.repo, tag
-    );
-    let archive_url = format!("{base_url}/{archive_name}");
-    let sig_url = format!("{base_url}/{sig_name}");
-
-    let queued = Json(json!({
-        "status": "queued",
-        "key": key,
-        "tag": tag,
-        "archive": archive_name,
-        "signature": sig_name,
-        "url": archive_url,
-        "sig_url": sig_url,
-    }));
+    let (exists, response) =
+        native_build_status(&inner, &key, &request.base, &request.target).await?;
     if exists {
-        inner.dispatched.lock().unwrap().remove(&key);
-        return Ok(Json(json!({
-            "status": "ready",
-            "key": key,
-            "tag": tag,
-            "archive": archive_name,
-            "signature": sig_name,
-            "url": archive_url,
-            "sig_url": sig_url,
-        })));
+        return Ok(response);
     }
 
     // The same build dispatched recently is still on its way; otherwise this request takes one of
@@ -1441,7 +1495,7 @@ async fn request_native_build(
             .get(&key)
             .is_some_and(|(at, _)| at.elapsed() < DISPATCH_DEDUP_WINDOW)
         {
-            return Ok(queued);
+            return Ok(response);
         }
         let theirs = dispatched.values().filter(|(_, from)| *from == ip).count();
         if dispatched.len() >= BUILDS_RUNNING || theirs >= BUILDS_RUNNING_PER_ADDRESS {
@@ -1467,7 +1521,7 @@ async fn request_native_build(
     if dispatch.is_err() {
         inner.dispatched.lock().unwrap().remove(&key);
     }
-    dispatch.map(|()| queued)
+    dispatch.map(|()| response)
 }
 
 /// A native build request's mods checked against the registry, then its build dispatched.
@@ -1575,46 +1629,61 @@ async fn get_native_build(
         )));
     }
 
-    let tag = native_build::release_tag(&query.base);
-    let archive_name = native_build::archive(&query.key, &query.target);
-    let sig_name = native_build::signature(&query.key, &query.target);
-
-    let gh = app.0.config.github.clone();
-    let tag_clone = tag.clone();
-    let archive_clone = archive_name.clone();
-
-    let exists =
-        tokio::task::spawn_blocking(move || gh.release_asset_exists(&tag_clone, &archive_clone))
-            .await
-            .map_err(|e| Refusal::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-            .map_err(github_down)?;
-
-    let base_url = format!(
-        "https://github.com/{}/releases/download/{}",
-        app.0.config.github.repo, tag
-    );
-    let archive_url = format!("{base_url}/{archive_name}");
-    let sig_url = format!("{base_url}/{sig_name}");
-
-    if exists {
-        // A finished build no longer takes a running build's place.
-        app.0.dispatched.lock().unwrap().remove(&query.key);
-    }
-    let status = if exists { "ready" } else { "queued" };
-    Ok(Json(json!({
-        "status": status,
-        "key": query.key,
-        "tag": tag,
-        "archive": archive_name,
-        "signature": sig_name,
-        "url": archive_url,
-        "sig_url": sig_url,
-    })))
+    let (_, response) = native_build_status(&app.0, &query.key, &query.base, &query.target).await?;
+    Ok(response)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `HOST` or `PORT` that is set and does not parse is an error naming it and the value, not the
+    /// default: `HOST=localhost` listened on every interface.
+    #[test]
+    fn a_listen_address_that_does_not_parse_is_refused() {
+        for (name, value) in [
+            ("HOST", "localhost"),
+            ("HOST", "127.0.0.1:8182"),
+            ("HOST", "127.0.0.l"),
+            ("PORT", "http"),
+            ("PORT", "65536"),
+            ("PORT", "-1"),
+        ] {
+            let error = listen_address(|n| (n == name).then(|| value.to_string())).unwrap_err();
+            assert!(
+                error.starts_with(&format!("{name} is ")) && error.contains(value),
+                "{error}"
+            );
+        }
+        // Values that parse apply, spaces around them are ignored, and an unset or empty one keeps
+        // its default.
+        let from = |vars: &'static [(&str, &str)]| {
+            listen_address(move |n| {
+                vars.iter()
+                    .find(|(k, _)| *k == n)
+                    .map(|(_, v)| v.to_string())
+            })
+            .unwrap()
+        };
+        let address = |ip: [u8; 4], port| std::net::SocketAddr::from((ip, port));
+        assert_eq!(from(&[]), address([0, 0, 0, 0], 8080));
+        assert_eq!(
+            from(&[("HOST", "127.0.0.1"), ("PORT", "8182")]),
+            address([127, 0, 0, 1], 8182)
+        );
+        assert_eq!(
+            from(&[("HOST", " 10.0.0.7 "), ("PORT", "")]),
+            address([10, 0, 0, 7], 8080)
+        );
+        assert_eq!(
+            from(&[("HOST", "  "), ("PORT", " 9000 ")]),
+            address([0, 0, 0, 0], 9000)
+        );
+        assert_eq!(
+            from(&[("HOST", "::1")]),
+            std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 8080))
+        );
+    }
 
     #[test]
     fn dates_and_signatures() {
@@ -1814,6 +1883,19 @@ mod tests {
         headers.remove("cf-connecting-ip");
         assert_eq!(client_ip(&behind, &headers, peer), "203.0.113.9");
         assert_eq!(client_ip(&behind, &HeaderMap::new(), peer), "192.0.2.1");
+        // An IPv6 address counts as its /64, an IPv4 one written as IPv6 as itself, from either.
+        for (sent, counted) in [
+            ("2001:db8:0:1:a:b:c:d", "2001:db8:0:1::"),
+            ("2001:DB8:0:1::2", "2001:db8:0:1::"),
+            ("2001:db8:0:1:8000::2", "2001:db8:0:1::"),
+            ("2001:db8:0:2::2", "2001:db8:0:2::"),
+            ("::ffff:203.0.113.7", "203.0.113.7"),
+        ] {
+            headers.insert("cf-connecting-ip", sent.parse().unwrap());
+            assert_eq!(client_ip(&behind, &headers, peer), counted);
+            let peer = Some(SocketAddr::new(sent.parse().unwrap(), 5000));
+            assert_eq!(client_ip(&config(false), &headers, peer), counted);
+        }
     }
 
     #[test]

@@ -12,6 +12,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 
 const API: &str = "https://api.curseforge.com/v1";
+pub(super) const SITE: &str = horizon_addresses::CURSEFORGE;
 /// Minecraft's game id on CurseForge.
 const MINECRAFT: u64 = 432;
 /// `HashAlgo` in CurseForge's schema.
@@ -285,6 +286,7 @@ pub(super) fn parse_file(f: &Value) -> Option<Version> {
         optional: Vec::new(),
         required,
         dependencies,
+        pinned: Vec::new(),
         blocked: url
             .is_none()
             .then(|| "Its author allows downloads from CurseForge's own site only.".to_owned()),

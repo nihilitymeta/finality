@@ -1234,14 +1234,21 @@ mod tests {
             (page.title.as_str(), &page.tabs, page.tab),
             ("Oak Planks", &tabs, 0)
         );
-        // Cut as `set-recipes` cuts it: a 3 x 3 grid at most, 27 slots.
+        // Cut as `set-recipes` cuts it: a 9 x 9 grid at most, 81 slots.
         let r = &page.recipes[0];
-        assert_eq!((r.width, r.height, r.slots.len()), (3, 1, 27));
-        // At most four results, a chance kept to 0..=100, at most eight fluids.
+        assert_eq!((r.width, r.height, r.slots.len()), (5, 1, 30));
+        // Six sent results keep six, a chance kept to 0..=100, at most eight fluids.
         let results = r.results.iter().map(|x| (x.stacks.len(), x.chance));
         assert_eq!(
             results.collect::<Vec<_>>(),
-            [(1, None), (1, Some(100.0)), (1, None), (1, None)]
+            [
+                (1, None),
+                (1, Some(100.0)),
+                (1, None),
+                (1, None),
+                (1, None),
+                (1, None)
+            ]
         );
         assert_eq!((r.fluid_inputs.len(), r.fluid_outputs.len()), (8, 1));
         assert_eq!((r.extra_inputs.len(), r.extra_outputs.len()), (8, 1));

@@ -54,6 +54,38 @@ impl Game<'_> {
         }
         self.dropped.push(item);
     }
+    /// `ClientPacketListener.handleAddEntityMotion`: `lerpMotion` of the entity's own motion plus
+    /// `impulse`. An entity whose motion this client doesn't keep is left alone.
+    pub(super) fn remote_add_motion(&mut self, id: i32, impulse: [f64; 3]) {
+        let n = id as u32;
+        let current = if let Some(m) = self.mob_index.get(&self.mobs, n) {
+            m.velocity
+        } else if let Some(d) = self.dropped.iter().find(|d| d.id == n) {
+            d.velocity
+        } else if let Some(f) = self.falling.iter().rev().find(|f| f.id == n) {
+            f.velocity
+        } else if let Some(t) = self.tnts.iter().rev().find(|t| t.id == n) {
+            t.velocity
+        } else if let Some(o) = self.orbs.iter().find(|o| o.id == n) {
+            o.velocity
+        } else if let Some(c) = self.carts.iter().find(|c| c.id == n) {
+            c.velocity
+        } else if let Some(p) = self.creatures.projectiles.iter().find(|p| p.id == n) {
+            p.velocity
+        } else if let Some(t) = self.tridents.iter().find(|t| t.id == n) {
+            t.velocity
+        } else if let Some(r) = self.rockets.iter().find(|r| r.id == n) {
+            r.velocity
+        } else {
+            return;
+        };
+        let v = Vec3::new(
+            current.x + impulse[0],
+            current.y + impulse[1],
+            current.z + impulse[2],
+        );
+        self.remote_motion_body(id, [v.x, v.y, v.z]);
+    }
     /// `Entity.lerpMotion` (and `recreateFromPacket`'s motion) for the
     /// entities whose own tick moves them on a client: dropped items, experience
     /// orbs, falling blocks and primed TNT.
@@ -88,6 +120,7 @@ impl Game<'_> {
                     return;
                 }
             }
+            TrackedKind::Discarded => return,
             TrackedKind::Other => {}
         }
         // `falling` and `tnts` are searched from the back: AddEntity calls this right after
@@ -240,7 +273,11 @@ impl Game<'_> {
                     .end
                     .eye_positions()
                     .find(|(id, _)| *id == e.id as u32 && *id != 0)?;
-                let y = if e.anchor == EYES { at[1] + 0.2125 } else { at[1] };
+                let y = if e.anchor == EYES {
+                    at[1] + 0.2125
+                } else {
+                    at[1]
+                };
                 Some([at[0], y, at[2]])
             })
             .unwrap_or(p.target);
@@ -259,6 +296,15 @@ impl Game<'_> {
             m.head_pitch = pitch;
         }
     }
+
+    /// Forgets the server's position of before a client mod's unsent move: the server has
+    /// placed the player another way since.
+    pub(in crate::game) fn drop_local_position_base(&mut self) {
+        if let Some(r) = self.remote.as_mut() {
+            r.local_position_base = None;
+        }
+    }
+
     /// ClientPacketListener.handleMovePlayer.
     pub(super) fn remote_teleport_body(&mut self, p: &play::PlayerPosition) -> Result<()> {
         use play::relative as rel;
@@ -267,6 +313,15 @@ impl Game<'_> {
             .as_ref()
             .map(|pl| (true, pl.position))
             .unwrap_or((false, Vec3::ZERO));
+        // A client mod moved the player ahead of the server (`set_local_player_position`) and
+        // the server has not heard of it: its relative axes count from where it has the
+        // player, not from the prediction, or the move would be applied twice.
+        let pending_base = self
+            .remote
+            .as_mut()
+            .and_then(|r| r.local_position_base.take())
+            .filter(|_| had_player);
+        let base = pending_base.unwrap_or(current);
         let velocity = self
             .player
             .as_ref()
@@ -274,9 +329,9 @@ impl Game<'_> {
             .unwrap_or(Vec3::ZERO);
         let pick = |bit: i32, base: f64, v: f64| if p.relatives & bit != 0 { base + v } else { v };
         let position = Vec3::new(
-            pick(rel::X, current.x, p.position[0]),
-            pick(rel::Y, current.y, p.position[1]),
-            pick(rel::Z, current.z, p.position[2]),
+            pick(rel::X, base.x, p.position[0]),
+            pick(rel::Y, base.y, p.position[1]),
+            pick(rel::Z, base.z, p.position[2]),
         );
         let yaw = if p.relatives & rel::Y_ROT != 0 {
             self.yaw + p.yaw
@@ -349,7 +404,8 @@ impl Game<'_> {
         // movement this tick made and an absolute one snaps to the target.
         if !self.replay.playing() {
             self.previous_position = if had_player {
-                let old = self.previous_position;
+                // After a client mod's move the old position is the one the server has too.
+                let old = pending_base.unwrap_or(self.previous_position);
                 Vec3::new(
                     pick(rel::X, old.x, p.position[0]),
                     pick(rel::Y, old.y, p.position[1]),

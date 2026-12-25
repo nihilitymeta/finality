@@ -105,8 +105,8 @@ pub struct Seen {
     pub xp: i32,
     /// What other villagers read of a villager's state and brain.
     pub villager: Option<Arc<villager::Seen>>,
-    /// `MAX_HEALTH`, `JUMP_STRENGTH` and `MOVEMENT_SPEED` base values (a
-    /// horse's breeding stock).
+    /// A horse's breeding stock: the `MAX_HEALTH` value (`canParent` reads it
+    /// too), and the `JUMP_STRENGTH` and `MOVEMENT_SPEED` base values.
     pub stats: [f64; 3],
     /// `Wolf.isInSittingPose`.
     pub sitting: bool,
@@ -134,6 +134,11 @@ pub struct Seen {
     /// A piglin's saved `CannotHunt` flag (`AbstractPiglin.canHunt` is its
     /// inverse); false for the species that cannot hunt at all.
     pub cannot_hunt: bool,
+    /// A piglin's or brute's `ANGRY_AT` memory while its anger counter
+    /// stands: who `PiglinAi.broadcastAngerTarget`'s
+    /// `setAngerTargetIfCloserThanCurrent` compares the new target against.
+    /// `None` for every other species, and once the anger has run out.
+    pub angry_at: Option<Who>,
     /// The mob's effective `Attributes.FOLLOW_RANGE`.
     pub follow_range: f64,
     /// A happy ghast's `isOnStillTimeout` (a player on its back holds it).

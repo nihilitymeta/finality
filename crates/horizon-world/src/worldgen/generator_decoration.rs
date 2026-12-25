@@ -399,7 +399,6 @@ impl Decoration {
             .filter_map(|(name, feature)| feature.as_ref().err().map(|e| (name.clone(), e.clone())))
             .collect()
     }
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn decorate(
         &self,
         data: &Arc<GeneratorData>,
@@ -673,6 +672,9 @@ impl Decoration {
         }
         result?;
         stats.failed += structure_errors;
+        region[4]
+            .terrain
+            .update_retro_gen_status(PreLightChunkStage::Features.status());
         region[4]
             .terrain
             .set_generation_stage(PreLightChunkStage::Features);
@@ -1612,6 +1614,14 @@ impl PlacementContext for World<'_> {
         self.raise_floor_bound(position);
         Ok(())
     }
+    fn section_column(
+        &mut self,
+        [x, y, z]: [i32; 3],
+        states: &mut [BlockStateId],
+    ) -> Result<bool, PlacementQueryError> {
+        let chunk = self.region.chunk(x >> 4, z >> 4)?;
+        Ok(chunk.read_column([x, y, z], states))
+    }
     /// BulkSectionAccess write: section storage only, no heightmap updates.
     fn set_section_block(
         &mut self,
@@ -1623,6 +1633,18 @@ impl PlacementContext for World<'_> {
             .set_block_raw(x, y, z, state)
             .map_err(|e| query(format!("{e:?}")))?;
         Ok(())
+    }
+    fn set_section_run(
+        &mut self,
+        [x, y, z]: [i32; 3],
+        len: i32,
+        old: BlockStateId,
+        state: BlockStateId,
+    ) -> Result<(), PlacementQueryError> {
+        self.region
+            .chunk_mut(x >> 4, z >> 4)?
+            .replace_run([x, y, z], len, old, state)
+            .map_err(|e| query(format!("{e:?}")))
     }
     /// Generation regions contain no entities.
     fn unobstructed_block(&mut self, _: [i32; 3]) -> Result<bool, PlacementQueryError> {
@@ -1733,6 +1755,15 @@ impl PlacementContext for World<'_> {
         Ok(name.as_ref() == id)
     }
     fn biome_identity(&mut self, position: [i32; 3]) -> Result<BiomeId, PlacementQueryError> {
+        // Vanilla `ChunkAccess.getBiome` clamps Y to the level height before
+        // the stored-biome lookup, so an above-limit position (emerald
+        // attempts reach y 480) resolves as the top row's biome, with the
+        // zoom corner pick made at the clamped Y.
+        let position = [
+            position[0],
+            position[1].clamp(self.build.0, self.build.1 - 1),
+            position[2],
+        ];
         if let Some(biome) = self.uniform_biome(position) {
             return Ok(biome);
         }
@@ -1809,7 +1840,10 @@ impl PlacementContext for World<'_> {
         size: i32,
         y: i32,
     ) -> Result<Option<bool>, PlacementQueryError> {
-        let (x1, z1) = (x0.wrapping_add(size), z0.wrapping_add(size));
+        let (x1, z1) = (
+            x0.wrapping_add(size).wrapping_sub(1),
+            z0.wrapping_add(size).wrapping_sub(1),
+        );
         if size < 0 || x1 < x0 || z1 < z0 {
             return Ok(None);
         }

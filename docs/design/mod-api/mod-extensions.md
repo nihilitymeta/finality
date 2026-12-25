@@ -345,7 +345,7 @@ None without a declaration: nothing is added to configuration or the tag loader.
 
 ## Mixed native and wasm mods
 
-Native and wasm mods can't call each other's functions: they live in different address spaces. Today a wasm mod whose dependency is a native mod is refused at load. `groups()` resolves over the wasm packages only, so it reports `MissingDependency` ("needs X, which isn't installed"), which is misleading. The reverse direction wasn't traced: whether the launcher's native build would compile a wasm library's source natively is **not checked**. This design proposes:
+Native and wasm mods can't call each other's functions: they live in different address spaces. **Implemented (horizon-rust/horizon#27537, first part):** a dependency across targets loads and is never linked. A wasm mod may list a native mod under `[dependencies]` and the reverse. The wasm loader's `groups()` leaves a native dependency the game runs out of the group and refuses the dependent (`MissingDependency`) when it doesn't run; the launcher's native build leaves a wasm dependency out of the Cargo graph; `cargo horizon-mod build` links no declared mod that isn't a wasm member and refuses a native mod's crate as a wasm mod's Cargo dependency, naming it. The game's joint resolution of both targets checks the version and orders the library first, a native mod whose library is missing, too old or refused at load is refused by name (and so are the wasm mods depending on that native mod), and a recorded layout mismatch is still refused, naming the type. What the addon reaches across targets is what already goes through the game: content by id and capabilities whose handler is a `mod_api` trait. Mod hooks, mod registries and library-defined handler traits across targets are the next parts, below. This design proposes:
 
 **Rule.** A library is loaded on exactly one target. An addon on the other target may still depend on it, but only through extension points that go through the game. It never links the library's code.
 
@@ -360,6 +360,34 @@ Native and wasm mods can't call each other's functions: they live in different a
 **Wire forms for mod types** come from the derive in section 0. Each mod with crossing types has its own layout hash, so a stale cross-target build is refused at load naming the type. The game never decodes a mod's type; it forwards bytes and compares hashes.
 
 **What a cross-target addon compiles against.** It needs the library's types and keys without its code. That means the library publishes them in a crate that holds no state (types, keys, traits, Wire derives). Whether that becomes a declared part of the package model, or mixed targets are refused outright, is question 1. The existing rule *one dependency model, two build targets* means whichever is chosen has to hold for both targets.
+
+### Capabilities across targets: `#[mod_api::extension]` (horizon-rust/horizon#27537, second part)
+
+This is stage 7 for capabilities, the one a real library needs now (an AE2 add-on, wasm, using Mekanism's chemical capability, native). It needs none of stages 1 to 6: a capability's names, order, owner and refusals are the game's already, and only the handler's calls have to cross.
+
+```rust
+// the library (or a types crate both mods depend on)
+#[mod_api::extension]
+pub trait ChemicalHandler: Send + Sync {
+    fn tanks(&self, host: &mut dyn ServerHost) -> usize;
+    fn insert(&self, host: &mut dyn ServerHost, tx: &Transaction, chemical: &str, amount: u64) -> u64;
+    fn contents(&self, host: &mut dyn ServerHost, tank: usize) -> Option<ChemicalStack>; // ChemicalStack: #[derive(Wire)]
+}
+pub const CHEMICAL: CapabilityKey<dyn ChemicalHandler> = CapabilityKey::extension("mekanism:chemical");
+```
+
+| Point | Rule |
+|---|---|
+| Opt-in | `#[mod_api::extension]` on the trait, and the key made with `CapabilityKey::extension`, `ItemCapabilityKey::extension` or `EntityCapabilityKey::extension` (whose context `C` must be `Wire`; its layout is mixed into the identity). A key made with `new` stays as it is: its providers answer only their own target and group. |
+| Methods | Each takes `&self`, then `host: &mut dyn ServerHost`, then arguments that are `Wire` values, `&T` of one, `&str`, `&[T]`, or an `Option` of those borrows; it returns a `Wire` value that is also `Default`. Anything else (generic methods, `&mut` arguments, other hosts, returned trait objects) fails to compile, naming the method. |
+| What the macro writes | `mod_api::Extension` for `dyn ChemicalHandler`: the trait's identity (the protocol version `extension/v1`, its unqualified name, each method's name, and the Wire layout of each argument and return, in order), a proxy that implements the trait by encoding each call, and a server that decodes a call and makes it on a real handler. |
+| Registration | A provider registered with an extension key is kept twice: as itself, so lookups on its own target and in its own wasm group still call it directly (no encoding, as today), and as a crossing provider (`BlockExtensionProvider`, `ItemExtensionProvider`, `EntityExtensionProvider`, whose entity context comes encoded) that gives the hidden `ExtensionHandler` (`call(host, method, args) -> Option<Vec<u8>>`, with `Some` for success even when the answer is empty and `None` for failure). These are exported handler traits, so they cross the boundary as a `mod_api` capability handler does (a host-held object for a native provider, a wasm handler for a wasm one). The provider enums get one `Extension` case for it, holding a derived record per kind (`BlockExtension`, `ItemExtension`, `EntityExtension`: the trait's name and identity, the provider as itself and its crossing form). It has no hand-written codec, so no existing call's codec hash moves, and the surface report can read its shape. |
+| Lookup | Asked by a mod that can't take the provider as itself (the other target, or another wasm group), the lookup takes the crossing provider if its identity is the key's handler's. The handler it gets is the macro's proxy: each call is the method's index and its encoded arguments, served on the provider's target with the host of the call, and its encoded answer comes back. The game forwards bytes; it never decodes a mod's type. Order, `before_game`, the player's switch and a disabled provider follow the one list, as for any provider. |
+| Identity | Two mods may each write the trait (a shared types crate, or the addon's own copy): what makes them one capability is the identity. Registering one capability name with two identities is refused as two handler types, naming both mods. A lookup whose handler's identity differs from a provider's passes it over and warns once, naming the trait and both mods. |
+| A call that can't complete | The other target's mod stopped (a trap) or let go of the handler. Outside a transaction the call answers the return type's `Default`, and the stop is reported as for any wasm handler. In an open transaction it panics (`extension_unanswered`), as the handler's own panic would on one target: `host.transaction` aborts as the panic passes, so a caller can't take the default for a no-op and commit what the provider wrote before it stopped. |
+| Older mods | A mod built with an SDK before this one gets an `Extension` case as an own provider it passes over (`#[wire(since)]`), so nothing it does changes. |
+
+Part kinds and service interfaces would cross the same way once they exist (stages 4 and 5). Mod hooks and mod registries (stages 2 and 3) don't exist yet, so they don't cross yet either.
 
 ## Library extension points
 
@@ -382,7 +410,7 @@ Sizes are estimates.
 | 3 | Mod registries: `ModRegistry`, slots through `Names`, sync during configuration, tags, saves by name. | ~900 | 1; coordinate the key space with arismoko/horizon#2332 |
 | 4 | Part kinds on the shared table, including registry scope. | ~600 | 1, 3 (for registry scope) |
 | 5 | Scoped state and `ServiceKey`; `AttachmentHolder::Server` if question 4 says yes. | ~600 | 1 |
-| 6 | Mixed targets: the cross-target refusals with clear messages (they can land early and small), then cross-target hook forwarding and registry value reads over the derive's per-mod layouts. | ~300 + ~800 | D2, 2, 3; question 1 |
+| 6 | Mixed targets: cross-target dependencies that load without linking, with the refusals named (**done**, horizon-rust/horizon#27537), then cross-target hook forwarding and registry value reads over the derive's per-mod layouts. | ~300 + ~800 | D2, 2, 3; question 1 |
 | 7 | Optional: `#[mod_api::extension]` cross-target trait calls. | large | 6; an owner decision |
 
 Each stage updates this book page into a how-to and adds rustdoc. None of them touches point machinery before arismoko/horizon#2242 merges.

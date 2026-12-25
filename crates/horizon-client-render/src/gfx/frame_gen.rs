@@ -102,14 +102,14 @@ pub struct FrameGen {
 
 /// What runs on the GPU for one screen size.
 struct Gpu {
-    /// The frame-generation frames' own post: its pipelines write their surface
-    /// format, where the renderer's `Post` writes the frame's (a pack's float
-    /// one). The groups it binds sample the same float textures.
+    /// The interpolated world goes onto HDR's float frame before tone mapping.
+    /// In SDR it goes straight to the surface, even for a pack with a float world.
     present: super::world_post::Post,
     present_world: wgpu::BindGroup,
     present_output: wgpu::BindGroup,
     size: [u32; 2],
     format: wgpu::TextureFormat,
+    present_format: wgpu::TextureFormat,
     flow: optical_flow::OpticalFlow,
     interpolation: interpolation::Interpolation,
     /// This frame's world at the screen's size, and bindings that copy it or the
@@ -308,7 +308,7 @@ impl FrameGen {
             if self
                 .offscreen_generated
                 .as_ref()
-                .is_none_or(|t| t.size() != real.size())
+                .is_none_or(|t| t.size() != real.size() || t.format() != config.format)
             {
                 self.offscreen_generated = Some(frame(device, config));
             }
@@ -341,13 +341,19 @@ impl FrameGen {
         device: &wgpu::Device,
         config: &wgpu::SurfaceConfiguration,
         format: wgpu::TextureFormat,
+        hdr: bool,
     ) -> wgpu::TextureView {
         let size = [config.width, config.height];
-        if self
-            .gpu
-            .as_ref()
-            .is_none_or(|g| g.size != size || g.format != format)
-        {
+        // Match the attachment selected by draw_generated for both the reset
+        // copy and the interpolated frame. The PQ surface is a later pass.
+        let present_format = if hdr {
+            format
+        } else {
+            config.format.remove_srgb_suffix()
+        };
+        if self.gpu.as_ref().is_none_or(|g| {
+            g.size != size || g.format != format || g.present_format != present_format
+        }) {
             let world = device
                 .create_texture(&wgpu::TextureDescriptor {
                     label: Some("Frame generation world"),
@@ -369,12 +375,13 @@ impl FrameGen {
                 })
                 .create_view(&Default::default());
             let interpolation = interpolation::Interpolation::new(device, size);
-            let present = super::world_post::Post::new(device, config.format);
+            let present = super::world_post::Post::new(device, present_format);
             let present_world = present.bind(device, &world);
             let present_output = present.bind(device, interpolation.output());
             self.gpu = Some(Gpu {
                 size,
                 format,
+                present_format,
                 flow: optical_flow::OpticalFlow::new(device, size),
                 present,
                 present_world,
@@ -407,7 +414,6 @@ impl FrameGen {
     /// Draw the made frame's world onto `generated`. `peak`: on the float frame, the
     /// display's peak in paper whites (`OpticalFlow::dispatch`). Returns false when there is
     /// no made frame (the first after a reset): `generated` then holds this frame's world.
-    #[allow(clippy::too_many_arguments)]
     pub fn generate(
         &mut self,
         device: &wgpu::Device,
@@ -528,6 +534,50 @@ impl FrameGen {
 }
 
 impl super::Renderer {
+    /// A native pack's post chain on the world just drawn, with and without frame generation. Under
+    /// `[frame] antialiasing = "engine"` TAA, while it is on, resolves the picture the last pass
+    /// drew; else that pass draws the picture as without the key.
+    pub(super) fn run_native_post(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        world: (&wgpu::TextureView, &wgpu::TextureView),
+        window: [u32; 2],
+        camera: glam::DVec3,
+        motion: Option<&wgpu::TextureView>,
+    ) {
+        let Some(native) = &mut self.external else {
+            return;
+        };
+        let taa = (self.executor.is_some_and(|c| c.chain_resolve))
+            .then(|| self.world_post.taa_output())
+            .flatten();
+        native.run_post(external::WorldPost {
+            device: &self.device,
+            encoder,
+            world,
+            size: self.world_post.size().unwrap_or([1, 1]),
+            display: self.world_post.resolved_size().unwrap_or([1, 1]),
+            window,
+            scene: self.ray_scene.as_ref().map(|s| (s, camera)),
+            motion,
+            taa,
+        });
+        if let Some((drawn, picture)) = taa.and_then(|_| native.taa_source()) {
+            self.world_post.set_taa_source(&self.device, &drawn);
+            self.world_post.resolve_taa_onto(
+                &self.device,
+                &self.queue,
+                &mut self.uploads,
+                encoder,
+                picture.texture(),
+                self.own_timing.as_mut(),
+            );
+        } else if taa.is_some() {
+            // No video memory for the pack's targets: the history skips this frame, so it starts again.
+            self.world_post.forget_history();
+        }
+    }
+
     /// Frame generation's part of a frame once the world is drawn (`scaled`): the world at the
     /// screen's size becomes the real frame's on `view_target` (`target`'s), and the made
     /// frame is drawn onto `generated`, the hand and HUD over it (`overlay`) as over the real
@@ -547,7 +597,9 @@ impl super::Renderer {
         (view_target, target, generated): (&wgpu::TextureView, &wgpu::Texture, &wgpu::Texture),
     ) -> bool {
         let format = self.output.frame.format;
-        let world = self.frame_gen.world(&self.device, &self.config, format);
+        let world = self
+            .frame_gen
+            .world(&self.device, &self.config, format, self.hdr.is_some());
         // A native pack composes the picture itself: its post chain ran in the
         // frame (`run_post` on the scaled world), and its output pass replaces
         // the engine's resolve wherever the picture lands — the frame's world
@@ -668,8 +720,8 @@ impl super::Renderer {
     }
 }
 
-/// A frame to draw into, like the swapchain's. The 8-bit surface format: the pack's
-/// output pass and the overlays both draw their picture at it, as on the swapchain.
+/// A frame to present in the swapchain's format. With HDR this receives
+/// the last pass, after the world and overlays have been drawn.
 fn frame(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some("Frame generation frame"),

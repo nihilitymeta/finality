@@ -12,7 +12,8 @@
 //! every repeat and must match the warmup repeat; a mismatch (or a missing
 //! resource/backend state) exits non-zero. This hash is the byte-identity
 //! oracle for A/B comparisons: base and branch binaries must print it
-//! unchanged at the same `--seed`.
+//! unchanged at the same `--seed`, unless the branch changes the packed layout:
+//! the hash covers its bytes.
 //!
 //! `cargo run --profile fast -p horizon-client-render --example meshing_bench --
 //!   [--resources DIR] [--repeats N] [--seed N] [--json] [--small] [--only NAME]`
@@ -326,7 +327,7 @@ fn build_region(seed: u64, scenario: &str, p: Palette) -> [[Chunk; 3]; 3] {
                     let blk = ((i * 5 + si) % 16) as u8;
                     *cell = (sky << 4) | blk;
                 }
-                std::sync::Arc::make_mut(&mut chunk.sections[si]).light = Light::Full(light);
+                std::sync::Arc::make_mut(&mut chunk.sections[si]).light = Light::full(&light);
             }
             for lz in 0..16 {
                 for lx in 0..16 {
@@ -432,6 +433,7 @@ fn run(opts: &Opts) -> Result<(u64, Vec<Row>), String> {
     // The renderer reads the compact layout in the game, so `sort_solid`
     // builds it on the workers: match that here.
     horizon_client_render::mesher::packed::pack_quads(true);
+    horizon_client_render::mesher::narrow::narrow_quads(true);
     let palette = palette(&assets)?;
     let mut mesher = Mesher {
         nether_shading: false,

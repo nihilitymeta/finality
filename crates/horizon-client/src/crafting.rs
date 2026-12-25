@@ -22,6 +22,7 @@ mod dye_mix;
 pub use dye_mix::apply_dyes;
 mod ingredient;
 pub mod mod_kinds;
+pub mod mod_recipes;
 pub mod native_hooks;
 #[cfg(test)]
 mod ragged_pattern_tests;
@@ -35,7 +36,7 @@ pub use ingredient::{Ingredient, IngredientData, Shape};
 use serde_json::Value;
 use shapeless_matching::matches_all;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::Path,
     sync::Arc,
 };
@@ -581,9 +582,8 @@ impl Special {
                     .collect();
                 // Any potion's tipped arrow.
                 let potions = |item: ItemStack| -> Vec<ItemStack> {
-                    crate::brewing::POTIONS
-                        .iter()
-                        .map(|p| item.clone().with_potion(&format!("minecraft:{}", p.id)))
+                    crate::brewing::all_potions()
+                        .map(|p| item.clone().with_potion(&p.namespaced_id()))
                         .collect()
                 };
                 let all = potions(result.create());
@@ -793,8 +793,10 @@ impl Context<'_> {
     fn dye(&self, stack: &ItemStack) -> Option<usize> {
         self.recipes.dye_color(stack).map(usize::from)
     }
-    fn max_stack(&self, item: &str) -> u32 {
-        self.recipes.items.get(item).map_or(64, |f| f.max_stack)
+    /// `ItemInstance.getMaxStackSize`. No context goes with it: what is made is the server's to
+    /// say, and `item_stack_max_stack_size`, which it would ask, is for client menus only.
+    fn max_stack(&self, stack: &ItemStack) -> u32 {
+        crate::menu::stack_limit(None, self.facts(stack), stack)
     }
 }
 impl Special {
@@ -900,7 +902,7 @@ impl Special {
                     return true;
                 }
                 let made = result.over(found, 0);
-                made.count <= ctx.max_stack(&made.item) && !made.same_item_same_components(found)
+                made.count <= ctx.max_stack(&made) && !made.same_item_same_components(found)
             }
             Self::Dye { target, dye, .. } => {
                 if stacks.len() < 2 {
@@ -1182,7 +1184,40 @@ impl Special {
             Self::Imbue { result, .. } => {
                 let source = input.get(1, 1)?;
                 let mut out = result.create();
-                out.data_mut().potion = source.data().and_then(|d| d.potion.clone());
+                // ImbueRecipe copies the source's effective POTION_CONTENTS, including
+                // absence, over the result template. No other source component follows it.
+                let key = JavaString::from("minecraft:potion_contents");
+                let removed = JavaString::from("!minecraft:potion_contents");
+                let contents = crate::item_data::effective_components(
+                    source,
+                    ctx.recipes.prototypes.get(&*source.item),
+                )
+                .remove(&key);
+                let mut patch = [match contents {
+                    Some(value) => (key, value),
+                    None => (removed, Tag::Compound(Default::default())),
+                }]
+                .into_iter()
+                .collect();
+                // Normalize only the replacement against the result's prototype.
+                // Re-encoding the whole template would elide unrelated explicit
+                // empty values using vanilla defaults, rather than loaded ones.
+                if let Some(prototype) = ctx.recipes.prototypes.get(&*out.item) {
+                    crate::item_data::prototype_patch(&mut patch, prototype);
+                }
+                let (_, extra) = crate::item_data::decode_components(Some(&Tag::Compound(patch)));
+                let potion = extra.map_or_else(StackData::default, Arc::unwrap_or_clone);
+                let data = out.data_mut();
+                data.set_other(
+                    "minecraft:potion_contents",
+                    potion.other("minecraft:potion_contents").cloned(),
+                );
+                data.set_other(
+                    "!minecraft:potion_contents",
+                    potion.other("!minecraft:potion_contents").cloned(),
+                );
+                data.potion = potion.potion;
+                data.potion_extra = potion.potion_extra;
                 out
             }
             Self::BookCloning {
@@ -1290,10 +1325,7 @@ impl Special {
                     return None;
                 }
                 let mut out = result.over(target_stack, 0);
-                let explosion = out
-                    .data_mut()
-                    .firework_explosion
-                    .get_or_insert_with(FireworkExplosion::default);
+                let explosion = out.data_mut().firework_explosion.get_or_insert_default();
                 explosion.fade = colors;
                 out
             }
@@ -1327,8 +1359,14 @@ impl Special {
             crate::item_data::drop_prototype_values(&mut made, prototype);
         }
         made.tidy();
-        // ItemStackTemplate.validate: oversized stacks become empty.
-        (made.count > 0 && made.count <= ctx.max_stack(&made.item)).then_some(made)
+        // ItemStackTemplate.validate (`ItemStack.validateStrict`): oversized
+        // or broken (damage at max_damage) stacks become empty.
+        let info = ctx.facts(&made);
+        let max_damage = made.max_damage(info);
+        let broken = max_damage > 0
+            && made.effective_damage(info) >= max_damage
+            && !made.carries_component(info, "minecraft:unbreakable");
+        (made.count > 0 && made.count <= ctx.max_stack(&made) && !broken).then_some(made)
     }
 }
 #[derive(Clone, Debug)]
@@ -1756,7 +1794,7 @@ impl ResolvedSources {
                         );
                     }
                 }
-                let file = Arc::new(file);
+                let file = shared_file(&name, file);
                 let resolved = if changed {
                     Arc::new(resolved)
                 } else {
@@ -1775,6 +1813,46 @@ impl ResolvedSources {
             property_additions: PropertyAdditions::ask(context),
             ..Self::default()
         })
+    }
+}
+
+/// `file`, or the copy another live load already holds: an integrated game
+/// loads the recipes for its window and for its server.
+fn shared_file(name: &str, file: Value) -> Arc<Value> {
+    static FILES: std::sync::Mutex<BTreeMap<String, std::sync::Weak<Value>>> =
+        std::sync::Mutex::new(BTreeMap::new());
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(held) = files.get(name).and_then(std::sync::Weak::upgrade)
+        && same_file(&held, &file)
+    {
+        return held;
+    }
+    let file = Arc::new(file);
+    // Now and then, forget the names that nothing holds any more.
+    if files.len().is_power_of_two() {
+        files.retain(|_, held| held.strong_count() > 0);
+    }
+    files.insert(name.to_owned(), Arc::downgrade(&file));
+    file
+}
+
+/// `==`, but telling `0.0` from `-0.0`, which some components refuse.
+fn same_file(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => {
+            let sign = |n: &serde_json::Number| n.as_f64().map(f64::is_sign_negative);
+            x == y && sign(x) == sign(y)
+        }
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(x, y)| same_file(x, y))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .zip(y)
+                    .all(|((k, x), (l, y))| k == l && same_file(x, y))
+        }
+        _ => a == b,
     }
 }
 
@@ -3246,13 +3324,7 @@ pub(crate) mod tests {
         let parse = |s: &str| {
             Ingredient::parse(&serde_json::from_str::<Value>(s).unwrap(), &items).unwrap()
         };
-        let stack = |n: &str| ItemStack {
-            stack_id: horizon_core::provenance::StackId::NONE,
-            item: n.into(),
-            count: 1,
-            damage: 0,
-            extra: None,
-        };
+        let stack = |n: &str| ItemStack::new(n, 1);
         let compound = parse(
             r#"{"type":"neoforge:compound","children":["minecraft:oak_planks","minecraft:birch_planks"]}"#,
         );
@@ -3344,13 +3416,10 @@ pub(crate) mod tests {
                 category: "misc".into(),
                 group: String::new(),
                 kind: kinds[i % 4].into(),
-                ingredient: ingredient(
-                    &(0..1 + i % 12)
+                ingredient: Ingredient::of(
+                    (0..1 + i % 12)
                         .map(|k| format!("minecraft:item_{}", (i * 7 + k * 13) % 400))
-                        .collect::<Vec<_>>()
-                        .iter()
-                        .map(String::as_str)
-                        .collect::<Vec<_>>(),
+                        .collect(),
                 ),
                 result: ItemStack::new("minecraft:stone", 1),
                 experience: 0.1,
@@ -3808,6 +3877,9 @@ pub(crate) mod tests {
         println!("1000 furnace lookups (scan and clone -> index): {before:.3} ms -> {after:.3} ms");
     }
     fn run(special: &Special, cells: &[ItemStack]) -> Option<ItemStack> {
+        run_in(lc(), special, cells)
+    }
+    fn run_in(context: &LoopContext, special: &Special, cells: &[ItemStack]) -> Option<ItemStack> {
         let recipes = Recipes {
             mod_read_only: Vec::new(),
             mod_crafting: false,
@@ -3824,7 +3896,7 @@ pub(crate) mod tests {
         };
         let ctx = Context {
             recipes: &recipes,
-            context: lc(),
+            context,
             map_scale: &|_| None,
         };
         let mut grid: Vec<Option<ItemStack>> = cells.iter().cloned().map(Some).collect();
@@ -3852,6 +3924,202 @@ pub(crate) mod tests {
         // Another colour is not in the recipe's ingredient.
         let other = ItemStack::new("minecraft:red_banner", 1);
         assert!(run(&recipe, &[source, other]).is_none());
+    }
+    #[test]
+    fn imbue_copies_only_the_effective_potion_contents() {
+        let mut recipes = Recipes::empty();
+        let empty = Tag::Compound(Default::default());
+        let key = JavaString::from("minecraft:potion_contents");
+        for item in ["minecraft:lingering_potion", "minecraft:tipped_arrow"] {
+            Arc::make_mut(&mut recipes.prototypes).insert(
+                item.to_owned(),
+                [(key.clone(), empty.clone())].into_iter().collect(),
+            );
+        }
+        recipes.crafting.push((
+            "tipped_arrow".into(),
+            Recipe::Special(Special::Imbue {
+                source: ingredient(&["minecraft:lingering_potion"]),
+                material: ingredient(&["minecraft:arrow"]),
+                result: Template::parse(
+                    &serde_json::json!({"id":"minecraft:tipped_arrow","count":8}),
+                )
+                .unwrap(),
+            }),
+        ));
+        let cases = [
+            (r#"{}"#, r#"{}"#),
+            (
+                r#"{"minecraft:potion_contents":{potion:"minecraft:healing"}}"#,
+                r#"{"minecraft:potion_contents":{potion:"minecraft:healing"}}"#,
+            ),
+            (
+                r#"{"minecraft:potion_contents":{custom_color:1234,custom_effects:[{id:"minecraft:speed",amplifier:1,duration:200}]}}"#,
+                r#"{"minecraft:potion_contents":{custom_color:1234,custom_effects:[{id:"minecraft:speed",amplifier:1b,duration:200,show_icon:1b}]}}"#,
+            ),
+            (
+                r#"{"minecraft:potion_contents":{potion:"minecraft:healing",custom_color:1234,custom_name:"horizon_test",custom_effects:[{id:"minecraft:speed",amplifier:1,duration:200}]},"minecraft:custom_name":"Do not copy"}"#,
+                r#"{"minecraft:potion_contents":{potion:"minecraft:healing",custom_color:1234,custom_name:"horizon_test",custom_effects:[{id:"minecraft:speed",amplifier:1b,duration:200,show_icon:1b}]}}"#,
+            ),
+            (r#"{"minecraft:potion_contents":{}}"#, r#"{}"#),
+            (
+                r#"{"!minecraft:potion_contents":{}}"#,
+                r#"{"!minecraft:potion_contents":{}}"#,
+            ),
+            (r#"{"minecraft:custom_name":"Do not copy"}"#, r#"{}"#),
+        ];
+        let parse = |text: &str| horizon_core::nbt::parse_snbt(text).unwrap().0;
+        let make = |components: &str| {
+            let (damage, extra) = crate::item_data::decode_components(Some(&parse(components)));
+            let mut cells = vec![Some(ItemStack::new("minecraft:arrow", 1)); 9];
+            cells[4] = Some(ItemStack {
+                damage,
+                extra,
+                ..ItemStack::new("minecraft:lingering_potion", 1)
+            });
+            cells
+        };
+        for (source, expected) in cases {
+            let cells = make(source);
+            let (id, made) = recipes.find_outcome(lc(), &cells, 3).unwrap();
+            let made = made.unwrap();
+            assert_eq!(id, "tipped_arrow");
+            assert_eq!((&*made.item, made.count), ("minecraft:tipped_arrow", 8));
+            assert_eq!(
+                crate::item_data::encode_components(&made).unwrap_or_else(|| empty.clone()),
+                parse(expected),
+                "source: {source}"
+            );
+        }
+        // A prototype value is copied even when the source has no patch.
+        let Tag::Compound(mut prototype) =
+            parse(r#"{"minecraft:potion_contents":{potion:"minecraft:healing"}}"#)
+        else {
+            unreachable!()
+        };
+        Arc::make_mut(&mut recipes.prototypes)
+            .insert("minecraft:lingering_potion".into(), prototype.clone());
+        let (_, made) = recipes.find_outcome(lc(), &make("{}"), 3).unwrap();
+        assert_eq!(
+            crate::item_data::encode_components(&made.unwrap()),
+            Some(Tag::Compound(prototype.clone()))
+        );
+        // Explicit empty and removal each override a nonempty source prototype.
+        let (_, made) = recipes
+            .find_outcome(lc(), &make(r#"{"minecraft:potion_contents":{}}"#), 3)
+            .unwrap();
+        assert_eq!(crate::item_data::encode_components(&made.unwrap()), None);
+        let (_, made) = recipes
+            .find_outcome(lc(), &make(r#"{"!minecraft:potion_contents":{}}"#), 3)
+            .unwrap();
+        assert_eq!(
+            crate::item_data::encode_components(&made.unwrap()),
+            Some(parse(r#"{"!minecraft:potion_contents":{}}"#))
+        );
+        // Unlike an effective empty PotionContents, no component at all removes it.
+        prototype.remove(&key);
+        Arc::make_mut(&mut recipes.prototypes)
+            .insert("minecraft:lingering_potion".into(), prototype);
+        let (_, made) = recipes.find_outcome(lc(), &make("{}"), 3).unwrap();
+        assert_eq!(
+            crate::item_data::encode_components(&made.unwrap()),
+            Some(parse(r#"{"!minecraft:potion_contents":{}}"#))
+        );
+    }
+    #[test]
+    fn imbue_preserves_unrelated_result_component_overrides() {
+        let parse = |text: &str| horizon_core::nbt::parse_snbt(text).unwrap().0;
+        let key = JavaString::from("minecraft:potion_contents");
+        let water = parse(r#"{potion:"minecraft:water"}"#);
+        let cases = [
+            (
+                serde_json::json!({"id":"minecraft:shield","components":{
+                    "minecraft:banner_patterns":[],
+                    "minecraft:potion_contents":{"potion":"minecraft:poison"},
+                    "minecraft:damage":3,
+                }}),
+                r#"{"minecraft:banner_patterns":[{pattern:"minecraft:cross",color:"red"}]}"#,
+                "minecraft:banner_patterns",
+                Tag::List(Vec::new()),
+                3,
+                None,
+            ),
+            (
+                serde_json::json!({"id":"minecraft:filled_map","components":{
+                    "minecraft:map_decorations":{},
+                    "minecraft:potion_contents":{"potion":"minecraft:poison"},
+                    "minecraft:map_post_processing":"scale",
+                }}),
+                r#"{"minecraft:map_decorations":{a:{type:"minecraft:mansion",x:10.5d,z:-20.0d,rotation:90.0f}}}"#,
+                "minecraft:map_decorations",
+                Tag::Compound(Default::default()),
+                0,
+                Some(1),
+            ),
+        ];
+        for (result, defaults, marker, empty, damage, post_processing) in cases {
+            let result = Template::parse(&result).unwrap();
+            let item = result.item.as_deref().unwrap().to_owned();
+            let mut recipes = Recipes::empty();
+            let Tag::Compound(mut prototype) = parse(defaults) else {
+                unreachable!()
+            };
+            prototype.insert(key.clone(), water.clone());
+            Arc::make_mut(&mut recipes.prototypes).insert(item.clone(), prototype);
+            Arc::make_mut(&mut recipes.prototypes).insert(
+                "minecraft:lingering_potion".into(),
+                [(key.clone(), water.clone())].into_iter().collect(),
+            );
+            // The context-free result template keeps an explicit empty patch
+            // against a custom, nonempty prototype.
+            assert_eq!(result.create().data().unwrap().other(marker), Some(&empty));
+            recipes.crafting.push((
+                "imbue".into(),
+                Recipe::Special(Special::Imbue {
+                    source: ingredient(&["minecraft:lingering_potion"]),
+                    material: ingredient(&["minecraft:arrow"]),
+                    result,
+                }),
+            ));
+            for source_patch in [
+                r#"{"minecraft:potion_contents":{potion:"minecraft:healing"}}"#,
+                r#"{"minecraft:potion_contents":{}}"#,
+                r#"{"!minecraft:potion_contents":{}}"#,
+                r#"{}"#,
+            ] {
+                let (source_damage, extra) =
+                    crate::item_data::decode_components(Some(&parse(source_patch)));
+                let source = ItemStack {
+                    damage: source_damage,
+                    extra,
+                    ..ItemStack::new("minecraft:lingering_potion", 1)
+                };
+                let expected = crate::item_data::effective_components(
+                    &source,
+                    recipes.prototypes.get("minecraft:lingering_potion"),
+                );
+                let mut cells = vec![Some(ItemStack::new("minecraft:arrow", 1)); 9];
+                cells[4] = Some(source);
+                let (_, made) = recipes.find_outcome(lc(), &cells, 3).unwrap();
+                let made = made.unwrap();
+                assert_eq!(
+                    (&*made.item, made.count, made.damage),
+                    (item.as_str(), 1, damage)
+                );
+                let data = made.data().unwrap();
+                // Inspect the lossless live patch: encode_components would
+                // itself elide the explicit empty vanilla prototype marker.
+                assert_eq!(data.other(marker), Some(&empty), "{item}, {source_patch}");
+                assert_eq!(data.map_post_processing, post_processing);
+                let effective =
+                    crate::item_data::effective_components(&made, recipes.prototypes.get(&item));
+                assert_eq!(
+                    effective.get(&key),
+                    expected.get(&key),
+                    "{item}, {source_patch}"
+                );
+            }
+        }
     }
     #[test]
     fn shield_decoration_replaces_component_removals() {
@@ -3892,6 +4160,87 @@ pub(crate) mod tests {
         assert_eq!(data.banner_patterns.len(), 1);
         // A shield that already has patterns cannot be decorated again.
         assert!(run(&recipe, &[banner, out]).is_none());
+    }
+    #[test]
+    fn shield_decoration_of_a_broken_shield_makes_nothing() {
+        let recipe = Special::ShieldDecoration {
+            banner: ingredient(&["minecraft:red_banner"]),
+            target: ingredient(&["minecraft:shield"]),
+            result: Template::parse(&serde_json::json!("minecraft:shield")).unwrap(),
+        };
+        let banner = patterned("minecraft:red_banner");
+        let mut shield = ItemStack::new("minecraft:shield", 1);
+        shield.damage = 5;
+        shield
+            .data_mut()
+            .other
+            .push(("minecraft:max_damage".to_owned(), Tag::Int(5)));
+        // ItemStackTemplate.validateStrict rejects the broken result stack.
+        assert!(run(&recipe, &[banner.clone(), shield.clone()]).is_none());
+        // One short of broken decorates.
+        shield.damage = 4;
+        assert!(run(&recipe, &[banner, shield]).is_some());
+    }
+    /// `ItemStack.validateStrict` asks the stack for its limit, not the item. A mod that lets
+    /// menus hold 99 of everything changes nothing.
+    #[test]
+    fn copies_past_the_stack_limit_of_the_original_make_nothing() {
+        use crate::native_client_hooks::test_hooks;
+        test_hooks::install();
+        let menus_hold_99 = test_hooks::answering("max_stack_size", "99");
+        let template = |id: &str| Template::parse(&serde_json::json!(id)).unwrap();
+        let books = Special::BookCloning {
+            source: ingredient(&["minecraft:written_book"]),
+            material: ingredient(&["minecraft:writable_book"]),
+            min: 0,
+            max: 1,
+            result: template("minecraft:written_book"),
+        };
+        let maps = Special::Transmute {
+            input: ingredient(&["minecraft:filled_map"]),
+            material: ingredient(&["minecraft:map"]),
+            min: 1,
+            max: 8,
+            add_count: true,
+            result: template("minecraft:filled_map"),
+        };
+        // Without a limit, the original has had the component removed.
+        let copies = |recipe, original: &str, blank: &str, limit: Option<i32>, blanks| {
+            let mut original = ItemStack::new(original, 1);
+            let data = original.data_mut();
+            data.written = Some(Default::default());
+            data.other.push(match limit {
+                Some(limit) => ("minecraft:max_stack_size".to_owned(), Tag::Int(limit)),
+                None => {
+                    let id = "!minecraft:max_stack_size".to_owned();
+                    (id, Tag::Compound(Default::default()))
+                }
+            });
+            let mut cells = vec![ItemStack::new(blank, 1); blanks];
+            cells.push(original);
+            run_in(&menus_hold_99, recipe, &cells).map(|made| made.count)
+        };
+        let book = |limit, blanks| {
+            let (written, blank) = ("minecraft:written_book", "minecraft:writable_book");
+            copies(&books, written, blank, limit, blanks)
+        };
+        assert_eq!(book(Some(1), 1), Some(1));
+        assert_eq!(book(Some(1), 2), None);
+        assert_eq!(book(Some(2), 2), Some(2));
+        assert_eq!(book(None, 2), None);
+        let map = |limit, blanks| {
+            copies(
+                &maps,
+                "minecraft:filled_map",
+                "minecraft:map",
+                limit,
+                blanks,
+            )
+        };
+        assert_eq!(map(Some(1), 1), None);
+        assert_eq!(map(Some(2), 1), Some(2));
+        assert_eq!(map(Some(2), 2), None);
+        assert_eq!(map(None, 1), None);
     }
     #[test]
     fn shapeless_matching_assigns_each_stack_one_ingredient() {
@@ -4070,5 +4419,23 @@ mod crafting_remainder_tests {
                 .to_string();
         assert!(err.contains("alpha/recipe/bad_one.json"), "{err}");
         assert!(err.contains("beta/recipe/bad_two.json"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod shared_file_tests {
+    use super::*;
+
+    /// A second load shares an unchanged file, and keeps its own when it differs.
+    #[test]
+    fn loads_share_unchanged_recipe_files() {
+        let first = shared_file("test:shared", serde_json::json!({"type": "a"}));
+        let same = shared_file("test:shared", serde_json::json!({"type": "a"}));
+        let other = shared_file("test:shared", serde_json::json!({"type": "b"}));
+        assert!(Arc::ptr_eq(&first, &same));
+        assert_eq!((&first["type"], &other["type"]), (&"a".into(), &"b".into()));
+        let zero = shared_file("test:zero", serde_json::json!({"seconds": [0.0]}));
+        let negative = shared_file("test:zero", serde_json::json!({"seconds": [-0.0]}));
+        assert!(!Arc::ptr_eq(&zero, &negative));
     }
 }

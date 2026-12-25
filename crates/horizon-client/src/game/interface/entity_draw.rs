@@ -18,10 +18,12 @@ pub(super) struct Scratch {
 /// only if populated. Each call consumes a whole prefix through `until`, returning
 /// the first unconsumed stamp. No bound just reads the initial head.
 fn family<'a, T: Joined, F: FnMut(&'a T, &mut Vec<Vertex>)>(
+    post: Option<&'a dyn Fn(&mut Vec<Vertex>)>,
     rows: &'a [T],
     prepare: impl FnOnce() -> F,
 ) -> impl FnMut(Option<JoinSeq>, &mut Vec<Vertex>) -> JoinSeq {
     family_with_state(
+        post,
         rows,
         || (),
         || {
@@ -33,7 +35,11 @@ fn family<'a, T: Joined, F: FnMut(&'a T, &mut Vec<Vertex>)>(
 
 /// Keep batch readers only while their family owns the stream. Between runs
 /// other renderers must be able to populate the same display-context cache.
+///
+/// `post` runs after each entity: the mods' `render_non_living_post`, when one listens, for the
+/// kinds whose drawer asks `render_non_living_pre`.
 fn family_with_state<'a, T: Joined, S, F: FnMut(&'a T, &mut Vec<Vertex>, &mut S)>(
+    post: Option<&'a dyn Fn(&mut Vec<Vertex>)>,
     mut rows: &'a [T],
     open: impl Fn() -> S,
     prepare: impl FnOnce() -> F,
@@ -51,6 +57,9 @@ fn family_with_state<'a, T: Joined, S, F: FnMut(&'a T, &mut Vec<Vertex>, &mut S)
                     return join;
                 }
                 draw(entity, out, &mut state);
+                if let Some(post) = post {
+                    post(out);
+                }
                 rows = rest;
             }
         }
@@ -123,27 +132,24 @@ impl Game<'_> {
             // Mob setup also resets the visible counter on frames with no mobs.
             let mobs = self.mob_geometry(camera, alpha);
             let bobber = std::cell::LazyCell::new(|| self.fishing_geometry(camera, alpha));
+            let post = |out: &mut Vec<Vertex>| self.mod_entity_post(camera, out);
+            let post =
+                super::native_thing_draw::post_listened().then_some(&post as &dyn Fn(&mut Vec<_>));
             self.submit_runs(
                 [
-                    &mut family(&self.mobs, || mobs),
-                    &mut family(self.player_model.as_slice(), || {
+                    &mut family(post, &self.mobs, || mobs),
+                    &mut family(post, self.player_model.as_slice(), || {
                         |_, out| self.own_geometry(camera, view, out)
                     }),
-                    &mut family(&self.creatures.projectiles, || {
+                    &mut family(post, &self.creatures.projectiles, || {
                         self.projectile_drawer(camera, alpha)
                     }),
-                    &mut family_with_state(
-                        &self.dropped,
-                        || {
-                            self.pack.item_renderer.static_cache_for(
-                                horizon_assets::item_model::DisplayContext::Ground,
-                            )
-                        },
-                        || self.dropped_item_geometry(camera, alpha, &mut scratch.layers),
-                    ),
-                    &mut family(&self.orbs, || {
+                    &mut family(post, &self.dropped, || {
+                        self.dropped_item_geometry(camera, alpha, &mut scratch.layers)
+                    }),
+                    &mut family(post, &self.orbs, || {
                         let game = &*self;
-                        let draw = game.orb_drawer(camera, view);
+                        let draw = game.orb_drawer(camera, view, true);
                         move |o, out| {
                             game.mark_entity(out.len(), "minecraft:experience_orb");
                             let at = [
@@ -151,64 +157,78 @@ impl Game<'_> {
                                 o.previous.y + (o.position.y - o.previous.y) * alpha,
                                 o.previous.z + (o.position.z - o.previous.z) * alpha,
                             ];
-                            draw(o, at, alpha as f32, out);
+                            draw(
+                                crate::game::orb_draw::OrbFrame {
+                                    orb: o,
+                                    at,
+                                    previous: [o.previous.x, o.previous.y, o.previous.z],
+                                    position: [o.position.x, o.position.y, o.position.z],
+                                    partial: alpha as f32,
+                                },
+                                out,
+                            );
                         }
                     }),
-                    &mut family(&self.falling, || self.falling_drawer(camera, alpha)),
-                    &mut family(&self.tnts, || {
+                    &mut family(post, &self.falling, || self.falling_drawer(camera, alpha)),
+                    &mut family(post, &self.tnts, || {
                         self.lit("minecraft:tnt", self.tnt_drawer(camera, alpha))
                     }),
-                    &mut family(&self.paintings, || {
+                    &mut family(post, &self.paintings, || {
                         self.lit(
                             "minecraft:painting",
                             self.painting_geometry(camera, &mut scratch.painting),
                         )
                     }),
-                    &mut family(&self.item_frames, || {
+                    &mut family(post, &self.item_frames, || {
                         self.frame_geometry(camera, &mut scratch.frames)
                     }),
-                    &mut family(&self.armor_stands, || {
+                    &mut family(post, &self.armor_stands, || {
                         self.lit(
                             "minecraft:armor_stand",
                             self.armor_stand_geometry(camera, alpha),
                         )
                     }),
-                    &mut family(&self.cushions, || {
+                    &mut family(post, &self.cushions, || {
                         self.lit(
                             "minecraft:cushion",
                             self.cushion_geometry(camera, &mut scratch.cushion),
                         )
                     }),
-                    &mut family(&self.boats, || {
+                    &mut family(post, &self.boats, || {
                         self.boat_geometry(camera, alpha, &mut scratch.boat)
                     }),
-                    &mut family(&self.carts, || self.cart_geometry(camera, alpha)),
-                    &mut family(self.hook.as_slice(), || {
+                    &mut family(post, &self.carts, || self.cart_geometry(camera, alpha)),
+                    &mut family(post, self.hook.as_slice(), || {
                         self.lit("minecraft:fishing_bobber", |_, out| bobber(None, out))
                     }),
-                    &mut family(&self.remote_hooks, || {
+                    &mut family(post, &self.remote_hooks, || {
                         self.lit("minecraft:fishing_bobber", |h, out| bobber(Some(h), out))
                     }),
-                    &mut family(&self.tridents, || self.trident_geometry(camera, alpha)),
-                    &mut family(&self.rockets, || self.rocket_geometry(camera, alpha)),
-                    &mut family(&self.potions.thrown, || {
+                    &mut family(post, &self.tridents, || {
+                        self.trident_geometry(camera, alpha)
+                    }),
+                    &mut family(post, &self.rockets, || self.rocket_geometry(camera, alpha)),
+                    &mut family(post, &self.potions.thrown, || {
                         self.thrown_potion_geometry(camera, alpha)
                     }),
-                    &mut family(&self.fangs.list, || {
-                        self.lit("minecraft:evoker_fangs", self.fangs_geometry(camera, alpha))
+                    &mut family(post, &self.fangs.list, || {
+                        self.lit(
+                            "minecraft:evoker_fangs",
+                            self.fangs_geometry(camera, alpha, true),
+                        )
                     }),
-                    &mut family(&self.ominous_spawners, || {
+                    &mut family(post, &self.ominous_spawners, || {
                         self.ominous_item_spawner_geometry(camera, alpha)
                     }),
-                    &mut family(self.dragon.iter().as_slice(), || {
+                    &mut family(post, self.dragon.iter().as_slice(), || {
                         |d, out| {
                             self.mark_entity(out.len(), "minecraft:ender_dragon");
                             self.mark_object_motion(out.len(), d.id);
                             self.dragon_geometry(d, camera, alpha, out, additive);
                         }
                     }),
-                    &mut family(&self.crystals, || self.end_crystal_geometry(camera)),
-                    &mut family(&self.end.eyes, || self.eye_geometry(camera)),
+                    &mut family(post, &self.crystals, || self.end_crystal_geometry(camera)),
+                    &mut family(post, &self.end.eyes, || self.eye_geometry(camera)),
                 ],
                 out,
             );
@@ -252,7 +272,7 @@ impl Game<'_> {
         &self,
         camera: glam::DVec3,
         alpha: f64,
-    ) -> impl Fn(&super::FallingBlock, &mut Vec<Vertex>) + '_ {
+    ) -> impl Fn(&Box<super::FallingBlock>, &mut Vec<Vertex>) + '_ {
         // Packs can move vertices or draw another view; otherwise only depth
         // planes are used, which TAA's X/Y projection jitter cannot change.
         let falling_view = self
@@ -260,6 +280,11 @@ impl Game<'_> {
             .as_ref()
             .filter(|_| self.pack_ids.is_none() && self.native_shaders.picked.is_empty());
         let tables = &self.pack.context.tables;
+        // Nor as instances when a mod hooks the draw or an entity's outline is drawn.
+        let instanced = self.instances_blocks()
+            && !super::native_thing_draw::pre_listened()
+            && !super::native_thing_draw::post_listened()
+            && !self.remote.as_ref().is_some_and(|r| !r.glowing.is_empty());
         let falling_forward = self.camera_orientation() * -glam::Vec3::Z;
         move |f, out| {
             let p = f.model_origin(alpha, |state, x, z| tables.offset(state, x, z)) - camera;
@@ -303,11 +328,29 @@ impl Game<'_> {
             };
             let light = self.world.light(x, y + 1, z);
             let packed = (u32::from(light >> 4) * 16) | ((u32::from(light & 15) * 16) << 8);
+            let tint = horizon_client::mobs::render::abgr(tint);
+            if instanced && self.instance_falling_block(f.state, f.start_pos, tint, o, packed, out)
+            {
+                return;
+            }
+            self.mark_motion(out.len(), Self::MOTION_OBJECT | u64::from(f.id));
+            if !self.mod_entity_pre(camera, out, || {
+                super::native_thing_draw::Thing::new(
+                    f.id,
+                    "minecraft:falling_block",
+                    alpha as f32,
+                    super::entity_culling::at(f.previous),
+                    super::entity_culling::at(f.position),
+                )
+                .turned(None, f.rotation)
+                .aged(f.age as f32)
+                .lit(packed)
+            }) {
+                return;
+            }
             let start = out.len();
-            self.mark_motion(start, Self::MOTION_OBJECT | u64::from(f.id));
             self.mark_entity(start, "minecraft:falling_block");
             self.falling_model_vertices(f.state, f.start_pos, o, packed, out);
-            let tint = horizon_client::mobs::render::abgr(tint);
             for vertex in &mut out[start..] {
                 vertex.color = horizon_client::hud_layout::multiply(vertex.color, tint);
             }
