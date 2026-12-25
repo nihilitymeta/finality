@@ -79,18 +79,23 @@ A server command for permission level 4 (single player: with commands allowed).
 
 - `/recover` or `/recover list [page]` lists the disks that seem lost, latest saved first, with the names
   at their top. Disks in use and empty ones are left out.
+- `/recover delete <id>` says what is on a lost disk, and `/recover delete <id> confirm` deletes it for good. If an
+  item with that disk still exists, a computer placed from it has no disk.
 - `/recover <id>` gives you a computer with that disk; the start of the ID is enough. Use
   `/execute as <player> run recover <id>` to give it to someone else.
 
 If the disk's computer is gone from its place, you get the disk itself, as if you had broken the computer.
 Otherwise you get a copy and the original stays as it is and listed: nobody can tell whether a missing item
 burned or lies in a chest, and a place whose chunk is not loaded cannot be checked. A disk in use is refused.
+Deleting also refuses a disk whose place is not loaded: go there first.
 
-There is no garbage collection: copies count towards the 4096 disks of a world, and nothing deletes old ones.
+Nothing is deleted on its own, and copies count towards the 4096 disks of a world. Empty lost disks are not listed
+but count too.
 
 ## Other limits
 
-- Vanilla dimensions only. At most 4096 volumes per world.
+- At most 4096 volumes per world.
+- Dimensions are known by name: if a mod renames one, the computers in it lose their disks (`/recover` has them).
 - Breaking a computer and closing the world wait until its disk is saved.
 - A computer keeps running when its chunk unloads, and after `/setblock` replaced it.
 - If the disk cannot be saved when a computer is broken, its last changes are lost (logged).

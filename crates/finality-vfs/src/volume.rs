@@ -1,5 +1,6 @@
 //! Persistent volume primitives. See `finality/docs/vfs-volumes.md` for the
 //! lifecycle and durability contract; this module does not integrate a block entity.
+pub mod dimensions;
 pub mod ownership;
 use crate::{Filesystem, MAX_SNAPSHOT_BYTES};
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
@@ -194,6 +195,26 @@ impl VolumeStore {
     fn sync_dir(&self) -> Result<(), Error> {
         sync_directory(&self.dir)?;
         Ok(())
+    }
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, ()>, Error> {
+        let guard = self.writes.lock();
+        Ok(guard.map_err(|_| io::Error::other("volume write lock poisoned"))?)
+    }
+    /// Atomically write a file of the store itself. The caller holds `writes`.
+    fn replace(&self, name: &str, bytes: &[u8]) -> Result<(), Error> {
+        let temp = format!(".{name}-{}.tmp", random_id()?);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        let mut file = self.dir.open_with(&temp, &options)?;
+        let written = file
+            .write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .and_then(|()| self.dir.rename(&temp, &self.dir, name));
+        if let Err(e) = written {
+            let _ = self.dir.remove_file(&temp);
+            return Err(e.into());
+        }
+        sync_directory(&self.dir).map_err(Error::CommitUncertain)
     }
     /// When a volume was last saved, and whether it holds anything. Does not read it.
     pub fn glance(&self, id: VolumeId) -> Result<(std::time::SystemTime, bool), Error> {

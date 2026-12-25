@@ -93,7 +93,7 @@ fn invalid() -> Error {
     ))
 }
 // Non-cryptographic FNV-1a detects accidental corruption, not tampering.
-fn checksum(bytes: &[u8]) -> u64 {
+pub(super) fn checksum(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf29ce484222325u64, |h, b| {
         (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
     })
@@ -358,6 +358,36 @@ impl VolumeStore {
             State::Detached(_) => None,
         };
         Ok(entries.map(|e| (e.id, place(e.state))).collect())
+    }
+    /// The dimensions of all places in the ledger. The caller holds `writes`.
+    pub(super) fn placed_dimensions(&self) -> Result<Vec<u32>, Error> {
+        let entries = self.read_owners()?.into_iter();
+        let dimension = |e: Entry| match e.state {
+            State::Placed(handle) => Some(handle.location.server_location().0),
+            State::Detached(_) => None,
+        };
+        Ok(entries.filter_map(dimension).collect())
+    }
+    /// Delete a volume for good, if it is still where the caller saw it: bound at `place`, or
+    /// detached. A ticket for it becomes worthless. For administration.
+    pub fn delete(&self, id: VolumeId, place: Option<OwnerKey>) -> Result<(), Error> {
+        let _g = self.lock()?;
+        let mut entries = self.read_owners()?;
+        let here = |state| match state {
+            State::Placed(handle) => Some(handle.location),
+            State::Detached(_) => None,
+        };
+        let entry = entries
+            .iter()
+            .position(|e| e.id == id && here(e.state) == place)
+            .ok_or(Error::Conflict)?;
+        entries.remove(entry);
+        // The ledger first: a crash may leave a file nobody knows of, but no entry without one.
+        self.commit_owners(&entries)?;
+        match self.dir.remove_file(super::filename(id)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
     }
     /// Make a detached copy of a volume, with a ticket of its own. The original, its entry and
     /// its ticket stay as they are. For administration.
@@ -711,6 +741,33 @@ mod tests {
         );
         assert!(s.copy_detached(random_id().unwrap()).is_err());
         assert_eq!(s.owners().unwrap().len(), 2);
+    }
+    #[test]
+    fn deleting_needs_the_right_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        s.ensure_ownership().unwrap();
+        let (a, owner, _) = s.take_place(key(1), None).unwrap();
+        let (b, ..) = s.take_place(key(2), None).unwrap();
+        assert!(matches!(s.delete(a, None), Err(Error::Conflict)));
+        assert!(matches!(s.delete(a, Some(key(2))), Err(Error::Conflict)));
+        let (_, ticket) = s.detach_at(key(2)).unwrap().unwrap();
+        assert!(matches!(s.delete(b, Some(key(2))), Err(Error::Conflict)));
+        s.delete(b, None).unwrap();
+        // Its item is worth nothing now.
+        let placed = s.take_place(key(2), Some((b, ticket)));
+        assert!(matches!(placed, Err(Error::Conflict)));
+        assert!(s.load(b).is_err());
+        s.delete(a, Some(key(1))).unwrap();
+        assert!(s.load_owned(a, owner).is_err());
+        assert!(matches!(s.delete(a, Some(key(1))), Err(Error::Conflict)));
+        assert!(s.owners().unwrap().is_empty());
+        // Even without its file an entry can go.
+        let (c, ..) = s.take_place(key(3), None).unwrap();
+        s.dir.remove_file(super::super::filename(c)).unwrap();
+        s.delete(c, Some(key(3))).unwrap();
+        drop(s);
+        store(dir.path()).ensure_ownership().unwrap();
     }
     #[test]
     fn taking_a_place_is_one_step() {

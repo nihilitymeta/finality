@@ -10,8 +10,8 @@ use finality_vfs::volume::{VolumeId, VolumeStore};
 use horizon_core::nbt::{Compound, Tag};
 use mod_api::{
     BlockDropsEvent, BlockKey, BlockPart, InteractionResult, ItemDrop, ItemKey, ItemPart,
-    ItemStack, LevelDimension, LevelHost, OnBlockPlacedByEvent, OnDestroyedByPlayerEvent,
-    Registrar, ServerHost, UseWithoutItemEvent,
+    ItemStack, LevelHost, OnBlockPlacedByEvent, OnDestroyedByPlayerEvent, Registrar, ServerHost,
+    UseWithoutItemEvent,
 };
 use serde_json::{Value, json};
 use std::{
@@ -146,6 +146,8 @@ struct World {
     tick: u64,
     /// Pieces shown beyond what was due.
     ahead: usize,
+    /// The ledger's numbers for dimensions.
+    dimensions: Vec<String>,
     store: Arc<VolumeStore>,
 }
 static WORLD: Mutex<Option<World>> = Mutex::new(None);
@@ -159,15 +161,15 @@ pub(crate) fn start(host: &dyn ServerHost) {
     if !in_use() {
         return;
     }
-    let result = (|| -> Result<VolumeStore, String> {
+    let result = (|| -> Result<World, String> {
         let path = host.world_dir().ok_or("world directory unavailable")?;
         let dir = Dir::open_ambient_dir(path, ambient_authority()).map_err(|e| e.to_string())?;
         let store = VolumeStore::open(&dir).map_err(|e| e.to_string())?;
         store.ensure_ownership().map_err(|e| e.to_string())?;
-        Ok(store)
+        World::new(store)
     })();
     match result {
-        Ok(store) => *world() = Some(World::new(store)),
+        Ok(new) => *world() = Some(new),
         Err(e) => log::warn!("[computer] disabled: {e}"),
     }
 }
@@ -180,8 +182,8 @@ pub(crate) fn stop() {
 }
 
 impl World {
-    fn new(store: VolumeStore) -> Self {
-        Self {
+    fn new(store: VolumeStore) -> Result<Self, String> {
+        Ok(Self {
             machines: HashMap::new(),
             shells: None,
             next_number: 0,
@@ -190,8 +192,25 @@ impl World {
             closing: Vec::new(),
             tick: 0,
             ahead: 0,
+            dimensions: store.dimensions().map_err(|e| e.to_string())?,
             store: Arc::new(store),
+        })
+    }
+
+    /// None in a dimension that never had a computer.
+    fn location(&self, dimension: &str, [x, y, z]: [i32; 3]) -> Option<OwnerKey> {
+        let number = self.dimensions.iter().position(|d| d == dimension)?;
+        Some(OwnerKey::from_server_location(number as u32, x, y, z))
+    }
+    /// The same for a new computer.
+    fn new_location(&mut self, dimension: &str, pos: [i32; 3]) -> Result<OwnerKey, String> {
+        if self.location(dimension, pos).is_none() {
+            let numbered = self.store.number_dimension(dimension);
+            numbered.map_err(|e| e.to_string())?;
+            self.dimensions = self.store.dimensions().map_err(|e| e.to_string())?;
         }
+        self.location(dimension, pos)
+            .ok_or_else(|| "computers do not work in this dimension".into())
     }
 
     /// Turn the computer on unless it already runs.
@@ -502,17 +521,6 @@ impl Session {
     }
 }
 
-/// Vanilla dimensions only: the ledger needs a stable number for each.
-const DIMENSIONS: [&str; 3] = [
-    "minecraft:overworld",
-    "minecraft:the_nether",
-    "minecraft:the_end",
-];
-fn location(dimension: &str, [x, y, z]: [i32; 3]) -> Option<OwnerKey> {
-    let number = DIMENSIONS.iter().position(|d| *d == dimension)?;
-    Some(OwnerKey::from_server_location(number as u32, x, y, z))
-}
-
 fn hex(bytes: [u8; 16]) -> String {
     format!("{:032x}", u128::from_be_bytes(bytes))
 }
@@ -555,7 +563,6 @@ fn carry(id: VolumeId, ticket: TransferTicket) -> Compound {
 
 fn open(host: &mut dyn ServerHost, player: u128, pos: [i32; 3], block: &str) -> Result<(), String> {
     let dimension = host.dimension().to_owned();
-    let at = location(&dimension, pos).ok_or("computers do not work in this dimension")?;
     let player = host.player(player).ok_or("player unavailable")?;
     let player = crate::world_api::snapshot_player(host, player);
     let window = {
@@ -569,9 +576,12 @@ fn open(host: &mut dyn ServerHost, player: u128, pos: [i32; 3], block: &str) -> 
     let screen = {
         let mut guard = world();
         let world = guard.as_mut().ok_or("computer storage unavailable")?;
-        let bound = match world.at(at) {
-            Some(bound) => Some(bound),
-            None => world.store.owner_at(at).map_err(|e| e.to_string())?,
+        let bound = match world.location(&dimension, pos) {
+            Some(at) => match world.at(at) {
+                Some(bound) => Some(bound),
+                None => world.store.owner_at(at).map_err(|e| e.to_string())?,
+            },
+            None => None,
         };
         let (id, owner) = bound.ok_or("this computer has no disk: break it and place it again")?;
         let session = Session {
@@ -617,10 +627,13 @@ pub(crate) fn show_again() {
 /// `item` if nothing was bound; none if the volume cannot be released.
 fn release(dimension: &str, pos: [i32; 3], item: ItemKey) -> Option<ItemStack> {
     let mut stack = ItemStack::of(item);
-    let at = location(dimension, pos)?;
     let detached = {
         let mut guard = world();
         let world = guard.as_mut()?;
+        // A dimension without a number never had a disk.
+        let Some(at) = world.location(dimension, pos) else {
+            return Some(stack);
+        };
         if let Some((id, _)) = world.at(at) {
             world.power_off(id);
         }
@@ -697,11 +710,10 @@ impl ItemPart for Computer {
             .and_then(|c| c.as_nbt().get(&CUSTOM_DATA.into()));
         let carried = carried(custom);
         let placed = (|| {
-            let at = location(host.dimension(), event.pos)
-                .ok_or("computers do not work in this dimension")?;
             let carried = carried.map_err(|()| "the item's data is damaged".to_owned());
             let mut guard = world();
             let world = guard.as_mut().ok_or("computer storage unavailable")?;
+            let at = world.new_location(host.dimension(), event.pos)?;
             // Left from a block that vanished without a drop.
             if let Some((id, _)) = world.at(at) {
                 world.power_off(id);
@@ -714,7 +726,7 @@ impl ItemPart for Computer {
             let taken = world.store.take_place(at, carried?);
             let (id, ..) = taken.map_err(|e| match e {
                 finality_vfs::volume::Error::Conflict => {
-                    "this is a copy: its disk is in use elsewhere".to_owned()
+                    "its disk is in use elsewhere, or was deleted".to_owned()
                 }
                 e => e.to_string(),
             })?;
@@ -751,12 +763,7 @@ pub(crate) fn drops(level: &dyn LevelHost, event: &mut BlockDropsEvent<'_>) {
     let Some(kind) = kinds().iter().find(|k| Some(k.name.as_str()) == block) else {
         return;
     };
-    let dimension = match event.dimension {
-        LevelDimension::Overworld => "minecraft:overworld",
-        LevelDimension::Nether => "minecraft:the_nether",
-        LevelDimension::End => "minecraft:the_end",
-        _ => return,
-    };
+    let dimension = event.dimension.key().id();
     let pos = [event.pos.x, event.pos.y, event.pos.z];
     let Some(stack) = release(dimension, pos, kind.item) else {
         return;
@@ -807,14 +814,14 @@ mod tests {
         inset: [8.0, 34.0, 8.0, 8.0],
     };
     const HERE: [i32; 3] = [1, 2, 3];
-    pub(super) fn overworld(pos: [i32; 3]) -> OwnerKey {
-        location("minecraft:overworld", pos).unwrap()
+    pub(super) fn overworld([x, y, z]: [i32; 3]) -> OwnerKey {
+        OwnerKey::from_server_location(0, x, y, z)
     }
     pub(super) fn new_world(path: &std::path::Path) -> World {
         let dir = Dir::open_ambient_dir(path, ambient_authority()).unwrap();
         let store = VolumeStore::open(&dir).unwrap();
         store.ensure_ownership().unwrap();
-        World::new(store)
+        World::new(store).unwrap()
     }
     fn session(id: VolumeId, name: &str) -> Session {
         Session {
@@ -1043,6 +1050,25 @@ mod tests {
         assert_eq!(carried(None), Ok(None));
         let bad = Tag::Compound([(VOLUME_KEY.into(), Tag::String("x".into()))].into());
         assert_eq!(carried(Some(&bad)), Err(()));
-        assert!(location("example:moon", [0, 0, 0]).is_none());
+    }
+
+    #[test]
+    fn other_dimensions_are_told_apart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut world = new_world(tmp.path());
+        assert_eq!(
+            world.new_location("minecraft:overworld", HERE),
+            Ok(overworld(HERE))
+        );
+        assert_eq!(world.location("example:moon", HERE), None);
+        let moon = world.new_location("example:moon", HERE).unwrap();
+        let mars = world.new_location("example:mars", HERE).unwrap();
+        let (id, owner, _) = world.store.take_place(moon, None).unwrap();
+        assert_eq!(world.store.owner_at(mars).unwrap(), None);
+        assert_eq!(world.store.owner_at(overworld(HERE)).unwrap(), None);
+        drop(world);
+        let world = new_world(tmp.path());
+        let at = world.location("example:moon", HERE).unwrap();
+        assert_eq!(world.store.owner_at(at).unwrap(), Some((id, owner)));
     }
 }

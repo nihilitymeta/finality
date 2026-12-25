@@ -1,6 +1,6 @@
-//! `/recover`: operators list the world's lost disks and get them back as computer items.
-use super::{DIMENSIONS, World, carry, in_use, is_computer, kinds, release, world};
-use finality_vfs::volume::{VolumeId, VolumeStore, ownership::OwnerKey};
+//! `/recover`: operators list the world's lost disks, get them back as computer items, or delete them.
+use super::{World, carry, in_use, is_computer, kinds, release, world};
+use finality_vfs::volume::{VolumeId, ownership::OwnerKey};
 use mod_api::{
     Command, CommandArgumentValue, CommandInvocation, ItemStack, PlayerRef, ServerHost, Text,
 };
@@ -29,7 +29,12 @@ enum Place {
 }
 
 pub(crate) fn commands() -> impl Iterator<Item = Command> {
-    let usages = ["recover [id:word]", "recover list [page:integer]"];
+    let usages = [
+        "recover [id:word]",
+        "recover list [page:integer]",
+        "recover delete <id:word>",
+        "recover delete <id:word> confirm",
+    ];
     let usages = usages.into_iter().filter(|_| in_use());
     usages.map(|usage| Command::op(usage, LEVEL))
 }
@@ -44,7 +49,7 @@ pub(crate) fn run(host: &mut dyn ServerHost, command: &CommandInvocation) -> boo
             .all(|a| names.contains(&a.name.as_str()))
     };
     let ours = match words[..] {
-        ["recover"] => known(&["id"]),
+        ["recover"] | ["recover", "delete"] | ["recover", "delete", "confirm"] => known(&["id"]),
         ["recover", "list"] => known(&["page"]),
         _ => false,
     };
@@ -57,13 +62,16 @@ pub(crate) fn run(host: &mut dyn ServerHost, command: &CommandInvocation) -> boo
         return true;
     }
     let result = match command.argument("id") {
+        Some(CommandArgumentValue::String(id)) if words.contains(&"delete") => {
+            delete(host, id, words.contains(&"confirm"))
+        }
         Some(CommandArgumentValue::String(id)) => give(host, command.player(), id),
         _ => {
             let page = match command.argument("page") {
                 Some(CommandArgumentValue::Integer(page)) => usize::try_from(*page).unwrap_or(1),
                 _ => 1,
             };
-            survey(host).and_then(|disks| with_world(|w| Ok(list(&w.store, &disks, page))))
+            survey(host).and_then(|disks| with_world(|w| Ok(list(w, &disks, page))))
         }
     };
     let _ = match result {
@@ -72,16 +80,19 @@ pub(crate) fn run(host: &mut dyn ServerHost, command: &CommandInvocation) -> boo
     };
     true
 }
-fn with_world<T>(act: impl FnOnce(&World) -> Result<T, String>) -> Result<T, String> {
-    act(world().as_ref().ok_or("computer storage unavailable")?)
+fn with_world<T>(act: impl FnOnce(&mut World) -> Result<T, String>) -> Result<T, String> {
+    act(world().as_mut().ok_or("computer storage unavailable")?)
 }
 
 /// Look for the computers of all disks. Loads no chunks.
 fn survey(host: &dyn ServerHost) -> Result<Vec<(VolumeId, Place)>, String> {
-    let owners = with_world(|w| w.store.owners().map_err(|e| e.to_string()))?;
+    let (owners, dimensions) = with_world(|w| {
+        let owners = w.store.owners().map_err(|e| e.to_string())?;
+        Ok((owners, w.dimensions.clone()))
+    })?;
     let block_at = |at: OwnerKey| {
         let (dimension, pos) = at.server_location();
-        let level = host.level(DIMENSIONS.get(dimension as usize)?)?;
+        let level = host.level(dimensions.get(dimension as usize)?)?;
         level.block(host, pos)
     };
     let place = |at: Option<OwnerKey>| match at.map(|at| (at, block_at(at))) {
@@ -93,10 +104,10 @@ fn survey(host: &dyn ServerHost) -> Result<Vec<(VolumeId, Place)>, String> {
     Ok(owners.into_iter().map(|(id, at)| (id, place(at))).collect())
 }
 
-fn list(store: &VolumeStore, disks: &[(VolumeId, Place)], page: usize) -> String {
+fn list(world: &World, disks: &[(VolumeId, Place)], page: usize) -> String {
     let mut lost = Vec::new();
     for &(id, place) in disks {
-        match store.glance(id) {
+        match world.store.glance(id) {
             _ if matches!(place, Place::InUse(_)) => {}
             Ok((_, false)) => {}
             Ok((saved, true)) => lost.push((id, place, Some(saved))),
@@ -112,13 +123,13 @@ fn list(store: &VolumeStore, disks: &[(VolumeId, Place)], page: usize) -> String
     let mut text = format!("Lost disks: {} (page {page} of {pages})", lost.len());
     for &(id, place, saved) in lost.iter().skip((page - 1) * PAGE).take(PAGE) {
         text += "\n";
-        text += &describe(store, id, place, saved);
+        text += &describe(world, id, place, saved);
     }
-    text + "\nGet one with /recover <id>"
+    text + "\nGet one with /recover <id>, or delete it with /recover delete <id>"
 }
-fn describe(store: &VolumeStore, id: VolumeId, place: Place, saved: Option<SystemTime>) -> String {
+fn describe(world: &World, id: VolumeId, place: Place, saved: Option<SystemTime>) -> String {
     let short = short(id);
-    let disk = match store.load(id) {
+    let disk = match world.store.load(id) {
         Ok(disk) => disk,
         Err(e) => return format!("{short}: cannot be read: {e}"),
     };
@@ -126,9 +137,9 @@ fn describe(store: &VolumeStore, id: VolumeId, place: Place, saved: Option<Syste
     let s = if files == 1 { "" } else { "s" };
     let age = saved.map_or("?".into(), |t| ago(t.elapsed().unwrap_or_default()));
     let place = match place {
-        Place::InUse(at) => format!("in use at {}", spot(at)),
-        Place::Vanished(at) => format!("computer gone from {}", spot(at)),
-        Place::Unloaded(at) => format!("chunk not loaded: {}", spot(at)),
+        Place::InUse(at) => format!("in use at {}", world.spot(at)),
+        Place::Vanished(at) => format!("computer gone from {}", world.spot(at)),
+        Place::Unloaded(at) => format!("chunk not loaded: {}", world.spot(at)),
         Place::Item => "no computer, perhaps in an item".into(),
     };
     // The names at the top tell the disks apart.
@@ -141,10 +152,20 @@ fn describe(store: &VolumeStore, id: VolumeId, place: Place, saved: Option<Syste
 fn short(id: VolumeId) -> String {
     id.to_string()[..SHOWN].into()
 }
-fn spot(at: OwnerKey) -> String {
-    let (dimension, [x, y, z]) = at.server_location();
-    let name = DIMENSIONS.get(dimension as usize).unwrap_or(&"?");
-    format!("{x} {y} {z} in {}", name.trim_start_matches("minecraft:"))
+impl World {
+    fn dimension(&self, at: OwnerKey) -> &str {
+        let name = self.dimensions.get(at.server_location().0 as usize);
+        name.map_or("?", String::as_str)
+    }
+    fn spot(&self, at: OwnerKey) -> String {
+        let (_, [x, y, z]) = at.server_location();
+        let name = self.dimension(at).trim_start_matches("minecraft:");
+        format!("{x} {y} {z} in {name}")
+    }
+}
+fn in_use_at(at: OwnerKey) -> String {
+    let spot = with_world(|w| Ok(w.spot(at)));
+    format!("That disk is in use at {}", spot.unwrap_or_default())
 }
 fn ago(time: Duration) -> String {
     let minutes = time.as_secs() / 60;
@@ -178,12 +199,12 @@ fn give(
     // Nobody recorded which kind of computer it was; a disk works in any.
     let item = kinds().first().ok_or("no computer item")?.item;
     let (stack, given) = match place {
-        Place::InUse(at) => return Err(format!("That disk is in use at {}", spot(at))),
+        Place::InUse(at) => return Err(in_use_at(at)),
         Place::Vanished(at) => {
-            let (dimension, pos) = at.server_location();
-            let dimension = DIMENSIONS.get(dimension as usize).ok_or("no such place")?;
+            let (_, pos) = at.server_location();
+            let dimension = with_world(|w| Ok(w.dimension(at).to_owned()))?;
             let stack =
-                release(dimension, pos, item).ok_or("The disk cannot be released: see the log")?;
+                release(&dimension, pos, item).ok_or("The disk cannot be released: see the log")?;
             (stack, format!("Recovered disk {}", short(id)))
         }
         Place::Unloaded(_) | Place::Item => {
@@ -206,6 +227,43 @@ fn give(
     done.map_err(|e| format!("The item cannot be given, try again: {e:?}"))?;
     Ok(given)
 }
+/// Delete a lost disk for good. Without `confirm` it only says what would go.
+fn delete(host: &dyn ServerHost, name: &str, confirm: bool) -> Result<String, String> {
+    let (id, place) = find(&survey(host)?, name)?;
+    let at = match place {
+        Place::InUse(at) => return Err(in_use_at(at)),
+        Place::Unloaded(at) => {
+            let spot = with_world(|w| Ok(w.spot(at)))?;
+            return Err(format!(
+                "Its computer may still stand at {spot}: go there first, so that the place is loaded"
+            ));
+        }
+        Place::Vanished(at) => Some(at),
+        Place::Item => None,
+    };
+    let done = with_world(|w| {
+        if !confirm {
+            let saved = w.store.glance(id).ok().map(|(saved, _)| saved);
+            let what = describe(w, id, place, saved);
+            let item = match place {
+                Place::Item => "\nIf an item with it still exists, that item loses its disk.",
+                _ => "",
+            };
+            let short = short(id);
+            return Ok(format!(
+                "{what}{item}\nTo delete it for good: /recover delete {short} confirm"
+            ));
+        }
+        // It may still run where its block vanished.
+        w.power_off(id);
+        w.store.delete(id, at).map_err(|e| e.to_string())?;
+        Ok(format!("Deleted disk {}", short(id)))
+    })?;
+    if confirm {
+        log::info!("[computer] deleted disk {id}");
+    }
+    Ok(done)
+}
 
 #[cfg(test)]
 mod tests {
@@ -216,7 +274,8 @@ mod tests {
     #[test]
     fn lost_disks_are_listed() {
         let tmp = tempfile::tempdir().unwrap();
-        let store = new_world(tmp.path()).store;
+        let world = new_world(tmp.path());
+        let store = &world.store;
         let mut disks = Vec::new();
         for x in 0..12 {
             let at = overworld([x, 0, 0]);
@@ -231,20 +290,20 @@ mod tests {
             let place = [Place::Vanished, Place::InUse][usize::from(x == 1)];
             disks.push((id, place(at)));
         }
-        let first = list(&store, &disks, 1);
+        let first = list(&world, &disks, 1);
         assert!(
             first.starts_with("Lost disks: 10 (page 1 of 2)\n"),
             "{first}"
         );
         assert_eq!(first.lines().count(), PAGE + 2);
-        let all = first + &list(&store, &disks, 99);
+        let all = first + &list(&world, &disks, 99);
         let want = "1 file, just now, computer gone from 2 0 0 in overworld: note2\n";
         assert!(all.contains(want), "{all}");
         assert!(
             !all.contains("note1\n") && !all.contains(" 0 0 0 "),
             "{all}"
         );
-        assert_eq!(list(&store, &disks[..2], 1), "No lost disks");
+        assert_eq!(list(&world, &disks[..2], 1), "No lost disks");
         assert_eq!(find(&disks, &short(disks[3].0)), Ok(disks[3]));
         assert!(find(&disks, "").is_err() && find(&disks, "xyz").is_err());
     }
