@@ -858,10 +858,12 @@ impl LuauRuntime {
         }
     }
 
-    /// Dispatches a registered command invocation by matching `CommandSpec`.
+    /// Runs the handler of the usage that was typed. `permission` is the level the command runs at: several usages may
+    /// share their words, and the game only checked that one of them is allowed.
     pub fn dispatch_command(
         &self,
         invocation: &mod_api::CommandInvocation,
+        permission: u8,
         player_table: Option<Table>,
     ) -> (bool, Vec<String>, Vec<PendingAction>) {
         let matched = {
@@ -869,7 +871,7 @@ impl LuauRuntime {
             b.registry
                 .commands
                 .iter()
-                .find(|c| c.spec.matches(invocation))
+                .find(|c| c.spec.perm_level <= permission && c.spec.matches(invocation))
                 .and_then(|c| {
                     self.lua
                         .registry_value::<Function>(&c.handler)

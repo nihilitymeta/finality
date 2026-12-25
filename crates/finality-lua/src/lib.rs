@@ -602,7 +602,7 @@ impl Hooks for FinalityLua {
                 let snap = world_api::snapshot_player(host, p);
                 runtime::player_to_lua(rt.lua(), &snap).ok()
             });
-            rt.dispatch_command(event.command, player_tbl)
+            rt.dispatch_command(event.command, event.source.permission().level(), player_tbl)
         };
         for line in feedback {
             let _ = host.commands().feedback(Text::literal(line));
