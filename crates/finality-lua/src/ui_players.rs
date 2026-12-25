@@ -5,7 +5,14 @@
 //! was declared for everyone is kept and sent to players who join later.
 
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::time::Duration;
+
+/// Time one player's UI events may take in a server tick. What is left waits for the next one, so a client that sends
+/// events without end slows down its own windows, not the server.
+const EVENT_TIME: Duration = Duration::from_millis(5);
+/// UI events kept for a player; more are dropped. A second of moving the mouse is about 200.
+const MAX_EVENTS: usize = 512;
 
 /// One player's panels and unsent operations.
 #[derive(Default)]
@@ -14,6 +21,10 @@ struct PlayerUi {
     /// Panels this player has, and whether each is open.
     panels: BTreeMap<String, bool>,
     outbox: Vec<Value>,
+    /// UI events from this player's client that have not run yet, oldest first.
+    events: VecDeque<Value>,
+    /// How long their events took in this server tick.
+    spent: Duration,
 }
 
 #[derive(Default)]
@@ -110,6 +121,46 @@ impl UiPlayers {
         if let Some(open) = self.players.get_mut(uuid).and_then(|ui| ui.panels.get_mut(id)) {
             *open = false;
         }
+    }
+
+    /// Whether more events from this player would be dropped.
+    pub fn events_full(&self, uuid: &str) -> bool {
+        self.players.get(uuid).is_none_or(|ui| ui.events.len() >= MAX_EVENTS)
+    }
+
+    /// Queues UI events from a player's client. Only the newest size of a canvas counts.
+    pub fn push_events(&mut self, uuid: &str, events: Vec<Value>) {
+        let Some(ui) = self.players.get_mut(uuid) else { return };
+        for event in events {
+            if field(&event, "kind") == "canvas_resize" {
+                let same = |old: &Value| ["kind", "panel_id", "widget_id"].iter().all(|f| field(old, f) == field(&event, f));
+                if let Some(index) = ui.events.iter().position(same) {
+                    ui.events.remove(index);
+                }
+            }
+            if ui.events.len() < MAX_EVENTS {
+                ui.events.push_back(event);
+            }
+        }
+    }
+
+    /// The player's next event, unless their events have used up this tick's time.
+    pub fn next_event(&mut self, uuid: &str) -> Option<Value> {
+        let ui = self.players.get_mut(uuid)?;
+        if ui.spent >= EVENT_TIME { None } else { ui.events.pop_front() }
+    }
+
+    /// Notes how long an event of the player took.
+    pub fn event_took(&mut self, uuid: &str, time: Duration) {
+        if let Some(ui) = self.players.get_mut(uuid) {
+            ui.spent += time;
+        }
+    }
+
+    /// A new server tick: everyone has their time again. Answers who has events waiting.
+    pub fn next_tick(&mut self) -> Vec<String> {
+        self.players.values_mut().for_each(|ui| ui.spent = Duration::ZERO);
+        self.players.iter().filter(|(_, ui)| !ui.events.is_empty()).map(|(uuid, _)| uuid.clone()).collect()
     }
 
     /// Takes the unsent operations of one player.
@@ -232,6 +283,35 @@ mod tests {
         ui.emit(json!({ "op": "remove", "id": "map" }), None);
         ui.join("4", "Di");
         assert_eq!(kinds(&mut ui, "4"), ["clear"]);
+    }
+
+    #[test]
+    fn a_player_who_floods_events_only_waits_longer_themselves() {
+        let mut ui = UiPlayers::default();
+        ui.join("1", "Ann");
+        ui.join("2", "Bo");
+        let event = |kind: &str, n: usize| json!({ "panel_id": "w", "widget_id": "canvas", "kind": kind, "value": n });
+        // Sizes replace each other, whatever comes between them.
+        ui.push_events("1", (0..400).flat_map(|n| [event("canvas_resize", n), event("canvas_key", n)]).collect());
+        let mut seen = Vec::new();
+        while let Some(event) = ui.next_event("1") {
+            seen.push(event);
+        }
+        assert_eq!(seen.len(), 401);
+        assert_eq!(seen[399], event("canvas_resize", 399));
+
+        ui.push_events("1", (0..5000).map(|n| event("canvas_key", n)).collect());
+        assert!(ui.events_full("1") && !ui.events_full("2") && ui.events_full("nobody"));
+        let mut ran = 0;
+        while ui.next_event("1").is_some() {
+            ran += 1;
+            ui.event_took("1", Duration::from_millis(2));
+        }
+        assert_eq!(ran, 3, "5 ms are used up after three events of 2 ms");
+        ui.push_events("2", vec![event("canvas_key", 7)]);
+        assert_eq!(ui.next_event("2"), Some(event("canvas_key", 7)), "someone else's time is their own");
+        assert_eq!(ui.next_tick(), ["1"]);
+        assert_eq!(ui.next_event("1"), Some(event("canvas_key", 3)), "the rest goes on in order");
     }
 
     #[test]

@@ -111,6 +111,8 @@ pub struct SharedBridge {
     pub ui: UiPlayers,
     /// Entity IDs whose `EntityAiState` changed in memory and need committing to NBT.
     pub dirty_states: HashSet<u32>,
+    /// The entities of each level as its tick ended, until the server tick publishes them.
+    pub(crate) level_entities: Vec<(mod_api::LevelRef, Vec<crate::world_api::NearbyEntitySnapshot>)>,
 }
 
 /// The sandboxed Luau runtime owning the VM, loaded packages, and registry generation.
@@ -955,6 +957,16 @@ impl LuauRuntime {
             .load(include_str!("ui.luau"))
             .set_name("=horizon.ui")
             .call((emit, on_action, viewers, log))
+    }
+
+    /// Runs a player's waiting UI events until none is left or their time in this tick is used up.
+    pub fn run_player_events(&self, player: &PlayerSnapshot) {
+        loop {
+            let Some(event) = self.bridge.lock().unwrap().ui.next_event(&player.uuid) else { return };
+            let start = std::time::Instant::now();
+            self.dispatch_player_action(player, event);
+            self.bridge.lock().unwrap().ui.event_took(&player.uuid, start.elapsed());
+        }
     }
 
     /// Handles one `PanelAction` a player's client sent: checks that it is about a panel this

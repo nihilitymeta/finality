@@ -10,7 +10,7 @@ use crate::runtime::{
 };
 use crate::state::{lua_table_to_state, state_to_lua_table};
 use crate::sight::{BUDGET_MESSAGE, SightScan};
-use crate::world_api::{collect_nearby, collect_players, is_opaque_block_id, surface_height_at};
+use crate::world_api::{collect_nearby, collect_players, is_opaque_block_id, merge_nearby, surface_height_at};
 use mlua::{Function, Table, Value};
 use mod_api::{BlockKey, Goal, GoalContext, GoalFlags};
 use std::sync::{Arc, Mutex};
@@ -155,7 +155,7 @@ impl LuauGoal {
         let neighbors = move |r: f64| {
             if !r.is_finite() || r < 0.0 { return Vec::new(); }
             let live = level_opt.map(|lvl| collect_nearby(host, lvl, entity_id, pos, r)).unwrap_or_default();
-            if live.is_empty() { pop.nearby(entity_id, pos, r) } else { live }
+            merge_nearby(live, pop.nearby(entity_id, pos, r))
         };
         // One ray budget and one set of read caches per callback; see `sight.rs`.
         let sight = SightScan::<BlockKey>::new();

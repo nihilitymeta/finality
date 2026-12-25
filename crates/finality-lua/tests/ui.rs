@@ -20,9 +20,8 @@ fn write(root: &Path, rel: &str, content: impl AsRef<[u8]>) {
     fs::write(path, content).unwrap();
 }
 
-/// A UI event from a player's client.
-fn event(rt: &LuauRuntime, name: &str, id: &str, kind: &str, value: Value) {
-    let player = PlayerSnapshot {
+fn player(name: &str) -> PlayerSnapshot {
+    PlayerSnapshot {
         entity_id: 1,
         name: name.into(),
         uuid: name.into(),
@@ -34,8 +33,12 @@ fn event(rt: &LuauRuntime, name: &str, id: &str, kind: &str, value: Value) {
         held_item: None,
         effects: Vec::new(),
         armor: Vec::new(),
-    };
-    rt.dispatch_player_action(&player, json!({ "panel_id": id, "widget_id": "canvas", "kind": kind, "value": value }));
+    }
+}
+
+/// A UI event from a player's client.
+fn event(rt: &LuauRuntime, name: &str, id: &str, kind: &str, value: Value) {
+    rt.dispatch_player_action(&player(name), json!({ "panel_id": id, "widget_id": "canvas", "kind": kind, "value": value }));
 }
 
 fn of<'a>(ops: &'a [Value], op: &str) -> Vec<&'a Value> {
@@ -177,6 +180,10 @@ fn each_player_has_their_own_view() {
     }
     event(&rt, "bo", "w", "canvas_click", json!("x"));
     assert!(texts("bo").is_empty());
+    size("bo", json!(90000));
+    assert_eq!(texts("bo"), ["bo 8192"], "no more than any screen has");
+    size("bo", json!(200));
+    assert_eq!(texts("bo"), ["bo 200"]);
 
     // Closing a window is each player's own business.
     event(&rt, "ann", "w", "close", Value::Null);
@@ -258,4 +265,51 @@ fn a_computer_must_be_a_block_of_the_mod_itself() {
     write(dir.path(), "scripts/init.luau", script);
     let rt = LuauRuntime::new(vec![ScriptPackage { mod_id: "demo".into(), path: dir.path().into() }]).unwrap();
     assert_eq!(rt.bridge().lock().unwrap().last_error, None);
+}
+
+/// A client that sends events without end, to a window whose script is slow, uses up its own time and nobody else's.
+#[test]
+fn one_player_cannot_hold_up_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = r#"
+        local win = horizon.ui.window({ id = "w" })
+        local seen = {}
+        win:canvas(function(g) for _ = 1, 300000 do end g:text(0, 0, tostring(g.width), {}) end)
+        win:on("key", function(e)
+            for _ = 1, 300000 do end
+            seen[e.player.name] = (seen[e.player.name] or 0) + 1
+            horizon.log(`{e.player.name} {e.key}`)
+        end)
+    "#;
+    write(dir.path(), "scripts/init.luau", script);
+    let rt = LuauRuntime::new(vec![ScriptPackage { mod_id: "slow".into(), path: dir.path().to_owned() }]).unwrap();
+    for name in ["ann", "bo"] {
+        join(&rt, name);
+        event(&rt, name, "w", "canvas_resize", json!({ "width": 100, "height": 50 }));
+        sent(&rt, name);
+    }
+    let from_client = |kind: &str, value: Value| json!({ "panel_id": "w", "widget_id": "canvas", "kind": kind, "value": value });
+    let logs = || std::mem::take(&mut rt.bridge().lock().unwrap().logs);
+    let push = |name: &str, events: Vec<Value>| rt.bridge().lock().unwrap().ui.push_events(name, events);
+
+    // Five hundred redraws in one packet are one.
+    push("ann", (1..=500).map(|n| from_client("canvas_resize", json!({ "width": n, "height": 50 }))).collect());
+    rt.run_player_events(&player("ann"));
+    let drawn = sent(&rt, "ann");
+    assert_eq!((drawn.len(), &drawn[0]["draw"][0]["text"]), (1, &json!("500")));
+
+    rt.bridge().lock().unwrap().ui.next_tick();
+    push("ann", (0..500).map(|n| from_client("canvas_key", json!({ "key": n.to_string() }))).collect());
+    rt.run_player_events(&player("ann"));
+    let first = logs().len();
+    assert!((1..400).contains(&first), "{first} of 500 slow events in one tick");
+    // Her time is up until the next tick; his is not.
+    rt.run_player_events(&player("ann"));
+    assert!(logs().is_empty());
+    push("bo", vec![from_client("canvas_key", json!({ "key": "a" }))]);
+    rt.run_player_events(&player("bo"));
+    assert_eq!(logs(), ["bo a"]);
+    assert_eq!(rt.bridge().lock().unwrap().ui.next_tick(), ["ann"]);
+    rt.run_player_events(&player("ann"));
+    assert_eq!(logs()[0], format!("ann {first}"), "nothing is lost or out of order");
 }

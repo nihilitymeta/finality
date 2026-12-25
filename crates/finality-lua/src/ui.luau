@@ -122,7 +122,8 @@ local function handle(win, action)
 		-- The numbers come from the player's client.
 		local width, height = tonumber(event.width), tonumber(event.height)
 		if width and height and width >= 0 and height >= 0 and width <= 100000 and height <= 100000 then
-			win._sizes[player.uuid] = { width, height }
+			-- Larger than any screen; a draw function may do work for every line that fits.
+			win._sizes[player.uuid] = { math.min(width, 8192), math.min(height, 8192) }
 			win:redraw(player)
 		end
 	elseif kind == "close" then
