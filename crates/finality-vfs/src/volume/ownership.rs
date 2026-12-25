@@ -10,9 +10,12 @@ use std::collections::HashSet;
 use std::io::{self, Read, Write};
 
 const INDEX: &str = "owners-v1";
-const MAGIC: &[u8; 8] = b"FVOWN\0\0\x02";
+const MAGIC: &[u8; 8] = b"FVOWN\0\0\x03";
+/// Without who placed a volume and whether it is locked. Still read.
+const MAGIC_2: &[u8; 8] = b"FVOWN\0\0\x02";
 const MAX_ENTRIES: usize = 4096;
-const RECORD: usize = 49;
+const RECORD: usize = 66;
+const RECORD_2: usize = 49;
 const MAX_BYTES: usize = 20 + MAX_ENTRIES * RECORD;
 
 /// Opaque bounded placement identity supplied by trusted server code.
@@ -81,10 +84,19 @@ enum State {
     Placed(OwnerHandle),
     Detached(TransferTicket),
 }
+/// Who may use a volume. Kept here, enforced by the host.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Access {
+    /// The player who placed it, by UUID; while it is locked, the one who had placed it then.
+    pub placer: Option<u128>,
+    /// Only for the placer.
+    pub locked: bool,
+}
 #[derive(Clone, Copy, Debug)]
 struct Entry {
     id: VolumeId,
     state: State,
+    access: Access,
 }
 fn invalid() -> Error {
     Error::Io(io::Error::new(
@@ -116,16 +128,23 @@ fn encode(entries: &[Entry]) -> Vec<u8> {
                 out.extend_from_slice(&[0; 16]);
             }
         }
+        out.push(u8::from(e.access.locked));
+        out.extend_from_slice(&e.access.placer.unwrap_or(0).to_be_bytes());
     }
     out.extend_from_slice(&checksum(&out).to_le_bytes());
     out
 }
 fn decode(bytes: &[u8]) -> Result<Vec<Entry>, Error> {
-    if bytes.len() < 20 || &bytes[..8] != MAGIC {
+    let record = match bytes.get(..8) {
+        Some(magic) if magic == MAGIC => RECORD,
+        Some(magic) if magic == MAGIC_2 => RECORD_2,
+        _ => return Err(invalid()),
+    };
+    if bytes.len() < 20 {
         return Err(invalid());
     }
     let count = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
-    if count > MAX_ENTRIES || bytes.len() != 20 + count * RECORD {
+    if count > MAX_ENTRIES || bytes.len() != 20 + count * record {
         return Err(invalid());
     }
     let end = bytes.len() - 8;
@@ -134,7 +153,7 @@ fn decode(bytes: &[u8]) -> Result<Vec<Entry>, Error> {
     }
     let mut entries: Vec<Entry> = Vec::with_capacity(count);
     let (mut ids, mut places, mut tickets) = (HashSet::new(), HashSet::new(), HashSet::new());
-    for r in bytes[12..end].chunks_exact(RECORD) {
+    for r in bytes[12..end].chunks_exact(record) {
         let id = VolumeId(r[..16].try_into().unwrap());
         let value = r[17..33].try_into().unwrap();
         let generation = r[33..49].try_into().unwrap();
@@ -146,6 +165,17 @@ fn decode(bytes: &[u8]) -> Result<Vec<Entry>, Error> {
             1 if generation == [0; 16] => State::Detached(TransferTicket(value)),
             _ => return Err(invalid()),
         };
+        let access = match r.get(RECORD_2..) {
+            Some([locked @ 0..=1, placer @ ..]) => {
+                let placer = u128::from_be_bytes(placer.try_into().map_err(|_| invalid())?);
+                Access {
+                    placer: (placer != 0).then_some(placer),
+                    locked: *locked == 1,
+                }
+            }
+            Some([_, ..]) => return Err(invalid()),
+            _ => Access::default(),
+        };
         let new = match state {
             State::Placed(handle) => places.insert(handle.location.0),
             State::Detached(ticket) => tickets.insert(ticket.0),
@@ -153,7 +183,7 @@ fn decode(bytes: &[u8]) -> Result<Vec<Entry>, Error> {
         if !new || !ids.insert(id) {
             return Err(invalid());
         }
-        entries.push(Entry { id, state });
+        entries.push(Entry { id, state, access });
     }
     Ok(entries)
 }
@@ -302,6 +332,7 @@ impl VolumeStore {
         entries.push(Entry {
             id,
             state: State::Placed(handle),
+            access: Access::default(),
         });
         self.commit_owners(&entries)?;
         Ok(handle)
@@ -401,10 +432,13 @@ impl VolumeStore {
             return Err(Error::Full);
         }
         let ticket = TransferTicket(random_id()?.0);
+        let access = entries.iter().find(|e| e.id == id).map(|e| e.access);
         let copy = self.create_with(&self.load(id)?)?;
         entries.push(Entry {
             id: copy,
             state: State::Detached(ticket),
+            // A lock holds for the copy too.
+            access: access.unwrap_or_default(),
         });
         match self.commit_owners(&entries) {
             Ok(()) => Ok((copy, ticket)),
@@ -429,11 +463,41 @@ impl VolumeStore {
         });
         Ok(found)
     }
-    /// Bind a location in one step: to the volume a ticket stands for, or to a new one. A volume
-    /// still bound there is detached and returned. Nothing changes if the ticket is not valid or
-    /// the ledger is full.
+    /// Who may use a volume.
+    pub fn access(&self, id: VolumeId) -> Result<Access, Error> {
+        let _g = self.lock()?;
+        let entries = self.read_owners()?;
+        let entry = entries.iter().find(|e| e.id == id);
+        Ok(entry.ok_or(Error::Conflict)?.access)
+    }
+    /// Lock or unlock a volume for its placer. The host checks who may.
+    pub fn set_locked(&self, id: VolumeId, owner: OwnerHandle, locked: bool) -> Result<(), Error> {
+        let _g = self.lock()?;
+        let mut entries = self.read_owners()?;
+        let entry = entries
+            .iter_mut()
+            .find(|e| e.id == id && e.state == State::Placed(owner))
+            .ok_or(Error::Conflict)?;
+        if locked && entry.access.placer.is_none() {
+            return Err(Error::Conflict);
+        }
+        entry.access.locked = locked;
+        self.commit_owners(&entries)
+    }
+    /// `take_place_by` nobody.
     pub fn take_place(
         &self,
+        location: OwnerKey,
+        carried: Option<(VolumeId, TransferTicket)>,
+    ) -> Result<(VolumeId, OwnerHandle, Option<VolumeId>), Error> {
+        self.take_place_by(None, location, carried)
+    }
+    /// Bind a location in one step: to the volume a ticket stands for, or to a new one. A volume
+    /// still bound there is detached and returned. Nothing changes if the ticket is not valid or
+    /// the ledger is full. The volume becomes the placer's, unless it is locked.
+    pub fn take_place_by(
+        &self,
+        placer: Option<u128>,
         location: OwnerKey,
         carried: Option<(VolumeId, TransferTicket)>,
     ) -> Result<(VolumeId, OwnerHandle, Option<VolumeId>), Error> {
@@ -469,12 +533,20 @@ impl VolumeStore {
         let state = State::Placed(handle);
         let id = match entry {
             Some(entry) => {
-                entries[entry].state = state;
-                entries[entry].id
+                let entry = &mut entries[entry];
+                entry.state = state;
+                if !entry.access.locked {
+                    entry.access.placer = placer;
+                }
+                entry.id
             }
             None => {
                 let id = self.create()?;
-                entries.push(Entry { id, state });
+                let access = Access {
+                    placer,
+                    locked: false,
+                };
+                entries.push(Entry { id, state, access });
                 id
             }
         };
@@ -743,6 +815,58 @@ mod tests {
         assert_eq!(s.owners().unwrap().len(), 2);
     }
     #[test]
+    fn a_lock_stays_with_the_volume() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        s.ensure_ownership().unwrap();
+        let access = |placer, locked| Access { placer, locked };
+        let (id, owner, _) = s.take_place_by(Some(7), key(1), None).unwrap();
+        assert_eq!(s.access(id).unwrap(), access(Some(7), false));
+        // Whoever places it next has it, while it is not locked.
+        let (_, ticket) = s.detach_at(key(1)).unwrap().unwrap();
+        assert!(s.set_locked(id, owner, true).is_err());
+        let carried = Some((id, ticket));
+        let (_, owner, _) = s.take_place_by(Some(8), key(1), carried).unwrap();
+        assert_eq!(s.access(id).unwrap(), access(Some(8), false));
+        s.set_locked(id, owner, true).unwrap();
+        let (_, ticket) = s.detach_at(key(1)).unwrap().unwrap();
+        let (copy, _) = s.copy_detached(id).unwrap();
+        s.take_place_by(Some(9), key(2), Some((id, ticket)))
+            .unwrap();
+        drop(s);
+        let s = store(dir.path());
+        assert_eq!(s.access(id).unwrap(), access(Some(8), true));
+        assert_eq!(s.access(copy).unwrap(), access(Some(8), true));
+        // Nobody could open it again.
+        let (id, owner, _) = s.take_place(key(3), None).unwrap();
+        assert!(s.set_locked(id, owner, true).is_err());
+    }
+    #[test]
+    fn ledgers_without_locks_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        s.ensure_ownership().unwrap();
+        let (a, owner, _) = s.take_place_by(Some(7), key(1), None).unwrap();
+        let (b, ..) = s.take_place(key(2), None).unwrap();
+        let (_, ticket) = s.detach_at(key(2)).unwrap().unwrap();
+        // As version 2 wrote it.
+        let file = dir.path().join("finality-volumes").join(INDEX);
+        let now = std::fs::read(&file).unwrap();
+        let mut old = MAGIC_2.to_vec();
+        old.extend(&now[8..12]);
+        for record in now[12..now.len() - 8].chunks(RECORD) {
+            old.extend(&record[..RECORD_2]);
+        }
+        old.extend(checksum(&old).to_le_bytes());
+        std::fs::write(&file, old).unwrap();
+        s.check_owner(a, owner).unwrap();
+        assert_eq!(s.access(a).unwrap(), Access::default());
+        s.take_place_by(Some(8), key(2), Some((b, ticket))).unwrap();
+        assert_eq!(s.access(b).unwrap().placer, Some(8));
+        assert_eq!(&std::fs::read(&file).unwrap()[..8], MAGIC);
+        s.check_owner(a, owner).unwrap();
+    }
+    #[test]
     fn deleting_needs_the_right_place() {
         let dir = tempfile::tempdir().unwrap();
         let s = store(dir.path());
@@ -797,6 +921,7 @@ mod tests {
         let mut all = s.read_owners().unwrap();
         while all.len() < MAX_ENTRIES {
             all.push(Entry {
+                access: Access::default(),
                 id: random_id().unwrap(),
                 state: State::Detached(TransferTicket(random_id().unwrap().0)),
             });

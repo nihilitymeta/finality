@@ -35,6 +35,10 @@ const TEXT_BYTES: usize = 256;
 /// about 6 µs each. An ordinary screen has fewer than 100.
 const PIECES_PER_TICK: usize = 1000;
 const PASTE_BYTES: usize = 16 * 1024;
+/// Permission level that may use and unlock locked computers, as for `/recover`.
+const OPERATOR: u8 = 4;
+/// Ticks between changes of a lock by one player: each is written to disk at once.
+const LOCK_TICKS: u64 = 10;
 
 /// What a script said about a block.
 pub(crate) struct Definition {
@@ -118,6 +122,19 @@ struct Session {
     pos: [i32; 3],
     /// Left in this tick.
     inputs: usize,
+    /// UUID.
+    player: u128,
+    operator: bool,
+    lock: Lock,
+    /// The tick from which the lock may be changed.
+    lock_from: u64,
+}
+/// What a player is told about the lock of the computer they use.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Lock {
+    locked: bool,
+    /// They may change it.
+    yours: bool,
 }
 /// A computer that is on. Its programs run on the `finality_computer` threads.
 struct Machine {
@@ -349,7 +366,7 @@ impl World {
             {
                 machine.shown = self.tick;
                 self.ahead += machine.screen.rows.iter().map(Vec::len).sum::<usize>();
-                let screen = Update::Screen(picture(&machine.screen));
+                let screen = Update::Screen(picture(&machine.screen, session.lock));
                 updates.push((uuid.clone(), session.block.clone(), screen));
             }
         }
@@ -368,6 +385,17 @@ impl World {
         if let Some((_, session)) = self.sessions.iter().find(other) {
             return Err(format!("{} is using this computer", session.name));
         }
+        let access = self.store.access(id).map_err(|e| e.to_string())?;
+        let own = access.placer == Some(session.player);
+        if access.locked && !own && !session.operator {
+            return Err("this computer is locked".into());
+        }
+        session.lock = Lock {
+            locked: access.locked,
+            // Without a placer nobody could use it.
+            yours: access.placer.is_some() && (own || session.operator),
+        };
+        let lock = session.lock;
         self.power_on(id, owner)?;
         let size = (uuid.to_owned(), session.window.clone());
         if let (Some(&(rows, cols)), Some(m), Some(shells)) =
@@ -383,8 +411,37 @@ impl World {
         if let Some(before) = before.filter(|b| b.window != window) {
             self.closing.push((uuid.into(), before.block));
         }
-        let screen = self.machines.get(&id).map(|m| picture(&m.screen));
+        let screen = self.machines.get(&id).map(|m| picture(&m.screen, lock));
         Ok(screen.unwrap_or_default())
+    }
+
+    /// Lock or unlock the computer a player uses, for a script of `mod_id`. Says whether it is
+    /// now as wanted.
+    fn set_locked(&mut self, uuid: &str, mod_id: &str, locked: bool) -> bool {
+        let Some(session) = self.sessions.get_mut(uuid) else {
+            return false;
+        };
+        let theirs = session.block.split(':').next() == Some(mod_id);
+        if !theirs || !session.lock.yours {
+            return false;
+        }
+        if session.lock.locked == locked {
+            return true;
+        }
+        let Some(machine) = self.machines.get_mut(&session.id) else {
+            return false;
+        };
+        if self.tick < session.lock_from {
+            return false;
+        }
+        session.lock_from = self.tick + LOCK_TICKS;
+        if let Err(e) = self.store.set_locked(session.id, machine.owner, locked) {
+            log::error!("[computer] volume {}: lock not changed: {e}", session.id);
+            return false;
+        }
+        session.lock.locked = locked;
+        machine.changed = true;
+        true
     }
 
     /// Something a player's client says happened in the computer's window. Nothing in it is
@@ -476,7 +533,7 @@ fn saver(
     }
 }
 /// A screen for scripts: rows of `{column, width, text, color?, background?}`.
-fn picture(screen: &Screen) -> Value {
+fn picture(screen: &Screen, lock: Lock) -> Value {
     let color = |c: Option<[u8; 3]>| c.map(|[r, g, b]| format!("#{r:02x}{g:02x}{b:02x}"));
     let row = |row: &Vec<finality_computer::Span>| {
         let spans = row.iter().map(|s| {
@@ -492,6 +549,8 @@ fn picture(screen: &Screen) -> Value {
     };
     json!({
         "rows": screen.rows.iter().map(row).collect::<Vec<_>>(),
+        "locked": lock.locked,
+        "may_lock": lock.yours,
         "cursor": screen.cursor.map(|(row, column)| json!({ "row": row, "column": column })),
     })
 }
@@ -563,7 +622,9 @@ fn carry(id: VolumeId, ticket: TransferTicket) -> Compound {
 
 fn open(host: &mut dyn ServerHost, player: u128, pos: [i32; 3], block: &str) -> Result<(), String> {
     let dimension = host.dimension().to_owned();
+    let uuid = player;
     let player = host.player(player).ok_or("player unavailable")?;
+    let operator = player.permission_level(host).unwrap_or(0) >= OPERATOR;
     let player = crate::world_api::snapshot_player(host, player);
     let window = {
         let rt = crate::runtime()?;
@@ -592,6 +653,10 @@ fn open(host: &mut dyn ServerHost, player: u128, pos: [i32; 3], block: &str) -> 
             dimension,
             pos,
             inputs: 0,
+            player: uuid,
+            operator,
+            lock: Lock::default(),
+            lock_from: 0,
         };
         world.enter(&player.uuid, session, owner)?
     };
@@ -603,6 +668,11 @@ pub(crate) fn leave(uuid: &str) {
         world.sessions.remove(uuid);
         world.sizes.retain(|(who, _), _| who != uuid);
     }
+}
+pub(crate) fn set_locked(uuid: &str, mod_id: &str, locked: bool) -> bool {
+    let mut world = world();
+    let world = world.as_mut();
+    world.is_some_and(|w| w.set_locked(uuid, mod_id, locked))
 }
 pub(crate) fn act(
     player: &PlayerSnapshot,
@@ -709,6 +779,7 @@ impl ItemPart for Computer {
             .components()
             .and_then(|c| c.as_nbt().get(&CUSTOM_DATA.into()));
         let carried = carried(custom);
+        let placer = event.placer.and_then(|p| p.entity().known_uuid(host));
         let placed = (|| {
             let carried = carried.map_err(|()| "the item's data is damaged".to_owned());
             let mut guard = world();
@@ -723,7 +794,7 @@ impl ItemPart for Computer {
             if let Some((orphan, _)) = orphan {
                 log::warn!("[computer] orphaned volume {orphan}: its block vanished");
             }
-            let taken = world.store.take_place(at, carried?);
+            let taken = world.store.take_place_by(placer, at, carried?);
             let (id, ..) = taken.map_err(|e| match e {
                 finality_vfs::volume::Error::Conflict => {
                     "its disk is in use elsewhere, or was deleted".to_owned()
@@ -832,6 +903,10 @@ mod tests {
             dimension: "minecraft:overworld".into(),
             pos: HERE,
             inputs: INPUTS_PER_TICK,
+            player: name.bytes().map(u128::from).sum(),
+            operator: false,
+            lock: Lock::default(),
+            lock_from: 0,
         }
     }
     fn player(uuid: &str, position: [f64; 3]) -> PlayerSnapshot {
@@ -987,6 +1062,52 @@ mod tests {
         world.receive();
         assert!(!text(&world, b).contains("astray"));
         world.enter("bo", session(a, "Bo"), owner_a).unwrap();
+    }
+
+    #[test]
+    fn a_locked_computer_is_its_placers() {
+        if !finality_computer::available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let mut world = new_world(tmp.path());
+        let ann = session("00000000000000000000000000000000".parse().unwrap(), "Ann").player;
+        let place = |w: &World, carried| w.store.take_place_by(Some(ann), overworld(HERE), carried);
+        let (id, owner, _) = place(&world, None).unwrap();
+        // Anyone may use it, but not lock it.
+        let screen = world.enter("bo", session(id, "Bo"), owner).unwrap();
+        assert_eq!(
+            (&screen["locked"], &screen["may_lock"]),
+            (&json!(false), &json!(false))
+        );
+        assert!(!world.set_locked("bo", "test", true));
+        world.sessions.clear();
+        let screen = world.enter("ann", session(id, "Ann"), owner).unwrap();
+        assert_eq!(screen["may_lock"], true);
+        assert!(!world.set_locked("ann", "other", true) && !world.set_locked("cy", "test", true));
+        assert!(world.set_locked("ann", "test", true));
+        assert!(world.set_locked("ann", "test", true), "it is");
+        assert!(!world.set_locked("ann", "test", false), "too soon");
+        world.sessions.clear();
+        let refused = world.enter("bo", session(id, "Bo"), owner);
+        assert_eq!(refused, Err("this computer is locked".into()));
+        // Taking it away does not help.
+        world.power_off(id);
+        let carried = world.store.detach_at(overworld(HERE)).unwrap();
+        let at = overworld(HERE);
+        let (_, owner, _) = world.store.take_place_by(Some(1), at, carried).unwrap();
+        assert!(world.enter("bo", session(id, "Bo"), owner).is_err());
+        assert!(!world.machines.contains_key(&id));
+        let mut operator = session(id, "Op");
+        operator.operator = true;
+        let screen = world.enter("op", operator, owner).unwrap();
+        assert_eq!(
+            (&screen["locked"], &screen["may_lock"]),
+            (&json!(true), &json!(true))
+        );
+        assert!(world.set_locked("op", "test", false));
+        world.sessions.clear();
+        world.enter("bo", session(id, "Bo"), owner).unwrap();
     }
 
     #[test]

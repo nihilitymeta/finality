@@ -205,4 +205,5 @@ Example: [`finality/examples/custom_ui/`](../examples/custom_ui/README.md).
 
 ## Computers
 
-`horizon.computer(block, options)` turns a mod's block into a working computer: see [`computers.md`](computers.md).
+`horizon.computer(block, options)` turns a mod's block into a working computer, and
+`horizon.computer_lock(player, locked)` locks the one a player is using: see [`computers.md`](computers.md).
