@@ -16,10 +16,24 @@ use std::time::{Duration, Instant};
 /// macOS's Metal it stalled: offscreen at render distance 12, a tenth to a half of the frame rate
 /// with 20-180 ms p99 frames, against the same binary without it. Windows is not measured yet.
 pub fn wanted() -> bool {
-    match std::env::var("HORIZON_SUBMIT_THREAD").as_deref() {
-        Ok("0") => false,
-        Ok("1") => true,
-        _ => cfg!(target_os = "linux"),
+    wanted_for(wgpu::Backend::Vulkan)
+}
+
+/// Whether frames go to the submit thread for `backend`, unless `HORIZON_SUBMIT_THREAD` says
+/// (`0` off, `1` on). Disabled by default on OpenGL because GL contexts are thread-local and
+/// cannot safely submit or present from another thread.
+pub fn wanted_for(backend: wgpu::Backend) -> bool {
+    wanted_for_setting(
+        backend,
+        std::env::var("HORIZON_SUBMIT_THREAD").ok().as_deref(),
+    )
+}
+
+fn wanted_for_setting(backend: wgpu::Backend, setting: Option<&str>) -> bool {
+    match setting {
+        Some("0") => false,
+        Some("1") => true,
+        _ => cfg!(target_os = "linux") && backend != wgpu::Backend::Gl,
     }
 }
 
@@ -28,6 +42,8 @@ pub type AfterSubmit = Box<dyn FnOnce() + Send>;
 
 /// A frame for the submit thread: its commands and, in a window, the surface to present.
 pub struct Job {
+    /// Command buffers submitted with the frame, ahead of `encoder`'s.
+    pub head: Vec<wgpu::CommandBuffer>,
     pub encoder: wgpu::CommandEncoder,
     pub surface: Option<wgpu::SurfaceTexture>,
     pub after: Option<AfterSubmit>,
@@ -70,6 +86,12 @@ pub struct Queue {
 }
 
 impl Queue {
+    /// The queue itself, without waiting for a frame on the submit thread: for writes into
+    /// buffers no frame has used, which may land before or after it.
+    pub(crate) fn unordered(&self) -> wgpu::Queue {
+        self.queue.clone()
+    }
+
     /// `threaded`: frames may go to a submit thread (the renderer asks [`wanted`]).
     pub fn new(queue: wgpu::Queue, threaded: bool) -> Self {
         let mut this = Self {
@@ -108,8 +130,13 @@ impl Queue {
                     // commands may hold what failed: its readbacks (`after`) still start, as one
                     // never started would hold its slot for good, its image is presented as wgpu
                     // clears an image nothing drew to, and the renderer is told (`take_lost`).
-                    let commands = lost.is_none().then_some(commands);
-                    let (submission, failed) = out_of_memory(device, || queue.submit(commands));
+                    let commands = lost.is_none().then(|| {
+                        let mut all = job.head;
+                        all.push(commands);
+                        all
+                    });
+                    let (submission, failed) =
+                        out_of_memory(device, || queue.submit(commands.into_iter().flatten()));
                     if ahead.is_some() {
                         lost_copies.store(true, Ordering::Release);
                     }
@@ -284,6 +311,17 @@ mod tests {
     }
 
     #[test]
+    fn wanted_for_disables_opengl_by_default() {
+        assert!(!wanted_for_setting(wgpu::Backend::Gl, None));
+        assert!(!wanted_for_setting(wgpu::Backend::Gl, Some("0")));
+        assert!(wanted_for_setting(wgpu::Backend::Gl, Some("1")));
+        assert_eq!(
+            wanted_for_setting(wgpu::Backend::Vulkan, None),
+            cfg!(target_os = "linux")
+        );
+    }
+
+    #[test]
     fn what_goes_ahead_of_a_frame_on_the_thread_lands_before_it() {
         let _gpu = crate::gfx::test_gpu::lock();
         let Some((device, queue)) = device() else {
@@ -300,6 +338,7 @@ mod tests {
         let mut encoder = device.create_command_encoder(&Default::default());
         encoder.copy_buffer_to_buffer(&middle, 0, &read, 0, 4);
         let job = Job {
+            head: Vec::new(),
             encoder,
             surface: None,
             after: None,
@@ -332,6 +371,7 @@ mod tests {
             let mut encoder = device.create_command_encoder(&Default::default());
             encoder.copy_buffer_to_buffer(&source, 0, &copy, 0, 4);
             let job = Job {
+                head: Vec::new(),
                 encoder,
                 surface: None,
                 after: None,

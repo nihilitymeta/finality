@@ -52,6 +52,11 @@ pub struct Inner {
     pub compression: i32,
     keys: Option<auth::Keys>,
     status_enabled: bool,
+    /// `prevent-proxy-connections`: the account service is told the player's address.
+    prevent_proxy: bool,
+    /// The places of players who logged in while there was no game to take them.
+    waiting: Admission,
+    accept_older_clients: bool,
     /// What the game is doing for the players: see [`Gate`].
     gate: Mutex<GameGate>,
     /// How long a held player waits for the game before it is sent away.
@@ -307,9 +312,15 @@ pub fn start(
         secret,
         compression: compression_threshold(config, dir),
         keys,
+        accept_older_clients: config.server.accept_older_clients,
         status_enabled: !config
             .effective_property(dir, "enable-status")
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("false")),
+        prevent_proxy: config
+            .effective_property(dir, "prevent-proxy-connections")
+            // `Boolean.parseBoolean`, as the game reads it: no trimming.
+            .is_some_and(|v| v.eq_ignore_ascii_case("true")),
+        waiting: Admission::new(config.server.max_players as usize),
         gate: Mutex::new(GameGate {
             phase: Gate::Holding,
             generation: 0,
@@ -587,11 +598,21 @@ fn serve(stream: TcpStream, inner: &Arc<Inner>, place: Place) -> Result<(), Stri
     };
     let hello =
         handshake::decode_intention(id, &payload, handshake::PROXY_HOST_LIMIT).map_err(e)?;
+    let connection_id = handshake::connection_id(&hello.host);
     match hello.intent {
         handshake::STATUS if !inner.status_enabled => Ok(()),
-        handshake::STATUS => serve_status(&mut c, inner, hello.protocol),
+        handshake::STATUS => serve_status(&mut c, inner, connection_id.as_deref()),
         handshake::LOGIN | handshake::TRANSFER => {
-            if hello.protocol != wire::PROTOCOL_VERSION {
+            use horizon_platform::protocol::adapter::ServerVersion;
+            if let Some(version) = ServerVersion::from_protocol(hello.protocol).filter(|v| {
+                inner.accept_older_clients
+                    && v.at_most(ServerVersion::V26_4)
+                    && !v.at_most(ServerVersion::V1_20_3)
+            }) {
+                // Translate on the client connection. The backend and restart relay
+                // keep speaking the current protocol through every configuration.
+                c.serve_older(version);
+            } else if hello.protocol != wire::PROTOCOL_VERSION {
                 let reason = wire::translated_json(
                     "multiplayer.disconnect.incompatible",
                     "Incompatible client! Please use the matching version",
@@ -604,7 +625,7 @@ fn serve(stream: TcpStream, inner: &Arc<Inner>, place: Place) -> Result<(), Stri
                 );
                 return Ok(());
             }
-            serve_login(c, inner, peer.ip(), hello.intent, deadline)
+            serve_login(c, inner, peer.ip(), hello.intent, connection_id, deadline)
         }
         other => Err(format!("unknown handshake intent {other}")),
     }
@@ -656,6 +677,7 @@ fn serve_login(
     inner: &Arc<Inner>,
     peer: IpAddr,
     intent: i32,
+    connection_id: Option<String>,
     deadline: Deadline,
 ) -> Result<(), String> {
     let e = |e: wire::Error| e.to_string();
@@ -667,9 +689,14 @@ fn serve_login(
     if !auth::valid_name(&name) {
         return Err(format!("{name:?} is not a player name"));
     }
-    match auth::profile(&mut c, inner.keys.as_ref(), &name)? {
+    match auth::profile(
+        &mut c,
+        inner.keys.as_ref(),
+        &name,
+        inner.prevent_proxy.then_some(peer),
+    )? {
         Ok(who) => {
-            session::run(inner, c, who, peer, intent, deadline);
+            session::run(inner, c, who, peer, intent, connection_id, deadline);
             Ok(())
         }
         Err(reason_json) => {
@@ -693,7 +720,11 @@ fn recv_unless_closed(c: &mut Connection) -> Result<Option<(i32, Vec<u8>)>, Stri
 }
 
 /// The server list: the game's own answer, or one that says it is restarting.
-fn serve_status(c: &mut Connection, inner: &Arc<Inner>, protocol: i32) -> Result<(), String> {
+fn serve_status(
+    c: &mut Connection,
+    inner: &Arc<Inner>,
+    connection_id: Option<&str>,
+) -> Result<(), String> {
     let e = |e: wire::Error| e.to_string();
     // Like vanilla: one status request, then pings.
     let mut answered = false;
@@ -710,9 +741,9 @@ fn serve_status(c: &mut Connection, inner: &Arc<Inner>, protocol: i32) -> Result
                 answered = true;
                 let json = inner
                     .is_up()
-                    .then(|| backend::status_json(inner.game).ok())
+                    .then(|| backend::status_json(inner.game, connection_id).ok())
                     .flatten()
-                    .unwrap_or_else(|| restarting_status(protocol));
+                    .unwrap_or_else(restarting_status);
                 c.send(
                     &status::Clientbound::StatusResponse(status::StatusResponse { json }).encode(),
                 )
@@ -728,10 +759,11 @@ fn serve_status(c: &mut Connection, inner: &Arc<Inner>, protocol: i32) -> Result
     }
 }
 
-/// What the server list shows while the game is down.
-fn restarting_status(protocol: i32) -> String {
+/// What the server list shows while the game is down. It states the game's own protocol, never the asking
+/// client's: a Horizon client of a newer release picks its translation for older servers by it.
+fn restarting_status() -> String {
     serde_json::json!({
-        "version": { "name": wire::version_name(), "protocol": protocol },
+        "version": { "name": wire::version_name(), "protocol": wire::PROTOCOL_VERSION },
         "players": { "max": 0, "online": 0 },
         "description": { "translate": "horizon.proxy.restarting", "fallback": "Restarting, back in a moment" },
     })
@@ -744,9 +776,9 @@ mod tests {
 
     #[test]
     fn the_restarting_status_is_translated_and_valid_json() {
-        let v: serde_json::Value = serde_json::from_str(&restarting_status(777)).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&restarting_status()).unwrap();
         assert_eq!(v["description"]["translate"], "horizon.proxy.restarting");
-        assert_eq!(v["version"]["protocol"], 777);
+        assert_eq!(v["version"]["protocol"], wire::PROTOCOL_VERSION);
     }
 
     #[test]

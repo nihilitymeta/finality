@@ -13,6 +13,28 @@ pub(super) fn content_files(
         .collect()
 }
 
+/// `overlay`'s files ([`content_files`] of `changes`) without the invalid recipes in them.
+pub(super) fn without_invalid_recipes<'a>(
+    root: &std::path::Path,
+    overlay: &horizon_world::loot::PackOverlay<'a>,
+    items: &Items,
+    changes: &horizon_assets::resource_source::ResourceSource,
+) -> Result<std::borrow::Cow<'a, [(String, Vec<Vec<u8>>)]>> {
+    let skipped = horizon_client::crafting::mod_recipes::SkippedRecipes::find(
+        root,
+        overlay,
+        items,
+        |_, path| changes.owner_of(path).map(str::to_owned),
+        |_| true,
+    )?;
+    if skipped.is_empty() {
+        return Ok(overlay.files.into());
+    }
+    let mut files = overlay.files.to_vec();
+    files.retain_mut(|(key, versions)| skipped.retain(key, versions));
+    Ok(files.into())
+}
+
 pub(super) fn load_world_rest(
     resource_root: &horizon_assets::resource_source::ResourceRoot,
     resources: &Resources,
@@ -43,6 +65,8 @@ pub(super) fn load_world_rest(
         hidden: &[],
     };
     progress.set(6);
+    // Asked before and after the tables are built: a mod switched on or off meanwhile counts.
+    let shaped_before = super::world_entry::mods_shape_recipe_tables();
     // Independent tables load together, within the worker budget the settings
     // allow. Only the recipes and the stations read another table: the items.
     let load_items = || -> Result<_> {
@@ -56,6 +80,13 @@ pub(super) fn load_world_rest(
         // The recipe tables, the stations and the recipe book read one folder:
         // hold its files so it is read once.
         let _recipe_files = horizon_client::json_folder::read(&root.join("data/minecraft/recipe"));
+        let files = startup::time("rest.mod_recipes", || {
+            without_invalid_recipes(root, overlay, &items, resource_root.data_changes())
+        })?;
+        let overlay = &horizon_world::loot::PackOverlay {
+            files: &files,
+            ..*overlay
+        };
         let sources = startup::time("rest.recipe_sources", || {
             lan::sync::initial_sources(root, &resources.core.item_data, overlay)
         })?;
@@ -71,6 +102,9 @@ pub(super) fn load_world_rest(
                 (&sources, &recipes),
             )
         });
+        Arc::get_mut(&mut stations.professions)
+            .expect("new station table")
+            .bind_poi_tags(root, overlay)?;
         stations.trades.professions = stations.professions.clone();
         Ok((
             items,
@@ -341,6 +375,7 @@ pub(super) fn load_world_rest(
             conditions,
             registry,
             recipes_use_class_tags,
+            mods_shape_recipes: shaped_before || super::world_entry::mods_shape_recipe_tables(),
         },
         stations: Arc::new(stations),
         items: Arc::new(items),
@@ -355,6 +390,20 @@ pub(super) fn load_world_rest(
         nether_environment,
         end_environment,
         behaviours: behaviours?,
+        spawn_mob_types: mob_types
+            .iter()
+            .map(|(k, t)| {
+                (
+                    k.clone(),
+                    (
+                        t.species,
+                        t.width as f32,
+                        t.height as f32,
+                        horizon_client::mobs::spawn_selection::Category::from_name(&t.category),
+                    ),
+                )
+            })
+            .collect(),
         mob_types,
         mob_data,
         player_type,

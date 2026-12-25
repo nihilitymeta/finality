@@ -343,6 +343,9 @@ pub const RAID_LOSS: u8 = 4;
 /// Villager state beyond `Extra`'s scratch fields.
 #[derive(Clone, Debug, Default)]
 pub struct Ext {
+    /// POI records removed while their positions were still remembered. A new
+    /// record at the same position starts with all its tickets available.
+    pub released_pois: Vec<[i32; 3]>,
     /// The raid `getRaidAt` finds where the villager stands (`RAID_NONE`
     /// ... `RAID_LOSS`), set by the game every tick.
     pub raid: u8,
@@ -394,6 +397,9 @@ pub struct Ext {
     /// `[entities] villager_lobotomize`: whether the last check found the villager stuck
     /// (`villager_lobotomy`). Not saved; `None` until the first check.
     pub lobotomized: Option<bool>,
+    /// `[entities] villager_lobotomize`: cached next recheck/restock timestamps
+    /// (`villager_lobotomy`). Not saved; `None` until the first check.
+    pub lobotomy: Option<lobotomy::State>,
 }
 pub mod lobotomy;
 pub fn ext(m: &Mob) -> Option<&Ext> {
@@ -937,8 +943,8 @@ pub fn meet(
     let mine = requested_items(&mobs[a], table);
     let wanted: Vec<&str> = theirs
         .iter()
+        .filter(|item| !mine.contains(item))
         .map(String::as_str)
-        .filter(|i| !mine.iter().any(|item| item == *i))
         .collect();
     if !wanted.is_empty()
         && let Some(s) =
@@ -1134,7 +1140,21 @@ pub fn write_nbt(m: &Mob, map: &mut horizon_core::nbt::Compound) {
         // LivingEntity.addAdditionalSaveData omits an absent modeled position.
         map.remove(&"sleeping_pos".into());
     }
+    // Horizon rebuilds tickets from memories. Keep the exceptions across
+    // chunk unloads, where a replaced POI can still be remembered.
+    map.remove(&"horizon:released_pois".into());
     let Some(e) = ext(m) else { return };
+    if !e.released_pois.is_empty() {
+        map.insert(
+            "horizon:released_pois".into(),
+            Tag::List(
+                e.released_pois
+                    .iter()
+                    .map(|p| Tag::IntArray(p.to_vec()))
+                    .collect(),
+            ),
+        );
+    }
     map.insert(
         "FoodLevel".into(),
         Tag::Byte(e.food_level.clamp(-128, 127) as i8),
@@ -1300,6 +1320,16 @@ pub fn read_nbt(m: &mut Mob, tag: &horizon_core::nbt::Tag) {
     );
     let e = ext_mut(m);
     e.memory_dimensions = dimensions;
+    e.released_pois.clear();
+    if let Some(Tag::List(entries)) = tag.get("horizon:released_pois") {
+        for entry in entries.iter().take(4) {
+            if let Tag::IntArray(p) = entry
+                && p.len() == 3
+            {
+                e.released_pois.push([p[0], p[1], p[2]]);
+            }
+        }
+    }
     // `Villager.readAdditionalSaveData`: finalized iff `VillagerDataFinalized`
     // is true or `VillagerData` decoded from the save.
     e.data_finalized = crate::mobs::villager::professions::save::has_decoded_villager_data(tag)
@@ -1565,6 +1595,7 @@ mod tests {
             waterlogged: false,
             random_offset: false,
             outline_offset: false,
+            spawn_terrain_particles: true,
             legacy_solid: full,
             sturdy_full: 0,
             classes: Arc::from([]),
@@ -1586,11 +1617,13 @@ mod tests {
                 states: vec![
                     flat_state("minecraft:air", false),
                     flat_state("minecraft:grass_block", true),
-                ],
+                ]
+                .into(),
                 air: BlockStateId(0),
                 woods: Default::default(),
                 sign_texts: Default::default(),
                 experience: Default::default(),
+                contacts: Default::default(),
             };
             let data = crate::mobs::data::MobData::fallback(&facts);
             Self { facts, data }
@@ -1914,6 +1947,7 @@ mod tests {
             armor_toughness: 0.0,
             knockback_resistance: 0.0,
             jump_strength: 0.42,
+            spawn_reinforcements: 0.0,
             attributes: Arc::default(),
             item_stack_limits: Default::default(),
             attribute_bounds: Default::default(),
@@ -1924,6 +1958,8 @@ mod tests {
             water_slowdown: 0.8,
             air_speed: 0.02,
             baby_scale: 0.5,
+            always_baby: false,
+            experience_multiplier: 1.0,
             head_rot_speed: 10.0,
             max_head_x_rot: 40.0,
             max_head_y_rot: 75.0,

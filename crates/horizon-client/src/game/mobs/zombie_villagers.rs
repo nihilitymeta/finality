@@ -98,6 +98,7 @@ impl Game<'_> {
         // replacement, so this copy wins over any join listener's values.
         self.transfer_conversion_identity(old.id, id);
         self.copy_conversion_attachments(old.id, id, "minecraft:zombie_villager");
+        self.portals.entities.remove(&old.id);
         for rider in self.mobs.iter_mut() {
             if rider.extra.mount == Some(old.id) {
                 rider.extra.mount = Some(id);
@@ -184,6 +185,7 @@ impl Game<'_> {
         // pre-join copy loses to them.
         self.transfer_conversion_identity(old.id, vid);
         self.copy_conversion_attachments(old.id, vid, "minecraft:villager");
+        self.portals.entities.remove(&old.id);
         for rider in self.mobs.iter_mut() {
             if rider.extra.mount == Some(old.id) {
                 rider.extra.mount = Some(vid);
@@ -532,11 +534,14 @@ mod tests {
         // grants (4 per level), over the amount clamped above.
         let mut thirsty = mob(5, "minecraft:villager", None);
         thirsty.absorption = 2.0;
-        thirsty.extra.effects.push(horizon_client::mobs::StoredEffect::new(
-            "minecraft:absorption",
-            600,
-            0,
-        ));
+        thirsty
+            .extra
+            .effects
+            .push(horizon_client::mobs::StoredEffect::new(
+                "minecraft:absorption",
+                600,
+                0,
+            ));
         let mut plain_zombie = mob(6, "minecraft:zombie_villager", None);
         convert_to_zombie_villager(&thirsty, &mut plain_zombie);
         assert_eq!(
@@ -553,11 +558,14 @@ mod tests {
         );
         let mut raised_zombie = mob(7, "minecraft:zombie_villager", Some(3.0));
         raised_zombie.absorption = 1.0;
-        raised_zombie.extra.effects.push(horizon_client::mobs::StoredEffect::new(
-            "minecraft:absorption",
-            600,
-            1,
-        ));
+        raised_zombie
+            .extra
+            .effects
+            .push(horizon_client::mobs::StoredEffect::new(
+                "minecraft:absorption",
+                600,
+                1,
+            ));
         let mut raised_villager = mob(8, "minecraft:villager", Some(3.0));
         convert_to_villager(
             &raised_zombie,
@@ -629,6 +637,7 @@ mod tests {
                 armor_toughness: 0.0,
                 knockback_resistance: 0.0,
                 jump_strength: 0.42,
+                spawn_reinforcements: 0.0,
                 attributes: Arc::default(),
                 item_stack_limits: Arc::default(),
                 attribute_bounds: Default::default(),
@@ -639,6 +648,8 @@ mod tests {
                 water_slowdown: 0.8,
                 air_speed: 0.02,
                 baby_scale: 0.5,
+                always_baby: false,
+                experience_multiplier: 1.0,
                 head_rot_speed: 10.0,
                 max_head_x_rot: 40.0,
                 max_head_y_rot: 75.0,

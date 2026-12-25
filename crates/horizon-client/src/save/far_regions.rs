@@ -59,6 +59,14 @@ impl Drop for Writing<'_> {
 }
 
 impl FarRegions {
+    /// Drops all kept 8 KiB region headers and shrinks backing storage.
+    pub(super) fn clear(&self) {
+        if let Ok(mut regions) = self.0.lock() {
+            regions.clear();
+            regions.shrink_to_fit();
+        }
+    }
+
     /// The chunk's record at the place the region's kept header gives it. The
     /// header is read from `path` where none is kept, or the kept one is
     /// older than `HEADER_TTL` or was read under another stamp than `written`.
@@ -125,6 +133,13 @@ impl SaveDir {
     /// When chunk `x z`'s region record was written, as a far read finds it;
     /// None while its region is being written, or for a chunk not saved.
     pub(super) fn far_timestamp(&self, x: i32, z: i32) -> Option<u32> {
+        self.far_saved_at(x, z).flatten()
+    }
+
+    /// `far_timestamp`, telling its two answers apart: `Some(None)` for a
+    /// chunk not saved, and `None` while its region is being written, when
+    /// nothing can be said about the chunk without reading it.
+    pub(super) fn far_saved_at(&self, x: i32, z: i32) -> Option<Option<u32>> {
         let region = (x >> 5, z >> 5);
         let stamp = || {
             let cache = self.regions.lock().ok()?;
@@ -137,9 +152,9 @@ impl SaveDir {
         let path = || self.region_path("region", region.0, region.1);
         let timestamp = self
             .far_regions
-            .header(region, before, path)?
-            .timestamp(ChunkPos::new(x, z));
-        (stamp()? == before).then_some(timestamp).flatten()
+            .header(region, before, path)
+            .and_then(|header| header.timestamp(ChunkPos::new(x, z)));
+        (stamp()? == before).then_some(timestamp)
     }
 
     fn far_region_record(&self, x: i32, z: i32) -> Option<NamedTag> {
@@ -182,7 +197,7 @@ mod tests {
         Record::Tag(Arc::new(NamedTag {
             name: "".into(),
             tag: Tag::compound([
-                ("DataVersion", Tag::Int(DATA_VERSION)),
+                ("DataVersion", Tag::Int(WORLD_DATA_VERSION)),
                 ("xPos", Tag::Int(x)),
                 ("zPos", Tag::Int(z)),
                 ("version", Tag::Int(version)),
@@ -236,7 +251,7 @@ mod tests {
         let bad_record = Record::Tag(Arc::new(NamedTag {
             name: "".into(),
             tag: Tag::compound([
-                ("DataVersion", Tag::Int(DATA_VERSION)),
+                ("DataVersion", Tag::Int(WORLD_DATA_VERSION)),
                 ("xPos", Tag::Int(bad.0)),
                 ("zPos", Tag::Int(bad.1)),
                 ("version", Tag::Int(1)),
@@ -334,5 +349,28 @@ mod tests {
         assert_eq!(far(&save, a), Some((-7, 40, 200)));
         assert_eq!(far(&save, b), Some((-6, 40, 200)));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_empties_and_shrinks_kept_headers() {
+        let regions = FarRegions::default();
+        {
+            let mut guard = regions.0.lock().unwrap();
+            for i in 0..64 {
+                guard.insert(
+                    (i, 0),
+                    FarRegion {
+                        checked: Instant::now(),
+                        written: 0,
+                        header: None,
+                    },
+                );
+            }
+            assert!(guard.capacity() >= 64);
+        }
+        regions.clear();
+        let guard = regions.0.lock().unwrap();
+        assert!(guard.is_empty());
+        assert_eq!(guard.capacity(), 0);
     }
 }

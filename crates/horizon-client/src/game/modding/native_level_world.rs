@@ -115,6 +115,17 @@ impl LevelAccess for RainView<'_> {
         let chunk = self.world.chunks.get(&(pos.x >> 4, pos.z >> 4))?;
         Some(&self.biomes.get(chunk.biome(pos.x, pos.y, pos.z)).name)
     }
+    fn biome_temperature(
+        &self,
+        pos: BlockPos,
+    ) -> Option<horizon_world::worldgen::biome_temperature::BiomeTemperatureSettings> {
+        let chunk = self.world.chunks.get(&(pos.x >> 4, pos.z >> 4))?;
+        Some(
+            self.biomes
+                .get(chunk.biome(pos.x, pos.y, pos.z))
+                .temperature_settings(),
+        )
+    }
     fn is_raining(&self) -> bool {
         self.raining
     }
@@ -266,6 +277,13 @@ impl Game<'_> {
             shape.sky_light,
             shape.has_ceiling,
         ))
+    }
+
+    /// The time the level's dimension type holds it at.
+    pub(super) fn level_fixed_time(&self, level: LevelRef) -> Option<i64> {
+        self.native_level_read_world(level)?;
+        let key = horizon_core::LevelKey::parse(level.dimension_id()).ok()?;
+        self.dimension_facts_for(key).fixed_time
     }
 
     /// The level's dimension type with its gameplay attributes, from the facts the game uses.
@@ -435,13 +453,18 @@ impl Game<'_> {
             return false;
         }
         let dim = Dim::from_id(level.dimension_id());
-        if self.dimension_type_of(dim).default_clock.is_none() {
+        let facts = self.dimension_type_of(dim);
+        if facts.default_clock.is_none() {
             return false;
         }
         let clock = self.level_clock_name(dim);
         let total = self.command_clock_time(&clock);
         if total == time {
             return true;
+        }
+        // A level whose type holds its time answers it: nothing can set another.
+        if facts.fixed_time.is_some() {
+            return false;
         }
         let mut cancel = false;
         self.native_time_skip(level.dimension_id(), total, time, "mod", &mut cancel);
@@ -620,8 +643,25 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn rain_at_a_position_checks_sky_roof_and_biome() {
+        rain_at_a_position(true);
+    }
+
+    /// A client on a server has no worldgen features: it answers from its own biomes.
+    #[test]
+    #[ignore = "daily"]
+    fn rain_at_a_position_needs_no_worldgen_features() {
+        rain_at_a_position(false);
+    }
+
+    fn rain_at_a_position(live_features: bool) {
         with_game(|game| {
-            game.install_live_features();
+            if live_features {
+                game.install_live_features();
+            }
+            assert_eq!(
+                game.res.behaviours().live_features().is_some(),
+                live_features
+            );
             for (x, biome) in [
                 (0, "minecraft:plains"),
                 (1, "minecraft:desert"),

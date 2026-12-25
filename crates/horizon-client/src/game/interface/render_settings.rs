@@ -164,8 +164,7 @@ impl Game<'_> {
     pub(super) fn apply_settings(&mut self) {
         self.bind_mod_mappings();
         // LocalPlayer.refreshChatAbilities: the chat shows what the Chat option allows.
-        let abilities = self.chat_abilities();
-        self.ui.chat.set_abilities(&self.gui.atlas.font, abilities);
+        self.refresh_chat_abilities();
         let old_radius = self.streaming.radius;
         // The streaming sweep and LOD plan resize their views around resident terrain.
         // An empty dedicated-server level keeps no circle around `(0, 0)` (vanilla has
@@ -182,6 +181,10 @@ impl Game<'_> {
         // These settings change the mesh itself, so resident sections need rebuilding.
         let leaf_culling = self.effective_leaf_culling();
         let (s, st) = (&self.settings, &self.streaming);
+        let greedy_meshing = s
+            .horizon
+            .greedy_meshing_effective(s.smooth_lighting, s.biome_blend);
+        let prev_greedy = horizon_client_render::mesher::greedy_meshing();
         let reload = (
             s.biome_blend,
             s.smooth_lighting,
@@ -189,6 +192,8 @@ impl Game<'_> {
             s.better_grass_mode(),
             s.horizon.opaque_ice,
             leaf_culling,
+            greedy_meshing,
+            s.horizon.simple_distant_chunks,
         ) != (
             st.biome_blend,
             st.smooth_lighting,
@@ -196,6 +201,8 @@ impl Game<'_> {
             st.better_grass_mode,
             st.opaque_ice,
             st.leaf_culling,
+            prev_greedy,
+            st.distant_detail.from,
         );
         self.streaming.biome_blend = self.settings.biome_blend;
         self.streaming.smooth_lighting = self.settings.smooth_lighting;
@@ -203,6 +210,11 @@ impl Game<'_> {
         self.streaming.better_grass_mode = self.settings.better_grass_mode();
         self.streaming.opaque_ice = self.settings.horizon.opaque_ice;
         self.streaming.leaf_culling = leaf_culling;
+        self.streaming.distant_detail.from = self.settings.horizon.simple_distant_chunks;
+        if greedy_meshing != prev_greedy {
+            horizon_client_render::mesher::set_greedy_meshing(greedy_meshing);
+        }
+        horizon_client_render::mesher::set_distant_merging(self.streaming.distant_detail.from > 0);
         if reload {
             self.all_sections_changed();
         }
@@ -349,9 +361,9 @@ impl Game<'_> {
         }
     }
 
-    /// `adopt_renderer`; with `world_kept`, a renderer that took the old one's sections and far
-    /// tiles (`Renderer::take_world`): they and the meshes on their way stay.
-    fn adopt(&mut self, mut renderer: Renderer, world_kept: bool) {
+    /// Bind a replacement renderer to the current world. A renderer that
+    /// took the old one's sections already has the right column layout.
+    pub(super) fn install_renderer(&mut self, mut renderer: Renderer, world_kept: bool) {
         if !world_kept {
             // A new renderer starts with the vanilla column.
             renderer.clear_sections(self.world.layout());
@@ -361,6 +373,12 @@ impl Game<'_> {
         self.dynamic_textures
             .set_max_side(renderer.max_texture_side());
         self.renderer = Some(renderer);
+    }
+
+    /// `adopt_renderer`; with `world_kept`, a renderer that took the old one's sections and far
+    /// tiles (`Renderer::take_world`): they and the meshes on their way stay.
+    fn adopt(&mut self, renderer: Renderer, world_kept: bool) {
+        self.install_renderer(renderer, world_kept);
         self.forget_atlas_slots();
         if !world_kept {
             self.clear_lod();

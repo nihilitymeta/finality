@@ -85,14 +85,16 @@ impl ContextBoundSampler {
     pub fn with_fallback(field: WorldField, fallback: Arc<dyn DensitySampler>) -> Self {
         Self { field, fallback }
     }
-    fn resolve(&self, context: &SamplerContext) -> Arc<dyn DensitySampler> {
-        context.fields.samplers[self.field as usize]
-            .as_ref()
-            .unwrap_or(&self.fallback)
-            .clone()
-    }
 }
 impl DensitySampler for ContextBoundSampler {
+    fn slab_inputs<'a>(
+        &'a self,
+        context: &'a SamplerContext,
+        _: [i32; 3],
+    ) -> Option<Vec<&'a dyn DensitySampler>> {
+        let bound = context.fields.samplers[self.field as usize].as_ref();
+        Some(vec![&**bound.unwrap_or(&self.fallback)])
+    }
     fn sparse_batch_inputs<'a>(
         &'a self,
         context: &'a SamplerContext,
@@ -120,7 +122,19 @@ impl DensitySampler for ContextBoundSampler {
         context: &mut SamplerContext,
         position: [i32; 3],
     ) -> Result<f32, SampleError> {
-        self.resolve(context).sample_value(context, position)
+        match &context.fields.samplers[self.field as usize] {
+            // A bound sampler lives in the context the call borrows mutably.
+            Some(bound) => bound.clone().sample_value(context, position),
+            // Every worker shares the fallback: cloning it would pass its
+            // reference count between cores on each sample.
+            None => self.fallback.sample_value(context, position),
+        }
+    }
+    fn uniform_value(&self, context: &SamplerContext, volume: DensityVolume) -> Option<f32> {
+        context.fields.samplers[self.field as usize]
+            .as_ref()
+            .unwrap_or(&self.fallback)
+            .uniform_value(context, volume)
     }
     fn sample_volume(
         &self,
@@ -128,7 +142,10 @@ impl DensitySampler for ContextBoundSampler {
         buffer: &mut [f32],
         volume: DensityVolume,
     ) -> Result<(), SampleError> {
-        self.resolve(context).sample_volume(context, buffer, volume)
+        match &context.fields.samplers[self.field as usize] {
+            Some(bound) => bound.clone().sample_volume(context, buffer, volume),
+            None => self.fallback.sample_volume(context, buffer, volume),
+        }
     }
 }
 
@@ -137,6 +154,16 @@ pub struct BlendDensitySampler {
     pub input: Arc<dyn DensitySampler>,
 }
 impl DensitySampler for BlendDensitySampler {
+    fn slab_inputs<'a>(
+        &'a self,
+        context: &'a SamplerContext,
+        _: [i32; 3],
+    ) -> Option<Vec<&'a dyn DensitySampler>> {
+        let blender = context.fields.blender.as_ref();
+        blender
+            .is_none_or(|blender| blender.is_empty())
+            .then(|| vec![&*self.input])
+    }
     fn sparse_batch_inputs<'a>(
         &'a self,
         _context: &'a SamplerContext,

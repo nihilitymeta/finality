@@ -19,22 +19,23 @@ import memory_swarm_bench as bench  # noqa: E402
 
 
 class MemorySwarmBenchTests(unittest.TestCase):
-    def write_results(self, root, *, pairs, checksum="abc123"):
-        """Strictly alternating base/branch runs; branch's alloc is lower."""
+    def write_results(self, root, *, pairs, checksum="abc123", missing=()):
+        """ABBA/BAAB runs as on the box, with any missing sequence IDs omitted."""
         runs = root / "runs"
         runs.mkdir(parents=True)
-        seq = 0
-        for _ in range(pairs):
-            for side, alloc in (("base", 100), ("branch", 90)):
-                payload = {"alloc_bytes": alloc}
-                if checksum is not None:
-                    payload["checksum"] = checksum
-                rec = {"seq": seq, "side": side, "exit": 0,
-                       "wall_s": 1.0, "maxrss_kib": 1000}
-                (runs / f"{seq:02d}-{side}.json").write_text(json.dumps(rec))
-                (runs / f"{seq:02d}-{side}.stdout").write_text(
-                    f"BENCH {json.dumps(payload)}\n")
-                seq += 1
+        sequence = ("base", "branch", "branch", "base", "branch", "base", "base", "branch")
+        for seq in range(2 * pairs):
+            if seq in missing:
+                continue
+            side = sequence[seq % len(sequence)]
+            payload = {"alloc_bytes": 100 if side == "base" else 90}
+            if checksum is not None:
+                payload["checksum"] = checksum
+            rec = {"seq": seq, "side": side, "exit": 0,
+                   "wall_s": 1.0, "maxrss_kib": 1000}
+            (runs / f"{seq:02d}-{side}.json").write_text(json.dumps(rec))
+            (runs / f"{seq:02d}-{side}.stdout").write_text(
+                f"BENCH {json.dumps(payload)}\n")
         return root
 
     def run_compare(self, root):
@@ -70,12 +71,88 @@ class MemorySwarmBenchTests(unittest.TestCase):
             root = self.write_results(Path(tmp), pairs=4)
             self.assertEqual(self.run_compare(root), (0, True))
 
+    def test_decode_shape_checksums_are_compared_per_workload(self):
+        # chunk_load_bench emits JSON lines sharing phase=decode, but the
+        # asis/global16/global15 wire shapes are different workloads.
+        shapes = ('asis', 'global16', 'global15')
+        base_hashes = ('0000000000000001', '0000000000000002', '0000000000000003')
+        cases = (
+            ('matching', base_hashes, False, 0),
+            ('reordered', base_hashes, True, 0),
+            ('swapped', (base_hashes[1], base_hashes[0], base_hashes[2]), False, 2),
+            ('changed', ('0000000000000009', base_hashes[1], base_hashes[2]), False, 2),
+        )
+        cli = Path(bench.__file__).with_name('memory_compare.py')
+        for label, branch_hashes, reverse, expected in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                root = self.write_results(Path(tmp), pairs=4)
+                for path in (root / 'runs').glob('*.stdout'):
+                    baseline = path.stem.endswith('-base')
+                    metrics = (100, 200, 300) if baseline else (90, 180, 270)
+                    hashes = base_hashes if baseline else branch_hashes
+                    rows = [
+                        {'phase': 'decode', 'shape': shape, 'sections': 10, 'rounds': 2,
+                         'cpu_us_per_section': metric, 'checksum': checksum}
+                        for shape, metric, checksum in zip(shapes, metrics, hashes)
+                    ]
+                    if reverse and not baseline:
+                        rows.reverse()
+                    path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+                result = subprocess.run(
+                    [sys.executable, cli, '--require-win', root],
+                    capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                if expected == 0:
+                    self.assertIn('VERDICT: WIN', result.stdout)
+                    for shape in shapes:
+                        self.assertIn(f'decode[shape={shape}].cpu_us_per_section', result.stdout)
+                else:
+                    self.assertIn('VERDICT: FAIL (hash mismatch)', result.stdout)
+                    self.assertNotIn('VERDICT: WIN', result.stdout)
+
+    def test_decode_shape_samples_keep_separate_medians(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.write_results(Path(tmp), pairs=1)
+            for path in (root / 'runs').glob('*.stdout'):
+                # sample is not workload identity: repeat the same shape,
+                # interleaving samples of the two independent workloads.
+                rows = [
+                    {'phase': 'decode', 'shape': shape, 'sample': sample,
+                     'cpu_us_per_section': metric, 'checksum': checksum}
+                    for sample, shape, metric, checksum in (
+                        (0, 'asis', 90, 'a'), (0, 'global16', 180, 'b'),
+                        (1, 'asis', 100, 'a'), (1, 'global16', 200, 'b'),
+                        (2, 'asis', 110, 'a'), (2, 'global16', 220, 'b'),
+                    )
+                ]
+                path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+            for run in bench.load_runs(root):
+                actual = {key: value for key, value in run['metrics'].items()
+                          if key.endswith('.cpu_us_per_section')}
+                self.assertEqual(actual, {
+                    'decode[shape=asis].cpu_us_per_section': 100,
+                    'decode[shape=global16].cpu_us_per_section': 200,
+                })
+                self.assertEqual(run['hashes'], {
+                    'decode[shape=asis].checksum': 'a',
+                    'decode[shape=global16].checksum': 'b',
+                })
+
     def test_compare_no_win_with_fewer_than_four_pairs(self):
         # Every pair agrees and the hash matches, but 1 pair is a smoke
         # test, never a win.
         with tempfile.TemporaryDirectory() as tmp:
             root = self.write_results(Path(tmp), pairs=1)
             self.assertEqual(self.run_compare(root), (0, False))
+
+    def test_only_complete_planned_pairs_count_after_a_partial_download(self):
+        for missing, wins in (((1, 5), False), ((1,), True)):
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as tmp:
+                root = self.write_results(Path(tmp), pairs=5, missing=missing)
+                # Losing runs 1 and 5 leaves three complete pairs even though
+                # eight successful records with matching checksums remain.
+                self.assertEqual(self.run_compare(root), (0, wins))
 
     def test_compare_no_win_without_complete_hash(self):
         # 4 winning pairs but no run prints a hash: no identity evidence,
@@ -101,6 +178,35 @@ class MemorySwarmBenchTests(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()):
                 code = bench.compare_callgrind(root)
             self.assertEqual(code, 0)
+
+    def test_compare_callgrind_recognizes_both_totals_headings(self):
+        cli = Path(bench.__file__).with_name("memory_compare.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for heading in ("PROGRAM TOTALS", "PROGRAMME TOTALS"):
+                for layout in ("{count:,} (100.0%)  {heading}\n", "{heading}\nIr  {count:,}\n"):
+                    with self.subTest(heading=heading, layout=layout):
+                        for side, count in (("base", 1_000), ("branch", 900)):
+                            (root / f"callgrind-{side}.txt").write_text(
+                                layout.format(heading=heading, count=count), encoding="utf-8")
+                        result = subprocess.run([sys.executable, cli, "--callgrind-only", root], cwd=root,
+                                                capture_output=True, encoding="utf-8", timeout=20)
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                        self.assertIn("base: Ir=1000\nbranch: Ir=900\nIr delta: -10.00%", result.stdout)
+
+    def test_compare_callgrind_only_accepts_parent_without_run_records(self):
+        cli = Path(bench.__file__).with_name("memory_compare.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            results = root / "results"
+            results.mkdir()
+            for side, count in (("base", 1_000), ("branch", 900)):
+                (results / f"callgrind-{side}.txt").write_text(
+                    f"==42== I refs: {count}\n", encoding="utf-8")
+            result = subprocess.run([sys.executable, cli, "--callgrind-only", root],
+                                    capture_output=True, encoding="utf-8", timeout=20)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("Ir delta: -10.00%", result.stdout)
 
     def test_copy_back_only_unreachable_box_is_not_still_running(self):
         # ssh exits 255 when it cannot connect (reclaimed box): that is a

@@ -10,7 +10,19 @@ Upstream Horizon lets content mods declare living entity types by copying a vani
 | `horizon:flying_mob` | `minecraft:parrot` | Goal-driven flying mobs (unlike brain-driven `allay`) |
 | `horizon:swimming_mob` | `minecraft:dolphin` | Swimming/aquatic custom mobs |
 
-Any living entity type can also opt into cleared vanilla AI by setting `"blank_ai": true` in its entity type JSON.
+## `blank_ai` on other templates
+
+`"blank_ai": true` in an entity type's JSON clears the vanilla goal and target selectors of any other living template.
+It clears nothing else, so it only makes a mob blank whose AI is all goals:
+
+| Templates | With `blank_ai` |
+| --- | --- |
+| `minecraft:villager`, `warden`, `breeze`, `creaking` | **Keep their vanilla AI.** A brain drives them and they have no goals to clear. Luau goals still run, but compete with the brain for navigation |
+| `minecraft:piglin`, `hoglin`, `piglin_brute` | Movement and attack goals are cleared. Sensing, reactions to being hit and zombification stay; a piglin that is hit can still call others to attack |
+| `minecraft:wither` | Goals are cleared, but its side heads still pick targets and shoot |
+| Goal-driven templates | Goals are cleared. What a species does outside its goals stays, such as an enderman's or blaze's own step |
+
+For a mob that does only what your goals say, start from one of the three `horizon:*` templates.
 
 ## Example entity type JSON
 

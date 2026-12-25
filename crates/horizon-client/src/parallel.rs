@@ -348,12 +348,16 @@ fn try_pool() -> Option<&'static rayon::ThreadPool> {
                 .thread_name(|i| format!("tick-helper-{i}"))
                 .start_handler(|_| {
                     horizon_threads::behind_server();
+                    horizon_threads::release_if_asked();
                 })
                 .build()
                 .inspect_err(|e| log::warn!("Horizon: the tick's helper threads didn't start: {e}"))
                 .ok()
         })
         .as_ref();
+    if pool.is_some() && made {
+        horizon_threads::register_release_helper(release_helpers);
+    }
     // A change `follow_frames` made while the pool was being made found no pool to tell.
     if let Some(pool) = pool.filter(|_| made)
         && *RAISE.lock().unwrap_or_else(PoisonError::into_inner)
@@ -369,24 +373,54 @@ fn pool() -> &'static rayon::ThreadPool {
     try_pool().expect("the tick's helper threads start")
 }
 
-/// How many tick phases have parts in the pool now, queued or running. A frame shares the
-/// helpers only while none has ([`run_parts_on`]), so its parts never queue behind a phase's;
+/// Broadcasts [`horizon_threads::release_if_asked`] to every parked `tick-helper-*` worker
+/// when [`horizon_threads::release_everywhere`] runs from outside the pool (#19332).
+fn release_helpers() {
+    if let Some(Some(pool)) = POOL.get()
+        && pool.current_thread_index().is_none()
+    {
+        pool.spawn_broadcast(|_| {
+            horizon_threads::release_if_asked();
+        });
+    }
+}
+
+/// Whether a tick phase has parts in the pool now, queued or running (0 or 1). A frame shares
+/// the helpers only while none has ([`run_parts_on`]), so its parts never queue behind a phase's;
 /// the lock orders a phase's start against a frame queueing its parts.
 static PHASES: Mutex<usize> = Mutex::new(0);
 
 /// A tick phase's `work` on this thread and `lanes - 1` helpers, each taking the phase's parts
-/// until none is left: counted in [`PHASES`] from before its parts are queued until all have run.
+/// until none is left, or all on this thread while another tick phase owns the helpers.
+/// [`PHASES`] stays occupied from before the owner's parts are queued until all have run.
 fn share_out(lanes: usize, work: &(dyn Fn() + Sync)) {
-    /// Takes the phase off [`PHASES`] however it ends, a part's panic included.
-    struct Phase;
-    impl Drop for Phase {
+    share_out_on(lanes, pool(), &PHASES, work);
+}
+
+fn share_out_on(
+    lanes: usize,
+    pool: &rayon::ThreadPool,
+    phases: &Mutex<usize>,
+    work: &(dyn Fn() + Sync),
+) {
+    /// Takes the phase off the count however it ends, a part's panic included.
+    struct Phase<'a>(&'a Mutex<usize>);
+    impl Drop for Phase<'_> {
         fn drop(&mut self) {
-            *PHASES.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+            *self.0.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
         }
     }
-    let pool = pool();
-    *PHASES.lock().unwrap_or_else(PoisonError::into_inner) += 1;
-    let _phase = Phase;
+    // Reserve the helpers before queueing work. A second phase could finish every part on its
+    // own thread and still have to join empty helper jobs queued behind the first one.
+    let mut occupied = phases.lock().unwrap_or_else(PoisonError::into_inner);
+    if *occupied != 0 {
+        drop(occupied);
+        work();
+        return;
+    }
+    *occupied = 1;
+    drop(occupied);
+    let _phase = Phase(phases);
     pool.in_place_scope(|s| {
         for _ in 1..lanes {
             s.spawn(|_| work());
@@ -607,12 +641,31 @@ pub fn worker_lanes() -> usize {
     }
 }
 
+/// [`worker_lanes`] for work outside the tick, which must not stop the game when the helpers can't
+/// start: 1 then, so [`par_map_on`] stays on the calling thread.
+pub fn helper_lanes() -> usize {
+    match worker_lanes() {
+        lanes if lanes > 1 && try_pool().is_some() => lanes,
+        _ => 1,
+    }
+}
+
 /// [`par_chunks_mut`] on `lanes` threads of the persistent `tick-helper` pool.
 pub fn par_chunks_mut_on<T: Send>(
     items: &mut [T],
     chunk: usize,
     lanes: usize,
     f: impl Fn(&mut [T]) + Send + Sync,
+) {
+    par_chunks_mut_with(items, chunk, lanes, f, share_out);
+}
+
+fn par_chunks_mut_with<T: Send>(
+    items: &mut [T],
+    chunk: usize,
+    lanes: usize,
+    f: impl Fn(&mut [T]) + Send + Sync,
+    share: impl FnOnce(usize, &(dyn Fn() + Sync)),
 ) {
     let chunk = chunk.max(1);
     let count = items.len().div_ceil(chunk);
@@ -622,18 +675,21 @@ pub fn par_chunks_mut_on<T: Send>(
         }
         return;
     }
-    // A thread takes a chunk whole; the lock is only held while a chunk is taken, never while
-    // it runs: the chunk is popped in a statement of its own, so the guard is gone before `f`
-    // (a guard in a `while let` scrutinee would live through the loop body).
-    let pending = Mutex::new(items.chunks_mut(chunk).collect::<Vec<_>>());
+    // Every thread, this one too, takes the next chunk as it finishes one, so costly chunks that
+    // sit together don't pile up on one thread. The lock is only held while a chunk is taken: the
+    // chunk is taken in a statement of its own, so the guard is gone before `f`.
+    let pending = Mutex::new(items.chunks_mut(chunk));
     let work = || {
         loop {
-            let next = pending.lock().unwrap_or_else(PoisonError::into_inner).pop();
+            let next = pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .next();
             let Some(slice) = next else { break };
             f(slice);
         }
     };
-    share_out(lanes.min(count), &work);
+    share(lanes.min(count), &work);
 }
 
 /// [`par_map`] on `lanes` threads (a test's count, or a caller that caps them).
@@ -859,23 +915,111 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         let runs: Vec<AtomicUsize> = (0..64).map(|_| AtomicUsize::new(0)).collect();
         let mut items: Vec<usize> = (0..64).collect();
-        par_chunks_mut_on(&mut items, 4, 4, |chunk| {
-            for &i in chunk.iter() {
-                runs[i].fetch_add(1, Ordering::SeqCst);
-            }
-            if active.fetch_add(1, Ordering::SeqCst) >= 1 {
-                overlapped.store(true, Ordering::SeqCst);
-            }
-            while !overlapped.load(Ordering::SeqCst) && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            active.fetch_sub(1, Ordering::SeqCst);
-        });
+        // This fixture owns its helpers: unrelated tests may have active tick phases.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        let phases = Mutex::new(0);
+        par_chunks_mut_with(
+            &mut items,
+            4,
+            4,
+            |chunk| {
+                for &i in chunk.iter() {
+                    runs[i].fetch_add(1, Ordering::SeqCst);
+                }
+                if active.fetch_add(1, Ordering::SeqCst) >= 1 {
+                    overlapped.store(true, Ordering::SeqCst);
+                }
+                while !overlapped.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                active.fetch_sub(1, Ordering::SeqCst);
+            },
+            |lanes, work| share_out_on(lanes, &pool, &phases, work),
+        );
         assert!(
             overlapped.load(Ordering::SeqCst),
             "no two chunks ran at once"
         );
         assert!(runs.iter().all(|r| r.load(Ordering::SeqCst) == 1));
+    }
+
+    /// A second tick phase finishes on its caller while the first phase still owns its helper.
+    /// Even a helper job that finds no work left would otherwise block the second phase's join.
+    #[test]
+    fn an_overlapping_tick_phase_never_waits_for_helpers() {
+        use std::{sync::mpsc, thread, time::Duration};
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let phases = Mutex::new(0);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let (done_tx, done_rx) = mpsc::channel();
+        let calls = Mutex::new(Vec::new());
+        thread::scope(|s| {
+            let first = s.spawn(|| {
+                let caller = thread::current().id();
+                share_out_on(2, &pool, &phases, &|| {
+                    if thread::current().id() != caller {
+                        entered_tx.send(()).unwrap();
+                        release_rx
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(10))
+                            .unwrap();
+                    }
+                });
+            });
+            entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            let second = s.spawn(|| {
+                let caller = thread::current().id();
+                share_out_on(2, &pool, &phases, &|| {
+                    calls.lock().unwrap().push(thread::current().id());
+                });
+                done_tx.send(caller).unwrap();
+            });
+            // Always release the held helper before asserting the result, including on the old
+            // implementation where the second phase times out waiting for an empty helper job.
+            let completed_before_release = done_rx.recv_timeout(Duration::from_secs(2));
+            release_tx.send(()).unwrap();
+            first.join().unwrap();
+            second.join().unwrap();
+            let caller = completed_before_release.expect("second phase waited for a busy helper");
+            assert_eq!(*calls.lock().unwrap(), [caller]);
+        });
+    }
+
+    /// When a part panics, the phase must relinquish its helpers to the next tick phase.
+    #[test]
+    fn a_panicking_phase_releases_helpers() {
+        use std::{panic, thread};
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let phases = Mutex::new(0);
+        let caller = thread::current().id();
+        let caught = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            share_out_on(2, &pool, &phases, &|| {
+                assert_ne!(thread::current().id(), caller, "caller part failed");
+            });
+        }));
+        assert!(caught.is_err());
+        let helper_ran = AtomicBool::new(false);
+        share_out_on(2, &pool, &phases, &|| {
+            if thread::current().id() != caller {
+                helper_ran.store(true, Ordering::Relaxed);
+            }
+        });
+        assert!(
+            helper_ran.load(Ordering::Relaxed),
+            "helpers were not released"
+        );
     }
 
     /// A frame's parts each run once, on more than one thread while there are lanes for them (one
@@ -1028,5 +1172,28 @@ mod tests {
         let limit =
             horizon_threads::sizing::for_pool(horizon_threads::sizing::Pool::TickHelper) + 1;
         assert!(seen.lock().unwrap().len() <= limit);
+    }
+
+    #[test]
+    fn release_helpers_answers_asks_on_all_workers_without_deadlock() {
+        use std::time::{Duration, Instant};
+        let pool = pool();
+        let expected = pool.current_num_threads();
+        // Calling from inside a worker thread is a guarded no-op and never deadlocks.
+        pool.install(release_helpers);
+
+        horizon_threads::release_everywhere();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let (total, answered) = horizon_threads::release_answered_count("tick-helper-");
+            if total == expected && answered == expected {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "tick-helper-* workers did not all answer release_everywhere: {answered}/{total} (expected {expected})"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 }

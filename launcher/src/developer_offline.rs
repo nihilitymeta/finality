@@ -21,11 +21,15 @@ fn finality_offline(tag: &str) -> bool {
         && crate::backend::version_dir(tag).join(".installed").is_file()
 }
 
+fn opted_in() -> bool {
+    std::env::var_os(ENV).as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
 pub fn enabled(tag: &str) -> bool {
     if finality_offline(tag) {
         return true;
     }
-    if std::env::var_os(ENV).as_deref() != Some(std::ffi::OsStr::new("1")) {
+    if !opted_in() {
         return false;
     }
     let native = crate::native_mods::about(tag);
@@ -70,6 +74,9 @@ pub fn require_capability(tag: &str) -> Result<(), String> {
                 )
             });
         return Err(startup_failure(&reason));
+    }
+    if let Some(why) = crate::finality_build::mismatch(&output.stdout, &crate::backend::game_version(tag)) {
+        return Err(why);
     }
     if supports_restriction(&output.stdout) {
         Ok(())
@@ -143,17 +150,51 @@ pub fn validate(cmd: &Command) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether the selected build's provenance shows the developer-offline UI. Actual Play
+/// separately resolves its launchable build and checks that build's offline capability.
 pub fn selected() -> bool {
-    let instance = crate::instances::selected();
-    instance.java.is_none()
-        && instance
-            .resolve_version(None)
-            .is_ok_and(|tag| enabled(&tag))
+    selected_when_opted_in(opted_in(), || {
+        let instance = crate::instances::selected();
+        if instance.java.is_some() {
+            return None;
+        }
+        let installed = crate::backend::installed();
+        let settings = crate::backend::Settings::load();
+        instance.installed_version(&installed, settings.selected.as_deref())
+    })
+}
+
+fn selected_when_opted_in(opted_in: bool, resolve: impl FnOnce() -> Option<String>) -> bool {
+    opted_in && resolve().is_some_and(|tag| enabled(&tag))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn selected_checks_the_opt_in_before_resolving_the_instance() {
+        let mut resolved = false;
+        let answer = selected_when_opted_in(false, || {
+            resolved = true;
+            Some("developer-local".to_owned())
+        });
+        assert!(!answer);
+        assert!(
+            !resolved,
+            "no selected instance resolution without the opt-in"
+        );
+        let mut opted_in_resolved = false;
+        let answer = selected_when_opted_in(true, || {
+            opted_in_resolved = true;
+            None
+        });
+        assert!(!answer);
+        assert!(
+            opted_in_resolved,
+            "an opted-in launcher still resolves the instance"
+        );
+    }
+
     #[test]
     fn startup_failure_bounds_unicode_details_without_changing_short_diagnostics() {
         let short = "dyld[4321]: Library not loaded: @rpath/libhorizon_mod_host.dylib";

@@ -89,6 +89,30 @@ stack, and, for the hotbar and other icons that arrive with `slot = -1`, per `at
 `draw.game_time_delta_ticks()` for the frame time. `item_stack` called from this hook draws the item model only, so the
 bar and count are not drawn twice. NeoForge has no counterpart.
 
+## Changing or hiding an item's count
+
+`item_count_text` is asked just before the count in an item's corner is drawn, wherever the shared decorations path
+draws one. `event.text` arrives as the game would draw it (`"64"`, or a caller's own text: a quick craft drag's yellow
+capped count, or a mod's `gui_draw_item_with` text) and `event.color` as white (`0xFFFFFFFF`, ARGB). Write a shorter
+text, clear it to hide the count, or change the colour; the text stays right-aligned to the slot's corner. A caller's
+own text is yours to keep or change, so leave text you don't recognise as it is. A stack of one shows no count and is
+not asked about, unless its caller gives text of its own. The hook runs each frame a count is drawn, so keep it cheap.
+
+```rust,ignore
+fn item_count_text(&self, _: &dyn ClientHost, event: &mut ItemCountTextEvent<'_>) {
+    let count = event.stack.count();
+    if count >= 1000 {
+        *event.text = format!("{:.1}k", count as f32 / 1000.0);
+    }
+}
+```
+
+## Slot highlight
+
+`slot_highlight_draw(menu, slot, bounds, front, draw, canceled)` runs for the hovered slot of a container screen,
+once for the part behind the item and once for the part over it. Draw your own with `draw` and return
+`Flow::Cancel` to hide vanilla's sprite for that part.
+
 ## Replace the ping bars in the player list
 
 Use the client hooks `tab_list_latency_width` and `tab_list_latency_draw` together. The first runs
@@ -163,6 +187,31 @@ vanilla's corner arguments: `top` stays on the `y0` edge and `bottom` on the `y1
 - **Cost.** One quad on the GUI batch, as `fill`; nothing is drawn or kept when a mod doesn't call it.
 - **Wire layout.** `GuiDraw` gained the `FillGradient` variant: rebuild wasm mods against the new SDK.
 
+## Frosted panels
+
+`DrawContext::blur_region(rect, corner_radius, strength)` blurs what the frame drew before the call inside a
+rounded rectangle, the world included, and leaves the rest of the screen sharp. It works in HUD overlays and in
+screens. Draw the panel's tint and text after it:
+
+```rust
+let card = [8.0, 8.0, 120.0, 48.0];
+event.batch.blur_region(card, 6.0, Some(8.0));
+event.batch.fill(card, 0x4000_0000);
+```
+
+- **Strength.** The blur's reach in framebuffer pixels, up to 64, as `menuBackgroundBlurriness` counts it.
+  `None` takes the player's setting, so nothing blurs with their menu blur off; a number is used as given.
+  The call returns `true` when the request is accepted; rendering can still be skipped if resources are unavailable.
+- **Limit.** A frame blurs four regions at most, over all mods and including ones off the screen. Further calls
+  draw nothing and return `false`, with one log line per mod. Draw a more opaque tint when the call returns `false`.
+- **Order.** Each call blurs what is under it at that point, so a later panel frosts an earlier one where they
+  overlap. A tint drawn with square corners over rounded ones shows past them: keep the radius small, or draw
+  the tint in the same shape.
+- **Pose and clip.** As `fill`: it follows the current translation and the hook call's clip (`push_clip`).
+  It is not an op of a `gui_paint` buffer.
+- **Cost.** A copy and six passes over the rectangle and three strengths around it, per panel, each frame.
+  Layered HDR also composites and copies the full frame for each panel. Frame generation stays off while a request is queued, as under the menu blur.
+
 ## Player faces
 
 In a `gui_paint` buffer, `GuiDraw::PlayerFace { uuid, x, y, size, hat, flip, color }` draws a player's skin face
@@ -200,12 +249,48 @@ In a `gui_paint` buffer the same call is `GuiDraw::Triangles(Vec<[GuiVertex; 3]>
   translation), the whole call is refused and draws nothing.
 - **Wire layout.** `GuiDraw` gained the `Triangles` variant: rebuild wasm mods against the new SDK.
 
+## Rotated and cropped sprites
+
+`DrawContext::sprite_quad(name, corners, uv, tint)` draws a sprite or a live dynamic texture as one
+textured quad. `corners` are its four corners in GUI pixels in order round it, and `uv` gives each
+corner's texture coordinate in sprite units: `[0.0, 0.0]` is the sprite's top left and `[1.0, 1.0]`
+its bottom right. For a GUI sprite every UV must stay in `0.0..=1.0`; a live dynamic texture
+samples UVs with its own sampler (repeat by default). A rotated map tile, a tilted inventory
+preview or a skewed panel is one call.
+
+```rust,ignore
+fn gui_render_post(&self, _: &dyn ClientHost, event: &mut GuiRenderPostEvent<'_>) {
+    let centre = [40.0, 40.0];
+    let (sin, cos) = 45.0f32.to_radians().sin_cos();
+    let corners = [[-16.0, -16.0], [16.0, -16.0], [16.0, 16.0], [-16.0, 16.0]]
+        .map(|[x, y]| [centre[0] + x * cos - y * sin, centre[1] + x * sin + y * cos]);
+    event.batch.sprite_quad(
+        "mymod:map_tile",
+        corners,
+        [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+        None,
+    );
+}
+```
+
+- **Sprites and textures.** The names are those `sprite` takes: GUI sprites, registered atlas sprites
+  and live dynamic textures. A live dynamic texture binds its own texture, so rotating cached tiles
+  needs no pixel copy.
+- **Pose and clip.** The quad follows the current translation / pose and the hook call's clip
+  (`push_clip`) as `triangles` does.
+- **Tint.** `tint` is straight-alpha ARGB (`0xAARRGGBB`) that multiplies every texel; `None` leaves
+  the colours unchanged.
+- **Refusals.** An unknown or freed sprite, a GUI sprite UV outside `0.0..=1.0`, or a corner, UV
+  or translation that is NaN or infinite (before or after translation), returns `false` and
+  draws nothing.
+
 ## Branded loading overlay (native client)
 
 Implement `ModHooks::loading_overlay_style` to change the branded startup,
 resource-pack reload, or settings preview. `LoadingOverlayStyleEvent` carries the
 phase, normalized progress, and the mutable style for that frame. The hook is
-not called for the unbranded bootstrap or world-joining screens.
+not called for the unbranded bootstrap or world-joining screens; use
+`level_loading_style` for world-joining screens.
 
 ```rust,ignore
 fn loading_overlay_style(&self, event: &mut LoadingOverlayStyleEvent<'_>) {
@@ -232,6 +317,63 @@ show the same overlay with synthetic progress. It returns `false` when a preview
 cannot start, for example when a real reload is underway. Its lifetime is
 bounded; Escape or the controller's Back action dismisses it and returns to the
 underlying settings screen. A preview does not reload resources or save settings.
+
+## World loading screen (native client)
+
+Implement `ModHooks::level_loading_style` to change the vanilla loading screen
+shown while a world opens, a dimension transition runs, or a respawn loads.
+`LevelLoadingStyleEvent` carries the `reason`, the normalized `progress` when one
+is shown, and the mutable `LevelLoadingStyle` for that frame. The default is
+`LevelLoadingStyle::new()`: the reason's stock background (panorama, portal
+overlay or dark end fill), a black progress-bar track and a green fill. Colors
+are straight-alpha ARGB; `background = Some(color)` covers the stock background
+before the map, text and bar paint. A custom screen from
+`dimension_transition_screen_draw` draws itself and does not call this hook; the
+saving-world progress screen is not styled here either. Client only, not Wasm.
+
+Read `host.dark_mojang_studios_background()` for `Options.darkMojangStudiosBackground`
+at render time:
+
+```rust,ignore
+fn level_loading_style(
+    &self,
+    host: &dyn ClientHost,
+    event: &mut LevelLoadingStyleEvent<'_>,
+) {
+    if host.dark_mojang_studios_background() {
+        event.style.background = Some(0xFF10_1420);
+        event.style.bar_background = 0xFF1A_2234;
+        event.style.bar_fill = 0xFF85_D7FF;
+    }
+}
+```
+
+## Showing something only with a HUD layer
+
+To draw a badge on the hotbar that goes away whenever the hotbar does, register a `HudElement` with
+the hotbar as its `parent`:
+
+```rust,ignore
+fn register_hud_elements(
+    &self,
+    _: &RegistrationContext,
+    event: &mut RegisterHudElementsEvent<'_>,
+) {
+    event.elements.push(HudElement::new(
+        "mymod:badge",
+        GuiLayerPlacement::Below("minecraft:hotbar".into()),
+        "minecraft:hotbar",
+    ));
+}
+```
+
+Draw it in `gui_layer_draw`, like a layer from `register_gui_layers`. It shows exactly when its
+parent draws something: not when another mod cancels the parent, and not when the parent has nothing
+to draw, such as `minecraft:vehicle_health` off a mount. The parent may be a vanilla layer, a
+`GuiLayer` or another element, and the element may be placed below or above it.
+
+The `gui_layer` hooks fire for the element every frame, even if it turns out not to show, because
+the parent may draw after it. What they drew is then taken back.
 
 ## Drawing over the crosshair
 
@@ -317,3 +459,20 @@ fn gui_layer_draw(&self, host: &dyn ClientHost, event: &mut GuiLayerDrawEvent<'_
   frame late.
 - **Cost.** The HUD keeps one box per layer, measured as it draws; the call is a lookup. Native
   and wasm mods make the same call.
+
+## Showing a title
+
+`set_title`, `set_subtitle`, `set_title_times` and `clear_titles` on the client
+host mirror `Hud.setTitle`, `setSubtitle`, `setTimes` and `clearTitles`, next to
+`show_action_bar`. A mod title shares the one slot with the server: a server
+title packet replaces a mod's title and vice versa, and nothing is sent to the
+server. The subtitle shows only under a title, and setting it does not restart
+the timer. Fade times default to 10, 70 and 20 ticks; a negative value in
+`set_title_times` keeps the current time for that part, and
+`set_title_times(10, 70, 20)` restores the defaults. Read what is showing with
+`client_titles()`.
+
+## Who the Tab list shows
+
+`tab_list_players(entries)` runs while the player list is held up, with every listed player in vanilla's order. Reorder
+`entries` or remove some, and the rows, faces and narration follow. The list still stops at 80 rows.

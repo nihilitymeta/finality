@@ -1,4 +1,5 @@
 use super::*;
+use crate::game::api_values::TryIntoApi;
 use horizon_client::lan::guest::AfterArrival;
 
 impl Game<'_> {
@@ -37,9 +38,8 @@ impl Game<'_> {
             };
             self.bind_lan_residents();
             self.regions.conns_dirty = true;
-            self.regions
-                .tasks
-                .hand_off(crate::game::region_tasks::HandOff {
+            self.regions.tasks.hand_off(
+                crate::game::region_tasks::HandOff {
                     kit,
                     from: dim,
                     arrival: crate::game::region_tasks::Arrival {
@@ -50,7 +50,9 @@ impl Game<'_> {
                     },
                     trip: None,
                     respawn: true,
-                });
+                },
+                self.regions.abandoned.as_deref(),
+            );
             return;
         }
         let (uuid, entity_id) = (host.hub.guests[i].uuid, host.hub.guests[i].entity_id);
@@ -89,6 +91,9 @@ impl Game<'_> {
         // player's open container goes with it, so a chest's lid (its opener
         // count) falls instead of staying up for a player who is gone.
         self.guest_close_menus_and_tell(conn);
+        // `findRespawnDimension`'s level: the world spawn's, unless the guest
+        // has a point of its own.
+        let world_spawn_dimension = self.world_spawn_dimension();
         let Some(host) = self.lan.as_mut() else {
             return;
         };
@@ -109,7 +114,19 @@ impl Game<'_> {
             .respawn_elsewhere
             .as_ref()
             .map(RespawnConfig::from_saved);
-        let level = elsewhere.map_or(crate::game::Dim::Overworld, |c| c.dim);
+        // A stored point without a block is the Overworld's (the save keeps
+        // `spawnpoint`'s point there), so the world spawn's level is only for
+        // a player with no point at all.
+        let level = elsewhere.map_or_else(
+            || {
+                if host.hub.guests[i].spawn.is_some() {
+                    crate::game::Dim::Overworld
+                } else {
+                    world_spawn_dimension
+                }
+            },
+            |c| c.dim,
+        );
         let spawn = elsewhere.map_or(spawn, |c| {
             [
                 f64::from(c.pos[0]) + 0.5,
@@ -124,19 +141,25 @@ impl Game<'_> {
         // (`arrive_server_trips`).
         let forced_spawn = host.hub.guests[i].spawn;
         let point_level = level;
-        // The fresh player faces where `hub.respawn` turns it by default,
-        // not the way the dead one faced.
+        // The fresh player faces the respawn data's angle when it has no
+        // point of its own (`TeleportTransition.createDefault`); a bed or
+        // anchor turns it once the block is found.
+        let angle = if elsewhere.is_none() {
+            self.level.world_spawn_angle
+        } else {
+            [0.0; 2]
+        };
         let found = crate::game::respawn_position::Respawn {
             dim: level,
             at: horizon_core::geometry::Vec3::new(spawn[0], spawn[1], spawn[2]),
-            yaw: 0.0,
-            pitch: 0.0,
+            yaw: angle[0],
+            pitch: angle[1],
         };
         let decision = (elsewhere.is_none() && forced_spawn.is_some())
             .then(|| self.respawn_position(conn, found, None))
             .flatten();
         let keep_point = decision.is_none_or(|d| d.copy);
-        let (level, spawn) = match decision {
+        let (level, mut spawn) = match decision {
             Some(d) => (d.to.dim, [d.to.at.x, d.to.at.y, d.to.at.z]),
             None => (level, spawn),
         };
@@ -153,18 +176,24 @@ impl Game<'_> {
         let Some(host) = self.lan.as_mut() else {
             return;
         };
-        let rotation = decision.map(|d| [d.to.yaw, d.to.pitch]);
+        let rotation = Some(decision.map_or(angle, |d| [d.to.yaw, d.to.pitch]));
         let back = self.dim;
         let left = crate::game::Dim::from_name(host.hub.guests[i].dimension);
-        let away = host.hub.guests[i].dimension != level.id();
+        let away = level != back || host.hub.guests[i].dimension != level.id();
         self.server_trips.retain(|t| !t.is(conn));
         if away && let Err(e) = self.enter_level(level) {
             log::error!("could not open {}: {e}", level.id());
             return;
         }
+        // The world spawn of the level in place, whose border may differ from
+        // the one the respawn was decided in.
+        let world = self.world_spawn_position();
         let Some(host) = self.lan.as_mut() else {
             return;
         };
+        if elsewhere.is_none() && host.hub.guests[i].spawn.is_none() {
+            spawn = world;
+        }
         let (cloned, name) = host.hub.guests.update(i, |g| {
             // restartClientLoadTimerAfterRespawn.
             g.dead = false;
@@ -174,6 +203,7 @@ impl Game<'_> {
             g.food = 20;
             g.saturation = 5.0;
             g.sent_health = None;
+            g.reset_sent_exhaustion();
             // ServerPlayer.restoreFrom(old, false): the base values come back,
             // and the new player has the max health they give.
             if let Some(m) = g.new_body(false) {
@@ -408,6 +438,7 @@ impl Game<'_> {
                 ));
             });
             let g = &host.hub.guests[gi];
+            let is_vop = g.is_virtual_operator();
             let (id, at) = (g.entity_id, g.position);
             // `LivingEntity.remove` rechecks the combat tracker on any
             // death, whatever route the death message takes below (an
@@ -426,11 +457,13 @@ impl Game<'_> {
                 self.ui
                     .rules
                     .bool_at(horizon_client::gamerules::vanilla::KEEP_INVENTORY)
-                    || g.game_mode == SPECTATOR,
+                    || g.game_mode == SPECTATOR
+                    || is_vop,
             );
             let (name, uuid) = (g.name.clone(), g.uuid);
-            // ServerPlayer.die: dropAllDeathLoot unless a spectator, from the eyes less 0.3.
-            let drops = (g.game_mode != SPECTATOR)
+            // ServerPlayer.die: dropAllDeathLoot unless a spectator (or hidden virtual operator),
+            // from the eyes less 0.3.
+            let drops = (!is_vop && g.game_mode != SPECTATOR)
                 .then(|| [at[0], at[1] + g.eye_height() - f64::from(0.3f32), at[2]]);
             let cause = host.play.get_mut(&conn).and_then(|p| p.death_cause.take());
             // Where in its life the guest died (horizon-rust/horizon#16273): the deaths around a join, a
@@ -478,6 +511,38 @@ impl Game<'_> {
             // combat record: ServerPlayer.die's triggers read it from a record
             // that CombatTracker.recheckStatus clears only at the end of die.
             let killing = self.guest_combat.get(&conn).and_then(|c| c.killing_blow());
+            // PvP / crystal combat evidence: persist victim + involved players' windows
+            // when a player caused the death or recent PvP/crystal combat occurred.
+            if self.lan.as_ref().is_some_and(|h| h.hub.recorder_active()) {
+                let (damage_type, killer_id) = match &killing {
+                    // `/kill` leaves the last hit in the combat record.
+                    _ if cause.as_deref() == Some("death.attack.genericKill") => {
+                        ("minecraft:generic_kill".to_owned(), None)
+                    }
+                    Some((dt, kid)) => (dt.clone(), kid.map(|k| k as i32)),
+                    None => (cause.clone().unwrap_or_default(), None),
+                };
+                let is_pvp = killer.as_deref() == Some("minecraft:player")
+                    || self
+                        .lan
+                        .as_ref()
+                        .is_some_and(|h| h.hub.has_recent_pvp(conn));
+                if is_pvp {
+                    let killer_uuid = killer_id.and_then(|kid| {
+                        self.lan
+                            .as_ref()?
+                            .hub
+                            .guests
+                            .iter()
+                            .find(|g| g.entity_id == kid)
+                            .map(|g| g.uuid)
+                    });
+                    if let Some(host) = self.lan.as_mut() {
+                        host.hub
+                            .record_pvp_death(conn, at, killer_uuid, killer_id, &damage_type);
+                    }
+                }
+            }
             // ServerPlayer.die: with showDeathMessages, the message goes to
             // the dying player's death screen and to everyone the team lets
             // see it; without it, the death screen gets an empty one.
@@ -487,20 +552,55 @@ impl Game<'_> {
             // death.attack.message_too_long hover), built at the send. The
             // broadcast keeps the full message, as vanilla's does.
             let mut kill_message: Option<horizon_core::nbt::Tag> = None;
-            let message = if self
-                .ui
-                .rules
-                .bool_at(horizon_client::gamerules::vanilla::SHOW_DEATH_MESSAGES)
+            // Hidden virtual operators never broadcast death messages or record player death logs.
+            let shown = !is_vop
+                && self
+                    .ui
+                    .rules
+                    .bool_at(horizon_client::gamerules::vanilla::SHOW_DEATH_MESSAGES);
+            // The name is asked once: each ask runs the name format hooks.
+            let named = shown.then(|| self.player_text(&name, uuid));
+            let mut text = named.clone().map(|me| match cause {
+                Some(key) => horizon_client::text::Text::translate(&key, &[me]),
+                None if at[1] < self.world.below_world_y() => {
+                    horizon_client::text::Text::translate("death.attack.outOfWorld", &[me])
+                }
+                None => self.guest_death_message(conn, me),
+            });
+            if text.is_some()
+                && mod_api::__private::listened(mod_api::HookId::PlayerDeathMessage)
+                && let Some((damage_type, causing)) = &blow
+                && let Some(player) = self.player_handle_of(uuid, id as u32)
             {
-                let me = self.player_text(&name, uuid);
-                let display_name = me.clone();
-                let text = match cause {
-                    Some(key) => horizon_client::text::Text::translate(&key, &[me]),
-                    None if at[1] < self.world.below_world_y() => {
-                        horizon_client::text::Text::translate("death.attack.outOfWorld", &[me])
-                    }
-                    None => self.guest_death_message(conn, me),
-                };
+                let source =
+                    super::death_state::death_source(hit.as_deref(), damage_type, *causing);
+                let weapon = hit
+                    .as_ref()
+                    .and_then(|hit| hit.weapon.as_ref())
+                    .and_then(|stack| stack.try_into_api().ok());
+                let original = text.clone();
+                self.native_player_death_message(player, &source, weapon.as_ref(), &mut text);
+                // Everyone the broadcast reaches would disconnect on a text past the network's
+                // NBT limits, so a mod's goes to neither send.
+                if text.as_ref().is_some_and(|text| !deliverable(text)) && text != original {
+                    static WARNED: std::sync::Once = std::sync::Once::new();
+                    WARNED.call_once(|| {
+                        log::warn!(
+                            "Horizon: a mod's death message is past the network's limits; ignored"
+                        );
+                    });
+                    text = original;
+                }
+            }
+            // A listener may have removed a fake player, which moves the rows.
+            let Some(gi) = self
+                .lan
+                .as_ref()
+                .and_then(|host| host.hub.guests.iter().position(|g| g.conn == conn))
+            else {
+                return;
+            };
+            let message = if let Some((text, display_name)) = text.zip(named) {
                 let message = horizon_client::lan::data::component_nbt(&text.component());
                 kill_message = Some(horizon_client::lan::data::component_nbt(
                     &death_kill_message(&text, &display_name).component(),
@@ -510,9 +610,12 @@ impl Game<'_> {
                     return;
                 };
                 let hidden = host.hub.hidden.contains_key(&uuid);
-                host.hub.system_message_about(uuid, message.clone(), |other| {
-                    horizon_client::scoreboard::death_message_reaches(board, &name, other)
-                });
+                host.hub.system_line_about(
+                    uuid,
+                    Some(horizon_client::lan::SystemLine::Death),
+                    message.clone(),
+                    |other| horizon_client::scoreboard::death_message_reaches(board, &name, other),
+                );
                 if self.is_dedicated_server() {
                     crate::game::dedicated::events::record(
                         "death",
@@ -572,7 +675,9 @@ impl Game<'_> {
                 }),
             );
             // LivingEntity.die: the death animation, the dying player included.
-            host.hub.entity_event(id, 3);
+            if !is_vop {
+                host.hub.entity_event(id, 3);
+            }
             let recently_hit = killing.is_some()
                 && self
                     .guest_combat
@@ -607,10 +712,11 @@ impl Game<'_> {
             // nearby takes the experience (before the loot is dropped), as it
             // does for a mob.
             let mut catalyst_xp = 0;
-            let consumed = self.catalyst_takes_experience(at, |_| {
-                catalyst_xp = reward;
-                catalyst_xp
-            });
+            let consumed = !is_vop
+                && self.catalyst_takes_experience(at, |_| {
+                    catalyst_xp = reward;
+                    catalyst_xp
+                });
             // CatalystListener: with experience to take, the player who last
             // hurt them gets KILL_MOB_NEAR_SCULK_CATALYST.
             if consumed && catalyst_xp > 0 {
@@ -727,7 +833,7 @@ impl Game<'_> {
             kind: "minecraft:player".into(),
             position: at,
             sneaking: g.sneaking,
-            input_sneak: g.input & 32 != 0,
+            input: horizon_client::advancements::InputView::from_flags(g.input),
             gamemode: Some(
                 match g.game_mode {
                     1 => "creative",
@@ -758,7 +864,7 @@ impl Game<'_> {
                         kind: "minecraft:player".into(),
                         position: g.position,
                         sneaking: g.sneaking,
-                        input_sneak: g.input & 32 != 0,
+                        input: horizon_client::advancements::InputView::from_flags(g.input),
                         ..Default::default()
                     })
                     .or_else(|| {
@@ -876,10 +982,7 @@ impl Game<'_> {
         if let Some((_, kind)) = self.combat.exploded_kinds.iter().rfind(|(m, _)| *m == id) {
             return Some(kind.clone());
         }
-        self.dragon
-            .as_ref()
-            .filter(|d| d.id == id)
-            .map(|_| "minecraft:ender_dragon".into())
+        self.dragon.get(id).map(|_| "minecraft:ender_dragon".into())
     }
 
     /// The dying guest's last blow (`LivingEntity.getLastDamageSource`), its
@@ -927,7 +1030,7 @@ impl Game<'_> {
                 kind: "minecraft:player".into(),
                 position: g.position,
                 sneaking: g.sneaking,
-                input_sneak: g.input & 32 != 0,
+                input: horizon_client::advancements::InputView::from_flags(g.input),
                 ..Default::default()
             })
             .or_else(|| {
@@ -1007,6 +1110,11 @@ impl Game<'_> {
     }
 }
 
+fn deliverable(text: &horizon_client::text::Text) -> bool {
+    let tag = horizon_client::lan::data::component_nbt(&text.component());
+    horizon_protocol::buf::check_network_nbt(&tag).is_ok()
+}
+
 /// The message in a dying player's own `ClientboundPlayerCombatKillPacket`:
 /// `ServerPlayer.die`'s `PacketSendListener.exceptionallySend` fallback
 /// (ServerPlayer.java:901-911). Vanilla builds the substitute only when
@@ -1030,8 +1138,7 @@ fn death_kill_message(
     display_name: &horizon_client::text::Text,
 ) -> horizon_client::text::Text {
     use horizon_client::text::{Style, Text, YELLOW};
-    let tag = horizon_client::lan::data::component_nbt(&text.component());
-    if horizon_protocol::buf::check_network_nbt(&tag).is_ok() {
+    if deliverable(text) {
         return text.clone();
     }
     let plain = text.plain();

@@ -34,6 +34,11 @@ pub struct ThrownTrident {
     /// `AbstractArrow.isCritArrow`: a summoned critical trident trails crit
     /// particles in flight; sticking in a block clears it.
     pub critical: bool,
+    /// `AbstractArrow.baseDamage`: 2.0 unless loaded; a trident's hit deals its
+    /// own 8 (`ThrownTrident.onHitEntity`), so only its save reads it.
+    pub base_damage: f64,
+    /// `AbstractArrow.getPierceLevel`, as loaded (0 for a thrown trident).
+    pub pierce_level: i8,
     pub loyalty: u32,
     pub no_physics: bool,
     pub returning: u32,
@@ -52,12 +57,14 @@ pub struct ThrownTrident {
     /// `Entity.remainingFireTicks`; on clients, the synchronized on-fire flag.
     pub fire_ticks: i32,
     pub random: EntityRandom,
-    /// `Entity.fallDistance`: kept as loaded; water resets it.
+    /// `Entity.fallDistance`: updated when the trident applies block effects.
     pub fall_distance: f64,
     /// `AbstractArrow.soundEvent`: the trident's own until it first hits a block.
     pub sound_event: String,
     /// Water membership from the preceding `baseTick` (not updated while stuck).
     pub was_touching_water: bool,
+    /// Lava membership from the preceding `baseTick`.
+    pub was_touching_lava: bool,
     /// `Entity.random`, used for the extinguishing sound and a breeze's turn.
     /// `AbstractArrow.lastState`: the block it stuck in; not saved.
     pub last_state: Option<horizon_world::registry::BlockStateId>,
@@ -117,6 +124,8 @@ impl ThrownTrident {
         self.shake = n.shake;
         self.dealt_damage = n.dealt_damage;
         self.critical = n.critical;
+        self.base_damage = n.base_damage;
+        self.pierce_level = n.pierce_level;
         self.pickup = n.pickup;
         self.left_owner = n.left_owner;
         self.has_been_shot = n.has_been_shot;
@@ -150,6 +159,8 @@ impl ThrownTrident {
                 shake: self.shake,
                 dealt_damage: self.dealt_damage,
                 critical: self.critical,
+                base_damage: self.base_damage,
+                pierce_level: self.pierce_level,
                 pickup: self.pickup,
                 left_owner: self.left_owner,
                 has_been_shot: self.has_been_shot,
@@ -197,6 +208,8 @@ impl ThrownTrident {
             shake: 0,
             dealt_damage: false,
             critical: false,
+            base_damage: 2.0,
+            pierce_level: 0,
             loyalty: 0,
             no_physics: false,
             returning: 0,
@@ -212,6 +225,7 @@ impl ThrownTrident {
             fall_distance: 0.0,
             sound_event: horizon_client::entity_nbt::TRIDENT_HIT_GROUND.to_owned(),
             was_touching_water: false,
+            was_touching_lava: false,
             age: 0,
             owner: 0,
             guest: None,
@@ -257,8 +271,9 @@ impl ThrownTrident {
                 self.shake = 7;
             }
             self.in_ground = true;
-            // `AbstractArrow.onHitBlock`: `setCritArrow(false)`.
+            // `AbstractArrow.onHitBlock`: `setCritArrow(false)`, `setPierceLevel(0)`.
             self.critical = false;
+            self.pierce_level = 0;
         }
         self.canceled_impact_inside &= inside;
     }
@@ -466,6 +481,7 @@ impl ThrownTrident {
                 self.in_ground = true;
                 self.shake = 7;
                 self.critical = false;
+                self.pierce_level = 0;
                 return false;
             }
             None => self.position = to,
@@ -865,6 +881,33 @@ mod tests {
             stuck.to_nbt([1; 4], &registry, None).get("crit"),
             Some(&Tag::Byte(0))
         );
+    }
+
+    /// `AbstractArrow`'s `damage` and `PierceLevel` (#14823): a summoned
+    /// trident keeps both through a load and a save, and sticking in a block
+    /// clears the pierce level (`onHitBlock`'s `setPierceLevel((byte) 0)`)
+    /// but keeps the damage.
+    #[test]
+    fn a_tridents_damage_and_pierce_level_survive_a_reload_and_sticking_clears_the_pierce() {
+        use horizon_core::nbt::Tag;
+        let registry = stone_registry();
+        let tag = Tag::compound([
+            ("Pos", Tag::List(vec![Tag::Double(0.0_f64.to_bits()); 3])),
+            ("damage", Tag::Double(0.5_f64.to_bits())),
+            ("PierceLevel", Tag::Byte(3)),
+        ]);
+        let n = horizon_client::entity_nbt::trident_from_nbt(&tag).unwrap();
+        let back = ThrownTrident::from_nbt(n, &tag, &registry);
+        let saved = back.to_nbt([1; 4], &registry, None);
+        assert_eq!(saved.get("damage"), Some(&Tag::Double(0.5_f64.to_bits())));
+        assert_eq!(saved.get("PierceLevel"), Some(&Tag::Byte(3)));
+        let n = horizon_client::entity_nbt::trident_from_nbt(&saved).unwrap();
+        let mut stuck = ThrownTrident::from_nbt(n, &saved, &registry);
+        stuck.first_tick = false;
+        stuck.settle_inside_block(true);
+        let saved = stuck.to_nbt([1; 4], &registry, None);
+        assert_eq!(saved.get("PierceLevel"), Some(&Tag::Byte(0)));
+        assert_eq!(saved.get("damage"), Some(&Tag::Double(0.5_f64.to_bits())));
     }
 
     /// `AbstractArrow.startFalling` on `new Random(42)`: its first three

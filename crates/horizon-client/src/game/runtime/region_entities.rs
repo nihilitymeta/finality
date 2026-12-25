@@ -107,7 +107,11 @@ pub(super) struct Parcel {
     dropped: Vec<super::ItemEntity>,
     orbs: Vec<super::ExperienceOrb>,
     projectiles: Vec<horizon_client::projectiles::Projectile>,
-    falling: Vec<super::FallingBlock>,
+    #[expect(
+        clippy::vec_box,
+        reason = "parcels move already-boxed rows between regions without reallocation"
+    )]
+    falling: Vec<Box<super::FallingBlock>>,
     armor_stands: Vec<horizon_client::entities::ArmorStand>,
     cushions: Vec<horizon_client::entities::Cushion>,
     others: Vec<super::commands::OtherEntity>,
@@ -115,6 +119,7 @@ pub(super) struct Parcel {
     boats: Vec<super::boats::Boat>,
     carts: Vec<super::minecarts::Minecart>,
     crystals: Vec<super::dragon::Crystal>,
+    dragons: Vec<super::dragon::Dragon>,
     breath_clouds: Vec<super::dragon::Breath>,
     tridents: Vec<super::trident::ThrownTrident>,
     rockets: Vec<super::fireworks::Rocket>,
@@ -127,6 +132,7 @@ pub(super) struct Parcel {
 /// What a game remembers of entities by id, outside their own structs.
 #[derive(Default)]
 struct Memory {
+    stored_items: super::save_together::StoredItems,
     attachments: Vec<(u32, horizon_mod_runtime::attachments::Attachments)>,
     uuids: Vec<(u32, [i32; 4])>,
     raw: Vec<(u32, horizon_core::nbt::Tag)>,
@@ -239,6 +245,7 @@ impl Parcel {
             + self.boats.len()
             + self.carts.len()
             + self.crystals.len()
+            + self.dragons.len()
             + self.breath_clouds.len()
             + self.tridents.len()
             + self.rockets.len()
@@ -266,6 +273,7 @@ impl Parcel {
         ids.extend(self.boats.iter().map(|b| b.id));
         ids.extend(self.carts.iter().map(|c| c.id));
         ids.extend(self.crystals.iter().map(|c| c.id));
+        ids.extend(self.dragons.iter().flat_map(|d| d.entity_ids()));
         ids.extend(self.breath_clouds.iter().map(|b| b.id));
         ids.extend(self.tridents.iter().map(|t| t.id));
         ids.extend(self.rockets.iter().map(|r| r.id));
@@ -345,6 +353,9 @@ impl Parcel {
         }
         for c in &self.crystals {
             consider(c.id, c.join_seq());
+        }
+        for d in &self.dragons {
+            consider(d.id, d.join_seq());
         }
         for b in &self.breath_clouds {
             consider(b.id, b.join_seq());
@@ -439,6 +450,15 @@ impl Parcel {
                 c.position.z,
             );
         }
+        for d in &self.dragons {
+            push(
+                "minecraft:ender_dragon",
+                d.id,
+                d.position.x,
+                d.position.y,
+                d.position.z,
+            );
+        }
         for b in &self.breath_clouds {
             push(
                 "minecraft:area_effect_cloud",
@@ -526,17 +546,15 @@ fn take_from<T: Joined, const DIRECT: bool>(
     at: impl Fn(&T) -> Option<(f64, f64)>,
 ) -> Vec<(usize, T)> {
     let mut places = Vec::new();
-    let taken: Vec<T> = list
-        .extract_if(
-            |item| match at(item).and_then(|(x, z)| route.of_block(x, z)) {
-                Some(r) => {
-                    places.push(r);
-                    true
-                }
-                None => false,
-            },
-        )
-        .collect();
+    let taken = list.extract_if(
+        |item| match at(item).and_then(|(x, z)| route.of_block(x, z)) {
+            Some(r) => {
+                places.push(r);
+                true
+            }
+            None => false,
+        },
+    );
     places.into_iter().zip(taken).collect()
 }
 
@@ -546,15 +564,13 @@ fn take_by_id<T: Joined, const DIRECT: bool>(
     id_of: impl Fn(&T) -> u32,
 ) -> Vec<(usize, T)> {
     let mut places = Vec::new();
-    let taken: Vec<T> = list
-        .extract_if(|item| match dest_of.get(&id_of(item)).copied() {
-            Some(r) => {
-                places.push(r);
-                true
-            }
-            None => false,
-        })
-        .collect();
+    let taken = list.extract_if(|item| match dest_of.get(&id_of(item)).copied() {
+        Some(r) => {
+            places.push(r);
+            true
+        }
+        None => false,
+    });
     places.into_iter().zip(taken).collect()
 }
 
@@ -564,17 +580,15 @@ fn take_resident<T: Joined>(
     at: impl Fn(&T) -> Option<(f64, f64)>,
 ) -> Vec<(usize, T)> {
     let mut places = Vec::new();
-    let taken: Vec<T> = list
-        .extract_if(
-            |item| match at(item).and_then(|(x, z)| route.of_block(x, z)) {
-                Some(r) => {
-                    places.push(r);
-                    true
-                }
-                None => false,
-            },
-        )
-        .collect();
+    let taken = list.extract_if(
+        |item| match at(item).and_then(|(x, z)| route.of_block(x, z)) {
+            Some(r) => {
+                places.push(r);
+                true
+            }
+            None => false,
+        },
+    );
     places.into_iter().zip(taken).collect()
 }
 
@@ -791,6 +805,7 @@ impl Game<'_> {
                     }
                 },
                 None,
+                self.regions.abandoned.as_deref(),
             );
         }
     }
@@ -836,6 +851,8 @@ impl Game<'_> {
             .as_ref()
             .map(|h| h.hub.guests.iter().filter_map(|g| g.vehicle).collect())
             .unwrap_or_default();
+        // The End fight's own dragon goes with the fight.
+        let fight_dragon = self.fight_dragon_id();
         let chunks = &self.world.chunks;
         let held = |c: (i32, i32)| chunks.contains_key(&c);
         let route = Strays {
@@ -861,6 +878,9 @@ impl Game<'_> {
         });
         let orbs = take_from(&mut self.orbs, &route, |o| v3(&o.position));
         let projectiles = take_from(&mut self.creatures.projectiles, &route, |p| v3(&p.position));
+        // A pearl's ticket goes where the pearl goes: the game that takes it in places its own.
+        self.tickets
+            .retain_ender_pearls(|c| held(c) || owner(c).is_none());
         let falling = take_from(&mut self.falling, &route, |f| v3(&f.position));
         let armor_stands = take_from(&mut self.armor_stands, &route, |s| v3(&s.position));
         let cushions = take_from(&mut self.cushions, &route, |c| v3(&c.position));
@@ -879,6 +899,16 @@ impl Game<'_> {
                 .and_then(|()| v3(&c.position))
         });
         let crystals = take_from(&mut self.crystals, &route, |c| v3(&c.position));
+        let mut places = Vec::new();
+        let dragons = self.dragon.extract_if(|d| {
+            if Some(d.id) == fight_dragon {
+                return false;
+            }
+            let place = route.of_block(d.position.x, d.position.z);
+            places.extend(place);
+            place.is_some()
+        });
+        let dragons: Vec<_> = places.into_iter().zip(dragons).collect();
         let breath_clouds = take_resident(&mut self.breath_clouds, &route, |b| a3(&b.at));
         let tridents = take_from(&mut self.tridents, &route, |t| v3(&t.position));
         let rockets = take_from(&mut self.rockets, &route, |r| v3(&r.position));
@@ -916,6 +946,7 @@ impl Game<'_> {
         sort!(boats);
         sort!(carts);
         sort!(crystals);
+        sort!(dragons);
         sort!(breath_clouds);
         sort!(tridents);
         sort!(rockets);
@@ -1035,6 +1066,7 @@ impl Game<'_> {
             if let Some(s) = self.persist.passenger_slots.remove(&id) {
                 m.passenger_slots.push((id, s));
             }
+            (self.persist.stored_items).move_to(id, &mut m.stored_items);
             if self.persist.unsaved.remove(&id) {
                 m.unsaved.push(id);
             }
@@ -1125,6 +1157,7 @@ impl Game<'_> {
             boats,
             carts,
             crystals,
+            dragons,
             breath_clouds,
             tridents,
             rockets,
@@ -1138,6 +1171,8 @@ impl Game<'_> {
         self.mobs.extend(mobs);
         self.dropped.extend(dropped);
         self.orbs.extend(orbs);
+        // A pearl that crossed keeps its new chunk ticking here, or it would freeze before it can renew.
+        self.tickets.adopt_ender_pearls(&projectiles);
         self.creatures.projectiles.extend(projectiles);
         self.falling.extend(falling);
         self.armor_stands.extend(armor_stands);
@@ -1147,6 +1182,9 @@ impl Game<'_> {
         self.boats.extend(boats);
         self.carts.extend(carts);
         self.crystals.extend(crystals);
+        for d in dragons {
+            self.dragon.push(d);
+        }
         self.breath_clouds
             .append(&mut breath_clouds.into_iter().collect());
         self.tridents.extend(tridents);
@@ -1155,6 +1193,7 @@ impl Game<'_> {
             .append(&mut ominous_spawners.into_iter().collect());
         self.tnts.extend(tnts);
         let Memory {
+            mut stored_items,
             attachments,
             uuids,
             raw,
@@ -1188,6 +1227,7 @@ impl Game<'_> {
         }
         self.persist.raw.extend(raw);
         self.persist.passenger_slots.extend(passenger_slots);
+        self.persist.stored_items.crossed(&mut stored_items);
         self.persist.unsaved.extend(unsaved);
         self.persist.no_physics.extend(no_physics);
         self.persist.forced_meta.extend(forced_meta);
@@ -1281,7 +1321,8 @@ impl Game<'_> {
             .as_ref()
             .map_or(super::region_tasks::SERVER, |l| l.id);
         let tasks = std::sync::Arc::clone(&self.regions.tasks);
-        for parcel in tasks.take_parcels(id) {
+        let abandoned = self.regions.abandoned.clone();
+        for parcel in tasks.take_parcels(id, abandoned.as_deref()) {
             if parcel.dim.is_none_or(|d| d == dim) {
                 if mark_resave && parcel.saved < written {
                     self.regions.saves.resave = true;
@@ -1374,7 +1415,9 @@ impl Game<'_> {
                 "regions: {n} entities of {} handed to region {dest}",
                 self.dim.id()
             );
-            self.regions.tasks.parcel(dest, parcel);
+            self.regions
+                .tasks
+                .parcel(dest, parcel, self.regions.abandoned.as_deref());
         }
     }
 
@@ -1401,6 +1444,7 @@ impl Game<'_> {
             Some(Box::new(move |_| {
                 let _ = gone.send(None);
             })),
+            self.regions.abandoned.as_deref(),
         );
         rx
     }
@@ -1550,17 +1594,31 @@ impl Game<'_> {
     }
 
     /// `ThrownEnderpearl.onHit` for a thrower another game holds: their game takes them to `to` in this level.
-    pub(super) fn send_far_pearl(&mut self, uuid: u128, to: horizon_core::geometry::Vec3) {
+    pub(super) fn send_far_pearl(
+        &mut self,
+        uuid: u128,
+        to: horizon_core::geometry::Vec3,
+        on_cooldown: bool,
+    ) {
         let dim = self.dim;
-        self.regions
-            .tasks
-            .entity(uuid, move |w| w.take_far_pearl(uuid, dim, to), None);
+        self.regions.tasks.entity(
+            uuid,
+            move |w| w.take_far_pearl(uuid, dim, to, on_cooldown),
+            None,
+            self.regions.abandoned.as_deref(),
+        );
     }
 
     /// The pearl of the player `uuid` this game holds landed at `to` in level `dim`, in another game: as
     /// `ThrownEnderpearl.onHit` does for an owner it can take, 5% an endermite where they stood (when monsters
     /// spawn), 5 damage, and the teleport, handed on when `to` is another game's ground.
-    fn take_far_pearl(&mut self, uuid: u128, dim: Dim, to: horizon_core::geometry::Vec3) {
+    fn take_far_pearl(
+        &mut self,
+        uuid: u128,
+        dim: Dim,
+        to: horizon_core::geometry::Vec3,
+        on_cooldown: bool,
+    ) {
         use horizon_core::random::RandomSource;
         let Some(conn) = self
             .lan
@@ -1588,6 +1646,9 @@ impl Game<'_> {
                     && g.ui.difficulty != 0
                 {
                     g.spawn_mob_raw("minecraft:endermite", [from.x, from.y, from.z], false);
+                }
+                if on_cooldown {
+                    g.portals.player.cooldown = super::nether_portal::PLAYER_DELAY;
                 }
                 g.hurt_player_by("minecraft:ender_pearl", 5.0);
                 true
@@ -1673,18 +1734,21 @@ impl Game<'_> {
                 "regions: player on connection {conn} goes through a portal to {}",
                 trip.target.id()
             );
-            self.regions.tasks.hand_off(super::region_tasks::HandOff {
-                kit,
-                from: dim,
-                arrival: super::region_tasks::Arrival {
-                    dim,
-                    position,
-                    rotation: None,
-                    keep_motion: false,
+            self.regions.tasks.hand_off(
+                super::region_tasks::HandOff {
+                    kit,
+                    from: dim,
+                    arrival: super::region_tasks::Arrival {
+                        dim,
+                        position,
+                        rotation: None,
+                        keep_motion: false,
+                    },
+                    trip: Some(trip),
+                    respawn: false,
                 },
-                trip: Some(trip),
-                respawn: false,
-            });
+                self.regions.abandoned.as_deref(),
+            );
         }
     }
 
@@ -1715,9 +1779,7 @@ impl Game<'_> {
         };
         for (dest, parcel) in parcels {
             log::debug!("regions: {} portal arrivals sent to {dest}", parcel.len());
-            self.regions
-                .tasks
-                .region(dest, move |w| w.give_arrivals(parcel));
+            self.regions.tasks.send_arrivals(dest, parcel);
         }
         if self.regions.link.is_some() {
             let waiting = self.arrivals_waiting_here() > 0;
@@ -1857,7 +1919,9 @@ impl Game<'_> {
                 parcel.memory.gateway_arrivals.len(),
                 self.dim.id()
             );
-            self.regions.tasks.parcel(dest, parcel);
+            self.regions
+                .tasks
+                .parcel(dest, parcel, self.regions.abandoned.as_deref());
         }
     }
 }

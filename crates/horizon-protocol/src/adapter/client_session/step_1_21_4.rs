@@ -11,7 +11,7 @@
 //! TODO(step3): the hashes of a stack with a component that names a registry entry are incomplete (`Hashed::of`
 //! hashes without registry names), and 1.21.5's item components are not written in 1.21.4's layout (see the
 //! TODOs in `translate::v1_21_4`).
-use super::text_down as text;
+use super::{text_down as text, texts};
 use crate::{
     Result, State,
     adapter::{
@@ -86,6 +86,10 @@ pub(super) fn clientbound(state: State, id: i32, payload: &[u8]) -> Result<Optio
             Some(p) => p,
             None => return Ok(None),
         },
+        cb::COMMAND_SUGGESTIONS => match command_suggestions_down(payload) {
+            Ok(down) => down,
+            Err(_) => return Ok(None),
+        },
         cb::SET_PLAYER_TEAM => team_down(payload)?,
         // The show flag is the last field; 1.21.4 has none. (The display text was
         // already converted by `layout_26_2::advancements`, which rewrites this packet
@@ -98,103 +102,62 @@ pub(super) fn clientbound(state: State, id: i32, payload: &[u8]) -> Result<Optio
     }))
 }
 
-/// An inline chat type's decoration styles in 1.21.4's event spelling (a registry holder
-/// carries no inline styles).
-fn chat_type_styles_down(holder: &mut play::ChatTypeHolder) {
-    if let play::ChatTypeHolder::Direct(inline) = holder {
-        text::component_down(&mut inline.chat.style);
-        text::component_down(&mut inline.narration.style);
-    }
-}
-
 // An advancement update in 1.21.4's form: display titles and descriptions in its event
 // spelling, and no trailing show flag (1.21.4 has none). A packet this step cannot read
 // keeps the raw flag strip.
+
+/// A command-suggestions packet in 1.21.4's form: transaction id, range, texts and any
+/// trailing bytes copied, each tooltip in 1.21.4's event spelling. The packet has no pinned
+/// struct, so its fields are copied one by one. An unreadable packet is left as it is by the caller.
+fn command_suggestions_down(payload: &[u8]) -> Result<Vec<u8>> {
+    let mut r = Reader::new(payload);
+    let mut w = Writer::new();
+    w.varint(r.varint()?); // transaction id
+    w.varint(r.varint()?); // range start
+    w.varint(r.varint()?); // range length
+    let n = r.count(r.remaining())?;
+    w.varint(n as i32);
+    for _ in 0..n {
+        w.string(&r.string(32767)?);
+        let tooltip = r.bool()?;
+        w.bool(tooltip);
+        if tooltip {
+            let mut tip = r.nbt()?;
+            text::component_down(&mut tip);
+            w.nbt(&tip);
+        }
+    }
+    w.bytes(r.rest());
+    Ok(w.data)
+}
 
 /// A packet that carries text components, with their click and hover events in 1.21.4's form: `None` for any
 /// other packet. Not converted yet: books and the item components of a `show_item` hover.
 fn text_packet_down(id: i32, payload: &[u8]) -> Result<Option<Vec<u8>>> {
     use play::Clientbound as P;
     let mut p = P::decode(id, payload)?;
-    let down = text::component_down;
-    match &mut p {
-        P::SystemChat(c) => down(&mut c.content),
-        P::DisguisedChat(c) => {
-            down(&mut c.message);
-            down(&mut c.chat_type.name);
-            c.chat_type.target.as_mut().map(down);
-            chat_type_styles_down(&mut c.chat_type.chat_type);
+    if let P::TagQuery(q) = &mut p {
+        text::block_entity_text_down(&mut q.tag);
+        // A converted reply the writer cannot serialize (a JSON expansion past the
+        // NBT string limit) goes as it was instead of losing the whole tag to `End`.
+        if horizon_core::nbt::write_network_into(
+            &q.tag,
+            horizon_core::nbt::Limits::default(),
+            &mut Vec::new(),
+        )
+        .is_err()
+        {
+            return Ok(None);
         }
-        P::PlayerChat(c) => {
-            c.unsigned_content.as_mut().map(down);
-            down(&mut c.chat_type.name);
-            c.chat_type.target.as_mut().map(down);
-            chat_type_styles_down(&mut c.chat_type.chat_type);
+    } else {
+        let mut any = false;
+        texts::play_texts(&mut p, &mut |tag| {
+            text::component_down(tag);
+            any = true;
+        });
+        if !any {
+            return Ok(None);
         }
-        P::TabList(t) => {
-            down(&mut t.header);
-            down(&mut t.footer);
-        }
-        P::SetTitleText(t) | P::SetSubtitleText(t) | P::SetActionBarText(t) => down(&mut t.text),
-        P::Disconnect(d) => down(&mut d.reason),
-        P::OpenScreen(o) => down(&mut o.title),
-        P::PlayerCombatKill(k) => down(&mut k.message),
-        P::SetObjective(o) => {
-            if let Some((name, _, format)) = &mut o.display {
-                down(name);
-                number_format_down(format);
-            }
-        }
-        P::BossEvent(b) => match &mut b.action {
-            play::BossAction::Add { name, .. } | play::BossAction::UpdateName { name } => {
-                down(name)
-            }
-            _ => return Ok(None),
-        },
-        P::PlayerInfoUpdate(u) => {
-            for entry in &mut u.entries {
-                if let Some(Some(name)) = &mut entry.display_name {
-                    down(name);
-                }
-            }
-        }
-        P::SetScore(s) => {
-            if let Some(display) = &mut s.display {
-                down(display);
-            }
-            number_format_down(&mut s.number_format);
-        }
-        P::ResourcePackPush(push) => {
-            if let Some(prompt) = &mut push.prompt {
-                down(prompt);
-            }
-        }
-        P::MapItemData(d) => {
-            if let Some(decorations) = &mut d.decorations {
-                for decoration in decorations {
-                    if let Some(name) = &mut decoration.name {
-                        down(name);
-                    }
-                }
-            }
-        }
-        P::ServerLinks(s) => server_links_down(&mut s.links),
-        P::TagQuery(q) => {
-            text::block_entity_text_down(&mut q.tag);
-            // A converted reply the writer cannot serialize (a JSON expansion past the
-            // NBT string limit) goes as it was instead of losing the whole tag to `End`.
-            if horizon_core::nbt::write_network_into(
-                &q.tag,
-                horizon_core::nbt::Limits::default(),
-                &mut Vec::new(),
-            )
-            .is_err()
-            {
-                return Ok(None);
-            }
-        }
-        P::ServerData(d) => down(&mut d.motd),
-        _ => return Ok(None),
     }
     let encoded = p.encode();
     let mut r = Reader::new(&encoded);
@@ -202,37 +165,12 @@ fn text_packet_down(id: i32, payload: &[u8]) -> Result<Option<Vec<u8>>> {
     Ok(Some(r.rest().to_vec()))
 }
 
-/// A score's number format: the style of `styled` and the text of `fixed`, with 1.21.4's event spelling.
-fn number_format_down(format: &mut Option<play::NumberFormat>) {
-    if let Some(play::NumberFormat::Styled(tag) | play::NumberFormat::Fixed(tag)) = format {
-        text::component_down(tag);
-    }
-}
-
-/// A server link's custom label in 1.21.4's event spelling (known links carry no text).
-fn server_links_down(links: &mut [configuration::ServerLink]) {
-    for link in links {
-        if let configuration::ServerLinkKind::Custom(label) = &mut link.kind {
-            text::component_down(label);
-        }
-    }
-}
-
 /// The configuration packets with text components (the disconnect's reason, a resource pack's prompt, and
 /// server links' custom labels), with their click and hover events in 1.21.4's form: `None` for any other packet.
 fn configuration_text_down(id: i32, payload: &[u8]) -> Result<Option<Vec<u8>>> {
     use configuration::Clientbound as C;
     let mut p = C::decode(id, payload)?;
-    match &mut p {
-        C::Disconnect(d) => text::component_down(&mut d.reason),
-        C::ResourcePackPush(push) => {
-            if let Some(prompt) = &mut push.prompt {
-                text::component_down(prompt);
-            }
-        }
-        C::ServerLinks(s) => server_links_down(&mut s.links),
-        _ => return Ok(None),
-    }
+    texts::configuration_texts(&mut p, &mut text::component_down);
     let encoded = p.encode();
     let mut r = Reader::new(&encoded);
     r.varint()?;
@@ -1069,6 +1007,33 @@ mod tests {
         };
         assert_eq!(inline.chat.style, click_old());
         assert_eq!(inline.narration.style, click_old());
+    }
+
+    #[test]
+    fn a_command_suggestion_tooltip_takes_the_old_event_spelling() {
+        let id = packet_ids::play::clientbound::COMMAND_SUGGESTIONS;
+        let mut pinned = Writer::new();
+        pinned.varint(7); // transaction id
+        pinned.varint(5); // range start
+        pinned.varint(3); // range length
+        pinned.varint(2);
+        pinned.string("heal");
+        pinned.bool(true);
+        pinned.nbt(&click_new());
+        pinned.string("help");
+        pinned.bool(false);
+        let down = clientbound(State::Play, id, &pinned.data).unwrap().unwrap();
+        let mut r = Reader::new(&down);
+        assert_eq!(r.varint().unwrap(), 7);
+        assert_eq!(r.varint().unwrap(), 5);
+        assert_eq!(r.varint().unwrap(), 3);
+        assert_eq!(r.varint().unwrap(), 2);
+        assert_eq!(r.string(32767).unwrap(), "heal");
+        assert!(r.bool().unwrap());
+        assert_eq!(r.nbt().unwrap(), click_old());
+        assert_eq!(r.string(32767).unwrap(), "help");
+        assert!(!r.bool().unwrap());
+        assert_eq!(r.remaining(), 0, "entries end the packet");
     }
 
     #[test]

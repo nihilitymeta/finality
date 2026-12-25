@@ -56,3 +56,33 @@ impl From<crate::BlockStateError> for ViewerPresentationRefusal {
         }
     }
 }
+
+/// Where `player.set_display_score` shows a number, in one viewer's client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum PlayerScoreSlot {
+    /// Next to the player's name in the Tab list (vanilla's `DisplaySlot.LIST`).
+    TabList,
+    /// Under the player's name in the world (`DisplaySlot.BELOW_NAME`).
+    BelowName,
+}
+
+/// A line the server sends about or from another player, which `player.hide_messages` can keep
+/// from one player.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum PlayerMessageKind {
+    /// Another player joined.
+    Join,
+    /// Another player left.
+    Leave,
+    /// Another player's death message.
+    Death,
+    /// Another player's advancement message.
+    Advancement,
+    /// A private message from another player (`/msg` and its aliases). The sender's own line stays, and
+    /// one from the console or a command block is still sent.
+    Whisper,
+}

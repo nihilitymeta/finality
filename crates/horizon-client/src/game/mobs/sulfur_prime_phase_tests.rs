@@ -174,10 +174,10 @@ fn a_fuse_discarded_cube_drops_its_lead_and_spawns_its_oozing_slimes() {
         let mut game = game(&mut resources);
         assert!(game.run_command("forceload add 0 0"));
         assert!(game.run_command("fill 0 98 0 15 99 15 stone"));
-        assert!(game
-            .ui
-            .rules
-            .set("tnt_explodes", horizon_client::gamerules::Value::Bool(explodes)));
+        assert!(game.ui.rules.set(
+            "tnt_explodes",
+            horizon_client::gamerules::Value::Bool(explodes)
+        ));
         assert!(game.run_command("tick freeze"));
         assert!(game.run_command(
             "summon sulfur_cube 4.5 100 8.5 {NoAI:1b,Silent:1b,fuse:2,UUID:[I;45641,0,0,1],\
@@ -202,7 +202,10 @@ fn a_fuse_discarded_cube_drops_its_lead_and_spawns_its_oozing_slimes() {
             .iter()
             .filter(|m| m.species() == horizon_client::mobs::Species::SulfurCube)
             .count();
-        assert_eq!(cubes, 0, "the cube discards at fuse zero (explodes={explodes})");
+        assert_eq!(
+            cubes, 0,
+            "the cube discards at fuse zero (explodes={explodes})"
+        );
         assert_eq!(slimes, 2, "oozing spawns two slimes (explodes={explodes})");
     }
 }
@@ -222,4 +225,23 @@ fn a_tnt_body_taken_off_this_tick_still_primes_with_its_cached_fuse() {
     assert_eq!(fuse(&game), 120, "primed from the cached explosion data");
     step(&mut game);
     assert_eq!(fuse(&game), 119);
+}
+
+/// `SulfurCube.primeWhenOnPoweredPosition` reads
+/// `getBestOwnOrNeighbourSignal` at `BlockPos.containing(position())`: a
+/// pressed pressure plate on non-conducting glass in the cube's own block
+/// position is its own signal, with no powered neighbor around.
+#[test]
+#[ignore = "daily"]
+fn a_warmed_cube_primes_from_power_in_its_own_block_position() {
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    cube_on(&mut game, "glass");
+    for _ in 0..5 {
+        step(&mut game);
+    }
+    assert_eq!(fuse(&game), -1, "no power");
+    assert!(game.run_command("setblock 4 100 8 stone_pressure_plate[powered=true]"));
+    step(&mut game);
+    assert_eq!(fuse(&game), 120, "the plate at the cube's feet powers it");
 }

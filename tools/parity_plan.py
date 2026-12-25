@@ -28,12 +28,16 @@ try:
 except ImportError:
     import parity
 
-# Harnesses per shard for about 20 minutes on a cold 16-vCPU hosted runner with no GPU (measured 2026-11-19 on
+# Harnesses per shard. A shard builds its group's probes before it runs anything, so a small shard mostly builds.
+# world, client and game: about 20 minutes on a cold 16-vCPU hosted runner with no GPU (measured 2026-11-19 on
 # blacksmith-16vcpu-ubuntu-2404, 8 harnesses at a time): ~60 s of setup and data, then the group's cold build (world
 # ~40 s; client ~530 s for client_probe's fast and dev profiles; game ~480 s for its two builds), then 3-10 s of
-# runner time per harness, nearly all of it in the vanilla oracle. other: probes nothing recorded names.
+# runner time per harness, nearly all of it in the vanilla oracle.
+# other: probes nothing recorded names, which is every harness of a hosted run until it has dependency lists. Each
+# such shard builds all the common probes: at 50 a shard, 19-22 minutes of building for 3-9 of harnesses, on each of
+# 15 runners (2026-12-24).
 GROUPS = ("game", "client", "world", "other")
-SHARD_SIZES = {"game": 50, "client": 100, "world": 150, "other": 50}
+SHARD_SIZES = {"game": 50, "client": 100, "world": 150, "other": 150}
 GAME_PACKAGES = {"horizon-game", "horizon-client", "horizon-client-lib"}
 # GitHub starts at most 256 jobs from one matrix.
 MATRIX_LIMIT = 256
@@ -208,6 +212,11 @@ def plan(names, groups, count, seconds=None):
     return planned
 
 
+# The reasons that leave a harness out of every automatic run; any other is hosted runners' own, and a Nightly doesn't
+# go past it (tools/parity_gate.py).
+NOT_AUTOMATIC = ("named only: ", "deep tier: ", "known failing: ")
+
+
 def hosted_left_out(names, config, known_failing=False):
     """{name: reason} for the selected harnesses hosted runners don't run: those the "hosted" entry of
     tools/parity_hosts.json excludes (data their runners lack), left out as playhorizon's excludes are there, the
@@ -218,6 +227,10 @@ def hosted_left_out(names, config, known_failing=False):
                   {name: f"known failing: {why}" for name, why in parity.known_failing(config).items()}),
                **{name: f"local only: {why}" for name, why in config.get("local_only", {}).items()},
                **parity.platform_skips(config, "hosted")}
+    if known_failing:
+        # One hosted runners can't run anyway is known failing first: no runner's pass waits for it.
+        reasons.update({name: f"known failing: {why}" for name, why in parity.known_failing(config).items()
+                        if name in reasons and not reasons[name].startswith("named only: ")})
     return {name: reasons.get(name) or reasons[parity.base_name(name)] for name in names
             if name in reasons or parity.base_name(name) in reasons}
 

@@ -146,7 +146,18 @@ pub fn import_for(
         .resolve_version(None)
         .ok()
         .filter(|tag| instance.version.is_some() || !crate::developer_install::is_developer(tag));
-    let base = base_for(&backend::installed(), requested, selected.as_deref())?;
+    // Finality: the game files must be of the Minecraft version this program plays.
+    let minecraft = crate::finality_build::minecraft_of(&program);
+    let installed = backend::installed();
+    let any = !installed.is_empty();
+    let installed =
+        crate::finality_build::fitting(installed, minecraft.as_deref(), backend::game_version);
+    let base = base_for(&installed, requested, selected.as_deref()).map_err(|error| {
+        match &minecraft {
+            Some(minecraft) if any => crate::finality_build::no_base_for(&file, minecraft),
+            _ => error,
+        }
+    })?;
     let date = chrono::Local::now().format("%Y-%m-%d").to_string();
     let tag = install_in(&backend::version_dir(""), &base, &program, &file, &date)?;
     if let Some(made) = about(&tag).filter(|a| requested.is_some() && a.base != base) {

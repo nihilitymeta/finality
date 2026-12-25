@@ -595,8 +595,8 @@ def incremental_builds(builder, profile, targets, args, report, root):
     load = sample_load(report, f"no-op {profile}")
     noop = builder.build(profile, f"noop-{profile}")
     report["noop"][profile] = measurement(noop, load)
-    print(f"no-op {profile}: {noop['seconds']:.1f} s", flush=True)
-    all_ok = True
+    print(f"no-op {profile}: {noop['seconds']:.1f} s" + ("" if noop["ok"] else "  FAILED"), flush=True)
+    all_ok = noop["ok"]
     for crate, path in targets:
         runs = []
         for n in range(args.repeats):
@@ -673,6 +673,8 @@ def run(args, root=None, cargo=None):
         raise BuildTimesError("--profiles is empty")
     if args.repeats < 1:
         raise BuildTimesError("--repeats must be at least 1")
+    if args.output and Path(args.output).suffix.lower() == ".md":
+        raise BuildTimesError("--output expects a JSON path, not the .md report")
     crates = [c for c in args.crates.split(",") if c]
     overrides = {}
     for item in args.file or []:
@@ -726,7 +728,7 @@ def write_report(report, out_dir, output=None):
         if report.get("label"):
             stem += "-" + re.sub(r"[^A-Za-z0-9._-]+", "-", report["label"])
         json_path, n = Path(out_dir) / (stem + ".json"), 1
-        while json_path.exists():  # an earlier run of the same day and commit: keep it
+        while json_path.exists() or json_path.with_suffix(".md").exists():
             n += 1
             json_path = Path(out_dir) / f"{stem}-{n}.json"
     json_path.parent.mkdir(parents=True, exist_ok=True)
@@ -742,9 +744,30 @@ def seconds(value):
     return "-" if value is None else f"{value:.1f}"
 
 
+TABLE_CELL_MARKUP = re.compile(r"""
+    (?P<slashes>\\*)\|
+    | \\[\\`]  # Escaped backslash or backtick
+    | (?P<code>(?P<fence>`+)(?!`).*?(?<!`)(?P=fence)(?!`))
+    | `+  # Unmatched backtick run
+""", re.VERBOSE)
+
+
+def escape_table_cell(cell):
+    def escape(match):
+        if match["code"] is not None:
+            return re.sub(r"(?<!\\)\|", r"\\|", match[0])
+        # GFM consumes one backslash before a pipe before parsing the remaining inline text.
+        if match["slashes"] is not None and len(match["slashes"]) % 2 == 0:
+            return "\\" + match[0]
+        return match[0]
+
+    return TABLE_CELL_MARKUP.sub(escape, str(cell))
+
+
 def table(header, rows):
     out = ["| " + " | ".join(header) + " |", "|" + "|".join("---" for _ in header) + "|"]
-    out += ["| " + " | ".join(str(c) for c in row) + " |" for row in rows]
+    for row in rows:
+        out.append("| " + " | ".join(escape_table_cell(cell) for cell in row) + " |")
     return out
 
 

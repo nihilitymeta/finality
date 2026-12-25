@@ -107,6 +107,69 @@ Besides the FPS table, `--table` then gives each scene's median frame CPU time (
 
 On Windows, run `python tools\perf_bench.py ...` the same way. Horizon's control endpoint there is a localhost TCP port, which the game writes to a `.json` file in the temporary folder. `--build` can point at an installed release (`%APPDATA%\horizon-launcher\versions\vX.Y.Z`, with `--resources` its `.local\horizon-client\26.3`), and the report then gives that release's version.
 
+### Single-point TNT chain
+
+Run a fresh creative world per trial with prepared resources for the chosen binary.
+Start at side 10 (1,000 blocks). Double the side for eight times as many blocks.
+Large runs can exhaust memory. Keep the client, driver, presentation mode and
+window size fixed across trials unless that is what you are comparing.
+
+```sh
+python3 tools/tnt_chain_bench.py --client target/fast/horizon-client \
+    --resources .local/horizon-client/26.4.1 --side 10 --repeats 3 --out /tmp/chain-10
+```
+
+The tool runs offscreen by default. Add `--windowed` to measure presentation.
+It builds a floating cube near Y=200 at seed 42, watches from Z=96.5 with
+render and simulation distances of 12, then powers one face with a single
+redstone block. The temporary world is discarded. Choose a new output directory
+for each trial.
+
+Use `--repeats N` for N independent launches in sequence (default 1). Multiple
+trials get `run-001/`, `run-002/`, etc. A single trial writes directly to the
+output directory. Only a complete series produces the top-level
+[`report.json`](benchmark-report.md). The scenario includes the cube dimensions.
+Each local `summary.json` includes the one-minute load average before and after
+the trial where available. Keep busy runs out of published comparisons.
+The report summarizes trials with equal weight. One trial has no standard
+deviation or confidence interval. Do not combine windowed and offscreen data.
+
+- `tnt_trial` frame statistics cover the whole trial from baseline through
+  recovery. They use the client's individual frame durations, including the
+  fuse delay. The chain-only rate comes from the counters below.
+- `samples.csv` records cumulative frame and client tick counters and sampled
+  active TNT about every 200 ms. Each rate uses the elapsed time since the
+  previous reply, including stalls. Negative times cover the pre-ignition baseline.
+- `summary.json` reports the three-second baseline, peak observed active TNT,
+  and chain throughput from the sample before multiple TNT entities first appear
+  to the first zero of the final quiet period. Recovery spans at least 40 client
+  ticks with no active TNT observed. Client ticks/s do not measure server TPS.
+  An inactive entity count cannot prove every TNT block exploded.
+- A failed ignition, client exit, stalled reply (10 seconds during sampling) or
+  deadline (`--timeout`, default 60 seconds after ignition) gives a nonzero exit.
+  Check `complete` before comparing runs. Keep partial samples for diagnosing
+  stalls and inspect `client.log` for startup or renderer errors.
+
+#### Server tick sprint
+
+For the workload in [#26058](https://github.com/horizon-rust/horizon/issues/26058)
+and [#26109](https://github.com/horizon-rust/horizon/pull/26109), use:
+
+```sh
+python3 tools/tnt_chain_bench.py --client target/fast/horizon-client \
+    --resources .local/horizon-client/26.4.1 --mode tick-sprint --out /tmp/tnt-sprint
+```
+
+This mode defaults to a 22³ cube and one 400-tick sprint. It freezes the
+integrated server, counts the TNT, powers the center of the positive Z face,
+then runs `/tick sprint 400`. The server returns to its frozen state. A missing
+completion message, incorrect game-time delta or no secondary block removal
+invalidates the run. Inspect the remaining blocks and active entities for
+unfinished chains. The fixed tick budget measures server work, so this mode
+writes no frame samples. The scene and ignition location follow this tool's
+conventions. The upstream PR specifies the size and sprint, and alternated
+two builds for four rounds each. A single run cannot establish a speedup.
+
 ## Headless engine baselines
 
 The legacy item/session, chunk palette, block-tag and tick scheduler examples
@@ -157,7 +220,7 @@ Server benchmarks of mob ticking and natural spawning move by +-20% MSPT between
 
 ```sh
 cargo build --locked --release -p horizon-client --example mob_tick_bench --features mob-tick-bench
-./target/release/examples/mob_tick_bench --resources .local/horizon-client/26.3 \
+./target/release/examples/mob_tick_bench --resources .local/horizon-client/26.4.1 \
     [--mobs 1500] [--ticks 80] [--repeats 15] [--seed 1234] [--spawning on|off] [--json out.json]
 ```
 
@@ -166,7 +229,7 @@ On a Blacksmith testbox (the usual place for server numbers), copy the prepared 
 ```sh
 cd "$(git rev-parse --show-toplevel)"
 blacksmith testbox warmup testbox.yml --ref testbox/agents --idle-timeout 15   # note the tbx_… id
-# copy .local/horizon-client/26.3 to ~/.local/horizon-client/26.3 on the box (see server benchmarks)
+# copy .local/horizon-client/26.4.1 to ~/.local/horizon-client/26.4.1 on the box (see server benchmarks)
 blacksmith testbox run --id <id> "set -o pipefail; cargo build --locked --release -p horizon-client --example mob_tick_bench --features mob-tick-bench && ./target/release/examples/mob_tick_bench --resources ~/.local/horizon-client/26.3 --json ~/mob-base.json"
 # the same at the branch, then alternate base/branch runs a few times and take the medians
 blacksmith testbox stop --id <id>

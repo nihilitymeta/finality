@@ -41,6 +41,15 @@ position and a `FogType` (`Atmospheric`, water, lava, powder snow). Use
 `sky_environment` for time-of-day colour changes and these hooks for a tint or a shorter
 view distance that is not vanilla's.
 
+## Night vision
+
+`night_vision_scale` sets how strongly night vision brightens the view. It is asked while
+the local player has the effect, with `scale` set to vanilla's value: 1, or a flicker
+between 0.4 and 1 in the last ten seconds. Set `event.scale` to 1 to stop the flicker, or
+lower to weaken the effect. The lightmap, the fog and the sky use the answer. A value that
+is not finite or is outside 0..=1 keeps vanilla's. Darkness keeps night vision out of the
+fog whatever a mod answers, and conduit power's water vision does not ask.
+
 ## Clouds
 
 `compute_cloud_color` is asked with the RGBA colour the clouds are drawn with, after the

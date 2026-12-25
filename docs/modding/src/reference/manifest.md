@@ -42,13 +42,15 @@ folders are unsupported.
 ## `horizon-mod.toml`
 
 The shared [manifest fields](../how-to/content-mods.md#the-manifest) include `id`, `name`, `version`, `api = "0.2"`
-and `capabilities = ["registries"]`. The content API is checked for exact equality. Unknown fields
-refuse the manifest. Native mods may declare top-level `internals`, an array of tables with
+and `capabilities = ["registries"]`. The content API is checked for exact equality. The `api` value names the line,
+not the reader build: keys and templates added to `0.2` later (for example hostile mob templates, `baby` and
+`experience_multiplier`, added 2026-12-22) need a Horizon build from that addition or later; an older `0.2` reader
+refuses the package's content. Unknown fields refuse the manifest. Native mods may declare top-level `internals`, an array of tables with
 `path`, optional `hash`, and `kind` when a path names several member kinds. Without `hash`, the build uses the fingerprint from the pinned game’s catalog. An explicitly empty `hash` is refused. Native code adds `[native]`:
 
 | Field | Type | Rule |
 | --- | --- | --- |
-| `game` | string | not empty, the Minecraft version (`"26.3"`) |
+| `game` | string | not empty, the Minecraft version (`"26.4.1"`) |
 | `horizon` | string | the exact Horizon commit, 40 lowercase hex characters |
 | `mixins` | string | the exact horizon-mixins commit, 40 lowercase hex characters |
 | `module` | array of tables | optional support modules, written as `[[native.module]]` |

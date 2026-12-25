@@ -623,6 +623,7 @@
   "No Minecraft: Java Edition account has that name.": "Bu adda bir Minecraft: Java Edition hesabı yok.",
   "No backup yet.": "Henüz yedek yok.",
   "No build for this platform": "Bu platform için derleme yok",
+  "This version can no longer be downloaded.": "Bu sürüm artık indirilemiyor.",
   "No gallery images.": "Galeri resmi yok.",
   "No group": "Grup yok",
   "No install ID: nothing has been collected": "Yükleme kimliği yok: hiçbir şey toplanmadı",
@@ -1261,7 +1262,6 @@
   "{id}: an api listener at {library} on the other target crosses through the game, and {reason}: add #[derive(mod_api::Wire)] to it": "{id}: an api listener at {library} on the other target crosses through the game, and {reason}: add #[derive(mod_api::Wire)] to it",
   "{id}: internals access to {library} needs the same target: the same binary on native, the same dependency group on wasm": "{id}: internals access to {library} needs the same target: the same binary on native, the same dependency group on wasm",
   "{instance} is building: one build at a time.": "{instance} derleniyor: aynı anda tek derleme.",
-  "{library} is a wasm mod; native mod {mod} depends on it: mixed native and wasm dependencies aren't supported yet": "{library} is a wasm mod; native mod {mod} depends on it: mixed native and wasm dependencies aren't supported yet",
   "{loader} mods": "{loader} modları",
   "{mode} · stopped": "{mode} · durduruldu",
   "{mod} depends on the crate {crate}, so the game builds from source": "{mod} depends on the crate {crate}, so the game builds from source",
@@ -1383,5 +1383,13 @@
   "Multiplayer is disabled in offline developer sessions.": "Çevrimdışı geliştirici oturumlarında çok oyunculu devre dışıdır.",
   "Wait for the preparation under way to finish, then press Prepare again.": "Wait for the preparation under way to finish, then press Prepare again.",
   "Installing the build tools…": "Installing the build tools…",
-  "On Linux, Sign in asks for your password to start Tailscale, then opens its sign-in page.": "On Linux, Sign in asks for your password to start Tailscale, then opens its sign-in page."
+  "On Linux, Sign in asks for your password to start Tailscale, then opens its sign-in page.": "On Linux, Sign in asks for your password to start Tailscale, then opens its sign-in page.",
+  "Open the router port by itself": "Open the router port by itself",
+  "When the server runs, ask your router to forward its port (PCP, NAT-PMP or UPnP), keep it open while the server runs and close it when the server stops or this launcher closes. Off by default; not every router answers.": "When the server runs, ask your router to forward its port (PCP, NAT-PMP or UPnP), keep it open while the server runs and close it when the server stops or this launcher closes. Off by default; not every router answers.",
+  "Friends outside can join at {address} (opened on your router with {method}).": "Friends outside can join at {address} (opened on your router with {method}).",
+  "Opened on your router with {method}: friends outside join your public address on port {port}.": "Opened on your router with {method}: friends outside join your public address on port {port}.",
+  "Your router did not open the port: {reason}": "Your router did not open the port: {reason}",
+  "Asking your router to open the port…": "Asking your router to open the port…",
+  "The port is opened once the server runs.": "The port is opened once the server runs.",
+  "This computer has no private network address, so there is no router to ask.": "This computer has no private network address, so there is no router to ask."
 }

@@ -80,9 +80,12 @@ INPUTS = ROOT / "crates/horizon-mod-package/src/sdk/inputs.json"
 API_ROOTS = ("horizon-mod-api", "horizon-mod-points")
 # The game libraries outside the API closure, in the runtime archive.
 GAME_LIBRARIES = ("horizon_mod_host", "horizon_mod_wasm")
+# The names a mod made for an earlier build has to use in this one, which the launcher writes into its copy.
+MOD_RENAMES = "mod-renames.toml"
 # Source files the folder carries besides compiler outputs.
 CARRIED = {"Cargo.toml": None, IDENTITY: None, LOCK: ROOT / LOCK, TEMPLATE: ROOT / "crates/horizon-client/src" / TEMPLATE,
-           NATIVE_MODS_TEMPLATE: ROOT / "crates/horizon-client/src" / NATIVE_MODS_TEMPLATE}
+           NATIVE_MODS_TEMPLATE: ROOT / "crates/horizon-client/src" / NATIVE_MODS_TEMPLATE,
+           MOD_RENAMES: ROOT / "crates/horizon-mod-vocab" / MOD_RENAMES}
 # What the game's build script asks the `horizon-client` executable's link for (Windows' 8 MB main stack).
 LINK_ARG = "cargo:horizon-executable-link-arg="
 # Native libraries the build scripts point the final link at (the `windows` crates' MinGW import libraries):
@@ -361,7 +364,7 @@ def slices(metadata: dict, copied: dict[str, list[str]], api_route: list[str]) -
                 if package_id in closure or names.get(package_id) in libraries
                 for file in files if dynamic(file) and not file.startswith("host/")]
     api = [file for package_id in closure for file in copied.get(package_id, [])
-           if not dynamic(file) or file.startswith("host/")] + [*API_BUILD_DATA, NATIVE_MODS_TEMPLATE]
+           if not dynamic(file) or file.startswith("host/")] + [*API_BUILD_DATA, NATIVE_MODS_TEMPLATE, MOD_RENAMES]
 
     return {"runtime": sorted(set(runtime)), "api": sorted(set(api))}
 
@@ -1114,9 +1117,10 @@ def authorize(commit: str) -> None:
     if not re.fullmatch(r"[0-9a-f]{40}", commit) or head() != commit:
         sys.exit("SDK publication requires the checkout's full lowercase commit SHA")
     run(["git", "merge-base", "--is-ancestor", commit, "refs/remotes/origin/main"], cwd=ROOT)
-    for workflow in ("checks", "parity-main"):
-        if not train.passed_on(workflow, commit):
-            sys.exit(f"SDK publication refused: {workflow} has not passed on main at {commit}")
+    if not train.passed_on("checks", commit):
+        sys.exit(f"SDK publication refused: checks has not passed on main at {commit}")
+    if not train.parity_gate().passed(commit):
+        sys.exit(f"SDK publication refused: the vanilla harnesses have not passed on main at {commit}")
     if os.environ.get("RELEASES_PAUSED") == "1":
         sys.exit("SDK publication refused: RELEASES_PAUSED is set")
     if blockers := train.open_blockers():

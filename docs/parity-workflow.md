@@ -52,7 +52,7 @@ python3 tools/parity.py --changed origin/main      # those a branch's changes ca
 python3 tools/parity.py --changed-files paths.txt  # the same for listed paths, in a copy without Git (tools/pr_ready.py)
 ```
 
-On CI, a pull request runs the parity job only when it changes a harness, an oracle, a probe or the runner; everything else is checked on main by `parity-main`, a batch of merges at a time; the merge that broke a harness is found by hand with `tools/parity_main.py bisect` ([release-flow.md](release-flow.md#parity-on-main)). Game releases wait for it.
+On CI, a pull request runs the parity job only when it changes a harness, an oracle, a probe or the runner; everything else is checked on main by hosted parity, which Nightlies wait for, and by `parity-main` every night; the merge that broke a harness is found by hand with `tools/parity_main.py bisect` ([release-flow.md](release-flow.md#parity-on-main)). Game releases wait for it.
 
 Each harness runs unmodified under a tracer that records the files it depended on: its Python modules, its Java oracle and the oracle sources javac pulled in, other repository files it read, and the Rust sources of the probes it ran (from Cargo's `.d` dep-info files). A pass stands until one of those files, the pinned vanilla artifacts, `Cargo.lock` or the Rust/Java toolchains change. State and logs are in `.local/parity-runner/`; each harness's own outputs stay in its `.local/<name>/` directory.
 
@@ -60,7 +60,7 @@ Vanilla oracle runs are reused as well. `tools/parity_shim.py` stands in for `ja
 
 The `chunk_preset_corpus` harness checks fixed block and quart-biome digests across
 noise presets, seeds and datapack selections. It runs without Java or a game jar once
-the 26.3 resources are prepared. `chunk_dump` accepts `HORIZON_PRESET` (default
+the 26.4.1 resources are prepared. `chunk_dump` accepts `HORIZON_PRESET` (default
 `minecraft:normal`); the separate `HORIZON_FLAT` selector still takes precedence.
 Use `python3 tools/test_chunk_preset_corpus_parity.py --record` to print the
 replacement corpus when an intentional generator change moves those digests.
@@ -97,7 +97,7 @@ The game logs into `HORIZON_HOME` and falls back to the player's own game folder
 
 Harnesses can also run on the Mac mini and playhorizon (`tools/parity_hosts.json` describes them; `playhorizon` uses its CI runner's environment and vanilla data; its `default` list is empty, so pass `--hosts macmini,playhorizon` or set `PARITY_HOSTS`, after copying `shared-local/` to `~/code/horizon-parity/shared-local` on each host). The runner mirrors the worktree there with rsync (not `.git`, `.local`, `target` or ignored files) into `~/code/horizon-parity/remote/<host><path>`, whose `.local` links to the vanilla data in `~/code/horizon-parity/shared-local`, and starts `tools/parity.py --worker` over ssh. The worker builds the probes (about 80 s the first time) and runs what it is sent under the same tracer, admitting harnesses against its own free memory. One queue, longest first, feeds every machine, remote ones first: the Mac takes up to 14 harnesses, playhorizon 3 (on CPUs 0-3: its CI runner has 4-7). Each pass comes back with the content hash of every file it depended on, so it is keyed on exactly what ran, and logs come back to `.local/parity-runner/logs/`; state, sharing and `gate.py` work as before. If a host can't be reached, or drops out, its harnesses run here.
 
-Harnesses a host can't run are listed in the file: `local_only` (`save_roundtrip` runs the game on a virtual screen) and each host's `exclude`. A host's `exclude` also holds when `parity.py` runs on that host itself, as its CI runner does: the harness is skipped there with its reason (playhorizon skips `remote_fireball` and `remote_fireworks`, which its CPU-starved CI slice fails even on bare main), unless named on the command line. The Mac mini's runner and the nightly audit still run them. The Mac excludes nothing: vanilla's `Math.sin`, `pow`, `log` and the like don't round the same on an Apple silicon Mac as on Linux (HotSpot uses fdlibm there, Intel's stubs on x86-64), and Rust's float functions round like neither (they call the platform libm), so code that mirrors a vanilla `Math` call uses `horizon_core::jmath`, which computes what HotSpot computes on the host architecture. The ThinkPad no longer runs harnesses (2026-10-26): playhorizon is the Linux host that is always on.
+Harnesses a host can't run are listed in the file: `local_only` (none today) and each host's `exclude`. A host's `exclude` also holds when `parity.py` runs on that host itself, as its CI runner does: the harness is skipped there with its reason (playhorizon skips `remote_fireball` and `remote_fireworks`, which its CPU-starved CI slice fails even on bare main), unless named on the command line. The Mac mini's runner and the nightly audit still run them. The Mac excludes nothing: vanilla's `Math.sin`, `pow`, `log` and the like don't round the same on an Apple silicon Mac as on Linux (HotSpot uses fdlibm there, Intel's stubs on x86-64), and Rust's float functions round like neither (they call the platform libm), so code that mirrors a vanilla `Math` call uses `horizon_core::jmath`, which computes what HotSpot computes on the host architecture. The ThinkPad no longer runs harnesses (2026-10-26): playhorizon is the Linux host that is always on.
 
 The file's `solo` list names harnesses that drive game windows (`remote_fireworks`, `server_player_sculk`, `world_reopen`, ...). On a machine where `parity.py` has 4 CPUs or fewer, such as playhorizon's CI runner, each of them runs alone, after the others: there frames are drawn on the CPU, and beside other harnesses a screenshot or a control request took more ticks than the check allows. `PARITY_SOLO=1` or `0` forces this on or off.
 
@@ -329,7 +329,7 @@ A `known-failing` registry entry lists a harness, or a single shard
 (`datafix#2`), that fails on main until an open issue is fixed, each as `"#issue:
 what differs"`. They still run and report (a `KNOWN FAILING` line in the summary
 and the CI job's summary), but their failure doesn't fail the run, so
-parity-main, and the Nightly it gates, stop only for new failures, and
+hosted parity, the Nightly it gates and parity-main stop only for new failures, and
 parity-main's bisect leaves them out. Without the entries, one regression kept
 every later parity-main red: each run rechecked every merge since the last green
 one, and no Nightly could ship (2026-11-15 to 11-17). An entry covers any

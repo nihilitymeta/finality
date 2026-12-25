@@ -62,7 +62,7 @@ impl Game<'_> {
             let bounds = c.bounds();
             cauldrons = horizon_client::entities::swept_lava_cauldrons(
                 &self.world,
-                self.pack.assets.registry,
+                facts,
                 |p| bounds.move_by(p.subtract(at)),
                 from,
                 at,
@@ -96,6 +96,20 @@ impl Game<'_> {
                 return;
             };
             self.hurt_cart_result(i, 1.0, false, false, CartHit::default());
+        }
+    }
+    /// The landings of cart `id` (at `slot`) in this tick, handed to whoever rode it as it
+    /// landed: a cart has no fall damage of its own, and one it picked up since made no fall.
+    pub(super) fn cart_rider_falls(&mut self, id: u32, slot: usize) {
+        let Some(i) = cart_at(&self.carts, id, slot) else {
+            return;
+        };
+        if self.carts[i].rider_falls.is_empty() {
+            return;
+        }
+        let falls = self.carts.update(i, |c| std::mem::take(&mut c.rider_falls));
+        for fall in falls {
+            self.fall_to(&fall.riders, fall.distance, fall.modifier);
         }
     }
 }

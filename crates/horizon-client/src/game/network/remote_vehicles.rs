@@ -15,7 +15,7 @@
 //! moves on the server with the rider's input, and the rider sits in it.
 use super::{Game, Keys, ray_box};
 use crate::Result;
-use horizon_client::mobs::{Mob, MobEvent, equine, happy_ghast};
+use horizon_client::mobs::{Mob, MobEvent, equine, happy_ghast, riders::RidingQuery};
 use horizon_core::geometry::{Aabb, Vec3};
 use horizon_protocol::packets::play::{self, Serverbound as S};
 
@@ -218,10 +218,11 @@ impl Game<'_> {
     /// first and LeashFenceKnotEntity.interact takes the click. The fence block behind only ties
     /// the player's own mobs (LeadItem.useOn), it never takes one back.
     fn remote_knot_hit(&self) -> Option<(i32, f64, [f64; 3])> {
+        let in_chain = self.camera_chain();
         let (eye, dir) = self.aim()?;
         self.remote_knots
             .iter()
-            .filter(|&(&id, _)| !self.same_camera_vehicle_chain(id))
+            .filter(|&(&id, _)| !in_chain(id))
             .filter_map(|(&id, &block)| {
                 let (p, bounds) = knot_box(block);
                 ray_box(eye, dir, self.entity_interaction_range(), bounds)
@@ -234,8 +235,9 @@ impl Game<'_> {
     /// pick measures from the eye. This one starts at the minimum reach and
     /// can graze an entity by the item's margin, so it needs the boxes.
     pub(super) fn camera_object_boxes(&self, boxes: &mut Vec<(usize, Aabb)>) {
+        let in_chain = self.camera_chain();
         let mut offer = |id: u32, bounds: Aabb| {
-            if !self.same_camera_vehicle_chain(id) {
+            if !in_chain(id) {
                 boxes.push((id as usize, bounds));
             }
         };
@@ -263,7 +265,7 @@ impl Game<'_> {
         for c in self.crystals.iter().filter(|c| c.id != 0) {
             offer(c.id, self.client_crystal_bounds(c));
         }
-        if let Some(d) = self.dragon.as_ref().filter(|d| d.alive() && d.id != 0) {
+        for d in self.dragon.iter().filter(|d| d.alive() && d.id != 0) {
             for i in 0..8 {
                 offer(d.id + 1 + i as u32, d.part_geometry(i).1);
             }
@@ -304,7 +306,7 @@ impl Game<'_> {
             )
         });
         for (id, kind, b) in paintings.chain(frames) {
-            if self.same_camera_vehicle_chain(id) {
+            if in_chain(id) {
                 continue;
             }
             let mut canceled = false;
@@ -326,6 +328,7 @@ impl Game<'_> {
     /// The nearest pickable non-mob object within reach; also End crystals when attacking,
     /// and fence knots when using.
     pub(super) fn remote_object_hit(&self, attacking: bool) -> Option<ObjectHit> {
+        let in_chain = self.camera_chain();
         let (eye, dir) = self.aim()?;
         let at = |d: f64| {
             [
@@ -376,11 +379,16 @@ impl Game<'_> {
             let p = falling.position;
             hits.push((falling.id as i32, distance, [p.x, p.y, p.z]));
         }
+        if let Some((id, distance, origin)) =
+            self.general_entity_hit(self.entity_interaction_range())
+        {
+            hits.push((id, distance, origin));
+        }
         // Interaction.isPickable: an invisible box the server clicks through
         // to its scripts, for both uses and attacks.
         let reach = self.entity_interaction_range();
         for (&id, i) in &self.interactions {
-            if self.same_camera_vehicle_chain(id as u32) {
+            if in_chain(id as u32) {
                 continue;
             }
             let bounds = self.client_interaction_bounds(id as u32, i);
@@ -400,7 +408,7 @@ impl Game<'_> {
             for c in self
                 .crystals
                 .iter()
-                .filter(|c| c.id != 0 && !self.same_camera_vehicle_chain(c.id))
+                .filter(|c| c.id != 0 && !in_chain(c.id))
             {
                 let p = c.position;
                 let bounds = self.client_crystal_bounds(c);
@@ -811,17 +819,12 @@ impl Game<'_> {
                 break;
             }
             chain.push(id);
-            next = self
-                .mobs
-                .iter()
-                .find(|m| m.id == id)
-                .and_then(|m| m.extra.mount)
-                .or_else(|| {
-                    self.remote
-                        .as_ref()
-                        .and_then(|r| r.entities.get(&(id as i32)))
-                        .and_then(|t| t.vehicle)
-                });
+            next = self.mobs.vehicle_of(id).or_else(|| {
+                self.remote
+                    .as_ref()
+                    .and_then(|r| r.entities.get(&(id as i32)))
+                    .and_then(|t| t.vehicle)
+            });
         }
         chain
     }
@@ -850,10 +853,7 @@ impl Game<'_> {
                         && !m.no_ai
                         && m.extra.rider == Some(rider)
                         && self.mobs.iter().find(|r| r.id == rider).is_some_and(|r| {
-                            !self
-                                .res
-                                .mob_data()
-                                .entity_has("minecraft:non_controlling_rider", &r.kind.id)
+                            !self.entity_type_is("minecraft:non_controlling_rider", &r.kind.id)
                         })
                 };
             } else if self.boats.iter().any(|b| b.id == id) {
@@ -1738,39 +1738,15 @@ mod plugin_seat_tests {
     #[test]
     #[ignore = "daily"]
     fn local_rider_uses_attachments_and_follows_a_moving_seat_chain() {
-        use crate::game::{Audio, Game, Options, Progress, Settings, load_resources};
         use horizon_client::{mobs::Mob, motion::PlayerMotion, sprint::Keys};
         use horizon_core::geometry::Vec3;
         let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            std::time::Instant::now(),
-            false,
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::loaded_game(
+            &mut resources,
+            root,
             crate::game::execution_role::ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
+        );
         game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
         let mut stand =
             horizon_client::entities::ArmorStand::new(42, Vec3::new(2.0, 64.0, 3.0), 0.0);

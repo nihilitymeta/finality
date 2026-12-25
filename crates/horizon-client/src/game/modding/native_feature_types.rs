@@ -2,16 +2,18 @@
 //! feature's config against the type's schema, running no mod code; the mod's code runs only to
 //! place, and the worker block snapshot it needs is looked up then, from the placing world's
 //! registry, so a feature decoded before that snapshot is bound still places once it is.
+use super::native_entity_refs::block_face_direction;
 use super::native_structure_types::engine_heightmap;
 use super::native_worldgen::WorkerResources;
 use horizon_client::crash::{ModCall, ModGuard, enter_native_mod};
 use horizon_world::worldgen::mod_features::{
-    ModFeature, ModFeatureRandom, ModFeatureType, ModFeatureTypes, ModFeatureWorld,
+    FaceSupport, ModFeature, ModFeatureRandom, ModFeatureType, ModFeatureTypes, ModFeatureWorld,
     install_mod_feature_types,
 };
 use mod_api::{
-    BiomeKey, BlockKey, BlockMetadata, BlockState, BlockUpdateFlags, Compound, DatapackEntry,
-    DatapackField, FeatureContext, FeatureType, HeightmapType, TagKey, feature::RandomSource,
+    BiomeKey, BlockFace, BlockKey, BlockMetadata, BlockState, BlockUpdateFlags, Compound,
+    DatapackEntry, DatapackField, FeatureContext, FeatureType, HeightmapType, SupportType, TagKey,
+    feature::RandomSource,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,12 +21,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Who a call into a type's code belongs to: a panic in it is not caught and takes the game's
 /// crash path, whose report names the mod, the method and the type.
 #[derive(Clone, Copy)]
-struct Owner {
-    mod_id: &'static str,
-    id: &'static str,
+pub(super) struct Owner {
+    pub(super) mod_id: &'static str,
+    pub(super) id: &'static str,
 }
 impl Owner {
-    fn enter(self, hook: &'static str) -> ModGuard {
+    pub(super) fn enter(self, hook: &'static str) -> ModGuard {
         enter_native_mod(ModCall {
             id: self.mod_id,
             hook,
@@ -86,7 +88,7 @@ impl ModFeature for FeatureAdapter {
 }
 
 /// The engine's feature random, as a mod's [`RandomSource`].
-struct Draws<'a>(&'a mut dyn ModFeatureRandom);
+pub(super) struct Draws<'a>(pub(super) &'a mut dyn ModFeatureRandom);
 impl RandomSource for Draws<'_> {
     fn next_int(&mut self) -> i32 {
         self.0.next_int()
@@ -200,6 +202,27 @@ impl FeatureContext for Placing<'_> {
         unbacked(&BLOCK_ENTITY_WARNED, self.owner, "loading a block entity");
         false
     }
+    fn is_face_sturdy(
+        &mut self,
+        pos: [i32; 3],
+        face: BlockFace,
+        support: SupportType,
+    ) -> Option<bool> {
+        let support = match support {
+            SupportType::Full => FaceSupport::Full,
+            SupportType::Center => FaceSupport::Center,
+            // The rigid support is not backed while a feature places: no answer.
+            _ => return None,
+        };
+        self.world
+            .face_sturdy(pos, block_face_direction(face), support)
+    }
+    fn can_occlude(&mut self, pos: [i32; 3]) -> Option<bool> {
+        self.world.can_occlude(pos)
+    }
+    fn can_attach_to(&mut self, pos: [i32; 3], face: BlockFace) -> Option<bool> {
+        self.world.can_attach_to(pos, block_face_direction(face))
+    }
 }
 
 fn installed_feature_types() -> ModFeatureTypes {
@@ -231,4 +254,4 @@ pub(in crate::game) fn install() {
 
 #[cfg(test)]
 #[path = "native_feature_types/tests.rs"]
-mod tests;
+pub(super) mod tests;

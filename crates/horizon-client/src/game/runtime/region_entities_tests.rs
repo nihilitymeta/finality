@@ -121,6 +121,175 @@ fn standing_pets_follow_a_remote_owner_only_to_safe_ground() {
     });
 }
 
+/// `Projectile.getOwner` finds the thrower anywhere on the server, and `isUnderSpawnProtection` asks about the
+/// projectile's level: a player in another dimension or region still lights and breaks nothing at the protected
+/// spawn. One who has left is a null owner, whom `Projectile.mayInteract` lets through.
+#[test]
+#[ignore = "daily"]
+fn a_projectile_keeps_the_limits_of_a_thrower_in_another_dimension_or_region() {
+    use horizon_client::lan::playerdata::uuid_ints;
+    use horizon_client::projectiles::{Hit, Projectile, ProjectileKind};
+    const SPAWN: [i32; 3] = [8, 64, 8];
+    fn check(game: &mut Game<'_>, limited: bool, case: &str) {
+        for radius in [16, 0] {
+            let hub = &mut game.lan.as_mut().unwrap().hub;
+            hub.spawn_protection = radius;
+            hub.ops.insert(900, 4);
+            let shot = |kind| {
+                let at = Vec3::new(8.5, 66.5, 8.5);
+                let mut p = Projectile::new(kind, at, Some(Who::Player));
+                (p.guest, p.owner_uuid) = (Some(13), Some(uuid_ints(13)));
+                (p.velocity, p.no_gravity) = (Vec3::new(0.0, -2.0, 0.0), true);
+                p
+            };
+            let mut hits = |name: &str, block: &str, hit: &mut dyn FnMut(&mut Game<'_>)| {
+                let state = game.pack.assets.registry.default_state(block).unwrap();
+                game.world.set(SPAWN[0], SPAWN[1], SPAWN[2], state).unwrap();
+                hit(game);
+                let left = game.world.block(SPAWN[0], SPAWN[1], SPAWN[2]);
+                let through = !limited || radius == 0;
+                assert_eq!(left != state, through, "{case}, radius {radius}: {name}");
+                game.tnts.clear();
+                game.creatures.projectiles.clear();
+            };
+            let land = |game: &mut Game<'_>, mut p: Projectile| {
+                let hit = Hit::Block {
+                    pos: SPAWN,
+                    at: Vec3::new(8.5, 65.0, 8.5),
+                    face: [0, 1, 0],
+                };
+                game.guest_projectile_hit(13, &mut p, hit).unwrap();
+            };
+            hits("a flaming arrow", "minecraft:tnt", &mut |game| {
+                let mut arrow = shot(ProjectileKind::Arrow {
+                    base_damage: 2.0,
+                    critical: false,
+                    effect: None,
+                });
+                arrow.arrow.as_mut().unwrap().fire_ticks = 100;
+                game.add_projectile(arrow);
+                game.tick_projectiles().unwrap();
+            });
+            hits("a fireball", "minecraft:tnt", &mut |game| {
+                let mut fireball = shot(ProjectileKind::SmallFireball);
+                fireball.fire_ticks = 20;
+                land(game, fireball);
+            });
+            hits("a flaming arrow", "minecraft:water_cauldron", &mut |game| {
+                let mut arrow = shot(ProjectileKind::Arrow {
+                    base_damage: 2.0,
+                    critical: false,
+                    effect: None,
+                });
+                arrow.arrow.as_mut().unwrap().fire_ticks = 100;
+                game.add_projectile(arrow);
+                game.tick_projectiles().unwrap();
+            });
+            hits("a fireball", "minecraft:powder_snow", &mut |game| {
+                let mut fireball = shot(ProjectileKind::SmallFireball);
+                fireball.fire_ticks = 20;
+                game.add_projectile(fireball);
+                game.tick_projectiles().unwrap();
+            });
+            hits("a snowball", "minecraft:decorated_pot", &mut |game| {
+                land(game, shot(ProjectileKind::Snowball));
+            });
+        }
+    }
+    crate::game::region_teleport_tests::on_server_stack(|| {
+        region_of_two_far_players(|a, spare, _shared, spares| {
+            a.options.execution_role = crate::game::execution_role::ExecutionRole::DedicatedServer;
+            a.level.world_spawn = Some(SPAWN);
+            let level = |game: &mut Game<'_>, name: &str| {
+                let hub = &mut game.lan.as_mut().unwrap().hub;
+                let _ = hub.update_guest(13, |g| g.dimension = name.into());
+                hub.publish_places();
+            };
+            level(a, "minecraft:the_nether");
+            check(a, true, "another dimension");
+            level(a, "minecraft:overworld");
+
+            spares.give(spare);
+            let b = a.region_topology().born.into_iter().next().unwrap().game;
+            b.lan.as_ref().unwrap().hub.publish_roster();
+            assert!(a.lan.as_ref().unwrap().hub.guest(13).is_none());
+            check(a, true, "another region");
+            a.lan.as_ref().unwrap().hub.lan.shared.roster_remove(13);
+            check(a, false, "left the server");
+        });
+    });
+}
+
+/// `ThrownTrident.playerTouch` and its Loyalty: a trident whose thrower stands elsewhere on the server is still
+/// theirs and flies after them. Anybody may take it, and nothing pulls it, while `getOwner()` finds nobody: the
+/// thrower watches the End credits or has left the server.
+#[test]
+#[ignore = "daily"]
+fn a_trident_stays_its_throwers_while_another_region_holds_them() {
+    use horizon_client::lan::playerdata::uuid_ints;
+    crate::game::region_teleport_tests::on_server_stack(|| {
+        region_of_two_far_players(|a, spare, _shared, spares| {
+            let [x, y, z] = a.lan.as_ref().unwrap().hub.guest(12).unwrap().position;
+            let mut id = 700;
+            // One trident at player 12's feet, one with Loyalty out of their reach, both thrown by player 13.
+            let mut check = |a: &mut Game<'_>, owned: bool, case: &str| {
+                a.tridents.retain(|_| false);
+                for (dx, loyalty) in [(0.0, 0), (4.0, 3)] {
+                    id += 1;
+                    let at = Vec3::new(x + dx, y + 0.5, z);
+                    let mut t = super::trident::ThrownTrident::remote(id, at, 0.0, 0.0);
+                    t.stack = horizon_client::items::ItemStack::new("minecraft:trident", 1);
+                    (t.owner_uuid, t.guest) = (Some(uuid_ints(13)), Some(13));
+                    (t.no_physics, t.dealt_damage, t.loyalty) = (true, true, loyalty);
+                    t.pickup = horizon_client::arrows::Pickup::Allowed;
+                    a.tridents.push(t);
+                }
+                a.tick_tridents();
+                let left = if owned { 2 } else { 1 };
+                assert_eq!(a.tridents.len(), left, "{case}: player 12 takes it");
+                let loyal = &a.tridents[left - 1];
+                assert_eq!(loyal.loyalty, 3, "{case}");
+                assert_eq!(loyal.velocity.x > 0.0, owned, "{case}: Loyalty pulls");
+            };
+            let credits = |game: &mut Game<'_>, on| {
+                let hub = &mut game.lan.as_mut().unwrap().hub;
+                hub.update_guest(13, |g| g.won_game = on).unwrap();
+                hub.publish_places();
+            };
+            check(a, true, "same region");
+            credits(a, true);
+            check(a, false, "same region, credits");
+            credits(a, false);
+            check(a, true, "same region, respawned");
+
+            spares.give(spare);
+            let mut b = a.region_topology().born.into_iter().next().unwrap().game;
+            b.lan.as_ref().unwrap().hub.publish_roster();
+            let hub = &a.lan.as_ref().unwrap().hub;
+            assert!(
+                hub.guest(13).is_none(),
+                "the thrower is in the other region"
+            );
+            check(a, true, "other region");
+            // It aims at their eyes (`getEyePosition`), 0.4 up when they glide: the pull lifts it by
+            // 0.015 of the way to that height, per Loyalty level.
+            let standing = a.tridents[1].position.y;
+            let hub = &mut b.lan.as_mut().unwrap().hub;
+            hub.update_guest(13, |g| g.fall_flying = true).unwrap();
+            hub.publish_places();
+            check(a, true, "other region, gliding");
+            let lower = standing - a.tridents[1].position.y;
+            assert!((lower - (1.62 - 0.4) * 0.015 * 3.0).abs() < 1e-4, "{lower}");
+            credits(&mut b, true);
+            check(a, false, "other region, credits");
+            credits(&mut b, false);
+            check(a, true, "other region, respawned");
+            a.lan.as_ref().unwrap().hub.lan.shared.roster_remove(13);
+            check(a, false, "left the server");
+        });
+    });
+}
+
 #[test]
 #[ignore = "daily"]
 fn entities_crossing_between_regions_a_thousand_times_are_neither_lost_nor_doubled() {
@@ -282,7 +451,25 @@ fn a_pearl_that_lands_in_another_region_takes_its_thrower_there() {
             let mut b = born.game;
             // Player 12, in A, threw a pearl that landed in B's ground.
             let to = Vec3::new(FAR + 3.5, 66.0, 4.5);
-            b.send_far_pearl(12, to);
+            use horizon_client::projectiles::{Hit, Projectile, ProjectileKind};
+            a.lan.as_ref().unwrap().hub.publish_roster();
+            let mut pearl = Projectile::new(ProjectileKind::EnderPearl, to, Some(Who::Player));
+            pearl.id = 711;
+            pearl.previous = to;
+            let arrival = horizon_core::nbt::parse_snbt("{PortalCooldown:2}")
+                .unwrap()
+                .0;
+            b.restore_portal_cooldown(pearl.id, &arrival);
+            b.guest_projectile_hit(
+                12,
+                &mut pearl,
+                Hit::Block {
+                    pos: [4803, 66, 4],
+                    at: to,
+                    face: [0, 1, 0],
+                },
+            )
+            .unwrap();
             a.run_region_tasks();
             // A handed the player to B, which owns the place (the fixture's players take no damage).
             assert_eq!(guest_conns(a), Vec::<u32>::new());
@@ -290,6 +477,7 @@ fn a_pearl_that_lands_in_another_region_takes_its_thrower_there() {
             assert_eq!(guest_conns(&b), [12, 13]);
             let g = b.lan.as_ref().unwrap().hub.guest(12).unwrap();
             assert_eq!(g.position, [to.x, to.y, to.z]);
+            assert_eq!(b.lan.as_ref().unwrap().play[&12].portal.cooldown, 10);
         });
     });
 }
@@ -570,6 +758,49 @@ fn limbo_entity_in_unheld_chunk_survives_terminal_save_without_clobbering_live_l
     });
 }
 
+/// #27355: an entity teleported from a loaded chunk into an unloaded one survives a terminal
+/// save even when no region worker is active; a live save still leaves unloaded chunks alone.
+#[test]
+#[ignore = "daily"]
+fn terminal_save_writes_teleported_entity_in_unloaded_chunk_with_no_active_regions() {
+    crate::game::native_guest_turn_tests::with_guests(|game| {
+        assert!(
+            !game.regions_active(),
+            "precondition: the single-region path is active"
+        );
+        game.world.chunks.insert(
+            (0, 0),
+            std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+        );
+        let cow = game.res.mob_types().get("minecraft:cow").unwrap().clone();
+        let uuid = [9, 7, 0, 0];
+        let at = Vec3::new(100000.5, 64.0, 4.5);
+        let far_chunk = ((at.x.floor() as i32) >> 4, 0);
+        let mut mob = Mob::new(999, cow, at, 0.0);
+        mob.previous = at;
+        game.mobs.push(mob);
+        game.persist.uuids.insert(999, uuid);
+
+        game.save_entities(true).unwrap();
+        assert_eq!(
+            saved_copies_in(game, uuid, &[far_chunk]),
+            0,
+            "a live save must not write an entity in an unloaded chunk"
+        );
+        game.save_entities_with(true, true).unwrap();
+        assert_eq!(
+            saved_copies_in(game, uuid, &[far_chunk]),
+            1,
+            "a terminal save must write the entity into its unloaded chunk"
+        );
+        assert_eq!(
+            saved_copies_in(game, uuid, &[(0, 0)]),
+            0,
+            "the old loaded chunk must not keep the teleported entity"
+        );
+    });
+}
+
 /// B2: server game with 0 local entities + 2 lent entities does NOT trigger false-positive
 /// `save lost entities`, while a genuine partial loss IS flagged with per-entity diagnostics.
 #[test]
@@ -769,6 +1000,81 @@ fn let_region_go_rescues_held_parcels_and_fence_blocks_abandoned_writes() {
     });
 }
 
+/// What a region hands over and writes at the end of a tick, first by one that is alive (`let_go` false: all of it
+/// arrives), then by one the watchdog let go before (true: none of it does): an entity in another region's ground, a
+/// player teleported there, the entities of a chunk it unloads, and the file of a player who leaves.
+fn hands_over_and_writes(let_go: bool) {
+    use super::region_tasks::Arrival;
+    use horizon_client::lan::playerdata;
+    use std::sync::{Arc, atomic::AtomicBool};
+    crate::game::region_teleport_tests::on_server_stack(move || {
+        region_of_two_far_players(|a, spare, _shared, spares| {
+            spares.give(spare);
+            let b = a.region_topology().born.into_iter().next().unwrap();
+            let conn = guest_conns(a)[0];
+            let uuid = a.lan.as_ref().unwrap().hub.guest(conn).unwrap().uuid;
+            // Saved before the hang: a cow in the chunk that is unloaded later, and the player's file.
+            let (old, new) = ([9, 4, 0, 1], [9, 4, 0, 2]);
+            let tag = horizon_core::nbt::Tag::compound([
+                ("id", horizon_core::nbt::Tag::String("minecraft:cow".into())),
+                ("UUID", horizon_core::nbt::Tag::IntArray(old.to_vec())),
+            ]);
+            a.save.save_entities(vec![((0, 0), vec![tag])]).unwrap();
+            a.world_root = a.save.root.clone();
+            let file = playerdata::path(&a.world_root, uuid);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, b"as the last save left it").unwrap();
+
+            a.regions.abandoned = Some(Arc::new(AtomicBool::new(let_go)));
+            a.player_autosaves.abandoned = a.regions.abandoned.clone();
+
+            let mut guest = a.lan.as_mut().unwrap().hub.guests.take_for_save(0);
+            a.save_guest(&mut guest);
+            a.lan.as_mut().unwrap().hub.guests.insert(0, guest);
+            let kept = std::fs::read(&file).unwrap() == b"as the last save left it";
+            assert_eq!(kept, let_go, "the leaving player's file");
+
+            let cow = a.res.mob_types().get("minecraft:cow").unwrap().clone();
+            a.mobs.clear();
+            a.mobs
+                .push(Mob::new(940, cow.clone(), Vec3::new(4.5, 64.0, 4.5), 0.0));
+            a.persist.uuids.insert(940, new);
+            let chunk = Arc::clone(&a.world.chunks[&(0, 0)]);
+            a.unload_entities(&[chunk]);
+            a.save.flush().unwrap();
+            assert_eq!(
+                [saved_copies(a, old), saved_copies(a, new)],
+                if let_go { [1, 0] } else { [0, 1] },
+                "the unloaded chunk's entities"
+            );
+
+            a.mobs
+                .push(Mob::new(941, cow, Vec3::new(4.5, 64.0, 4.5), 0.0));
+            shift(a, FAR, &[941]);
+            a.hand_off_strays(None);
+            assert_eq!(a.regions.tasks.has_parcels(b.id), !let_go, "the entity");
+
+            a.teleport_player_task(
+                uuid,
+                Arrival {
+                    dim: a.dim,
+                    position: [FAR + 3.5, 64.0, 5.5],
+                    rotation: None,
+                    keep_motion: false,
+                },
+            );
+            assert_eq!(a.regions.tasks.has_transfers(b.id), !let_go, "the player");
+        });
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_region_hands_over_and_writes_what_it_holds_until_it_is_let_go() {
+    hands_over_and_writes(false);
+    hands_over_and_writes(true);
+}
+
 /// Regression for terminal vs non-shutdown saves: a live `save-all flush` (`drain = true`,
 /// `terminal_shutdown = false`) must NOT write a live limbo entity to an unheld chunk on disk or
 /// force-adopt round-gated held parcels, while a real `stop_region` shutdown MUST do both.
@@ -878,12 +1184,7 @@ fn save_all_flush_handles_parked_panic_and_save_failure_without_spinning() {
                 limit.set(Some(std::time::Duration::from_secs(10)));
             });
             {
-                let _scope = a
-                    .regions
-                    .resident
-                    .get(&a.dim)
-                    .unwrap()
-                    .games[0]
+                let _scope = a.regions.resident.get(&a.dim).unwrap().games[0]
                     .game
                     .as_deref()
                     .unwrap()
@@ -913,7 +1214,10 @@ fn save_all_flush_handles_parked_panic_and_save_failure_without_spinning() {
                 "panicking parked inbox task must report SaveWait::Gone"
             );
             assert!(
-                matches!(slot.cell.watch(), super::region_cell::Watch::Failed(_, Some(_))),
+                matches!(
+                    slot.cell.watch(),
+                    super::region_cell::Watch::Failed(_, Some(_))
+                ),
                 "panicking parked inbox task must mark cell failed and retain game for watchdog rescue"
             );
         });
@@ -938,22 +1242,24 @@ fn abandoned_region_cannot_overwrite_recovered_raids_or_dragon_fight() {
             let abandoned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             b.regions.abandoned = Some(std::sync::Arc::clone(&abandoned));
 
-            // 1. Raids: B holds stale raid #1 (center x=100), server recovers and writes newer
-            // state for raid #1 (center x=999). Abandoned B must not overwrite `raids.dat`.
+            // 1. Raids: B holds a stale raid (center x=100), server recovers and writes newer
+            // state for it (center x=999). Abandoned B must not overwrite `raids.dat`.
             let raids_path = a.raids_path(a.dim);
-            let stale_raid = horizon_client::raid::Raid::new([100, 64, 0], 2, 1);
             b.load_raids();
-            b.raiding.raids.map.insert(1, stale_raid);
-            b.raiding.raids.next_id = 1;
-            b.raiding.raids.dirty = true;
+            let (id, _) = b.raiding.raids.create_or_extend([100, 64, 0], 2, None, 1);
             b.post_raids_copy();
 
             abandoned.store(true, std::sync::atomic::Ordering::Release);
             a.recover_level_owned(born.id);
             a.load_raids();
+            assert_eq!(
+                a.raiding.raids.map.get(&id).map(|r| r.center),
+                Some([100, 64, 0]),
+                "the server takes the abandoned region's raid back"
+            );
             let mut newer_raid = horizon_client::raid::Raid::new([999, 64, 0], 2, 2);
             newer_raid.groups_spawned = 3;
-            a.raiding.raids.map.insert(1, newer_raid);
+            a.raiding.raids.map.insert(id, newer_raid);
             a.raiding.raids.dirty = true;
             assert!(a.write_shared_raids(&raids_path));
 
@@ -968,7 +1274,10 @@ fn abandoned_region_cannot_overwrite_recovered_raids_or_dragon_fight() {
                 .map(|d| horizon_client::raid::Raids::from_nbt(&d, 0))
                 .expect("raids.dat must exist");
             assert_eq!(
-                disk_raids.map.get(&1).map(|r| (r.center, r.groups_spawned)),
+                disk_raids
+                    .map
+                    .get(&id)
+                    .map(|r| (r.center, r.groups_spawned)),
                 Some(([999, 64, 0], 3)),
                 "abandoned region must not overwrite newer recovered raids.dat"
             );
@@ -1061,8 +1370,8 @@ fn fresh_xp_orb_persists_uuid_without_duplicating_across_terminal_limbo_saves() 
     });
 }
 
-/// Regression for #24805 follow-up (2C): a terminal limbo merge that hits a corrupt on-disk entity
-/// record must return an error, preserve the corrupt file on disk, still save healthy held chunks,
+/// Regression for #24805 follow-up (2C): a terminal limbo merge that hits an on-disk entity record of
+/// an unknown compression type must return an error, preserve the file on disk, still save healthy held chunks,
 /// and succeed once the chunk becomes readable again.
 #[test]
 #[ignore = "daily"]
@@ -1098,7 +1407,7 @@ fn terminal_limbo_merge_surfaces_read_failure_without_clobbering_disk() {
             ));
             b.persist.uuids.insert(962, uuid_limbo);
 
-            // Corrupt the entity region file for `(limbo_chunk, 0)` on disk.
+            // The record of `(limbo_chunk, 0)` on disk has a compression type nobody knows.
             let rx = limbo_chunk.div_euclid(32);
             let lx = limbo_chunk.rem_euclid(32) as usize;
             let entities_dir = b.save.root.join("entities");
@@ -1108,7 +1417,7 @@ fn terminal_limbo_merge_surfaces_read_failure_without_clobbering_disk() {
             corrupt[lx * 4..lx * 4 + 4].copy_from_slice(&((2u32 << 8) | 1u32).to_be_bytes());
             let s2 = 2 * 4096;
             corrupt[s2..s2 + 4].copy_from_slice(&16u32.to_be_bytes());
-            corrupt[s2 + 4] = 2;
+            corrupt[s2 + 4] = 127;
             corrupt[s2 + 5..s2 + 20].fill(0xFF);
             std::fs::write(&region_path, &corrupt).unwrap();
 
@@ -1169,6 +1478,12 @@ fn list_command_includes_worker_region_players_and_respects_cross_region_vanish(
             let mut b = a.region_topology().born.into_iter().next().unwrap().game;
             b.regions.worker = true;
 
+            // Make a the global command host. Otherwise it forwards /list to an absent server.
+            a.regions.worker = false;
+            a.regions.link = None;
+            // This fixture skips the ticks that publish the guests to other hubs.
+            a.lan.as_ref().unwrap().hub.publish_roster();
+            b.lan.as_ref().unwrap().hub.publish_roster();
             let list_ctx = a.ui.dispatcher.0.parse("list", &a.ui.registries).context;
 
             // Server console `/list` on `a`: `a` holds guest 12 locally, `b` holds guest 13 in a
@@ -1199,9 +1514,7 @@ fn list_command_includes_worker_region_players_and_respects_cross_region_vanish(
                 .hub
                 .update_guest(12, |g| g.permission = 0)
                 .unwrap();
-            let guest_count = a
-                .as_guest(12, |g| g.cmd_list(&list_ctx).unwrap())
-                .unwrap();
+            let guest_count = a.as_guest(12, |g| g.cmd_list(&list_ctx).unwrap()).unwrap();
             assert_eq!(
                 guest_count, 1,
                 "non-privileged guest /list must exclude cross-region vanished players"
@@ -1214,14 +1527,9 @@ fn list_command_includes_worker_region_players_and_respects_cross_region_vanish(
                 .unwrap();
             assert!(console_ran);
             assert!(
-                console_lines
-                    .iter()
-                    .any(|line| line.plain().contains("2")),
+                console_lines.iter().any(|line| line.plain().contains("2")),
                 "console /list during a guest turn must list both players, got: {:?}",
-                console_lines
-                    .iter()
-                    .map(|l| l.plain())
-                    .collect::<Vec<_>>()
+                console_lines.iter().map(|l| l.plain()).collect::<Vec<_>>()
             );
 
             // Far player 13 (in worker region `b`) must be classified as online by SERVER's
@@ -1241,6 +1549,100 @@ fn list_command_includes_worker_region_players_and_respects_cross_region_vanish(
                 missing_count, 0,
                 "missing acting guest must fail closed instead of leaking hidden players"
             );
+        });
+    });
+}
+
+/// An ender pearl player 12 threw, hanging in the air at `x` in `game`.
+fn hanging_pearl(game: &mut Game<'_>, x: f64) {
+    let (tag, _) = horizon_core::nbt::parse_snbt(&format!(
+        "{{id:\"minecraft:ender_pearl\",Pos:[{x}d,101.0d,5.5d],Motion:[0d,0d,0d],NoGravity:1b,\
+         UUID:[I;7,7,7,1],Owner:[I;0,0,0,12]}}"
+    ))
+    .unwrap();
+    game.load_throwable(tag, Some([7, 7, 7, 1]), None);
+}
+
+/// The chunk and remaining ticks of each `ENDER_PEARL` ticket `game` holds.
+fn pearl_tickets(game: &Game<'_>) -> Vec<((i32, i32), i64)> {
+    game.tickets
+        .ender_pearl_tickets()
+        .iter()
+        .map(|t| (t.chunk, t.ticks_left))
+        .collect()
+}
+
+/// A tick of `game` as far as its tickets and projectiles go.
+fn tick_pearls(game: &mut Game<'_>) {
+    game.update_chunk_tickets();
+    game.tickets.tick_portal(|_| true);
+    game.tick_projectiles_now().unwrap();
+}
+
+/// A region that splits: the pearl's ticket goes with the pearl, survives the server's settings the new
+/// region gets before its first tick, and stays behind neither in the region it left nor, from the server's
+/// own tickets, in the new one.
+#[test]
+#[ignore = "daily"]
+fn a_split_takes_an_ender_pearls_ticket_along_and_leaves_no_copy() {
+    crate::game::region_teleport_tests::on_server_stack(|| {
+        region_of_two_far_players(|a, spare, _shared, spares| {
+            let mut server = super::regions::tests::spare_game(a);
+            hanging_pearl(a, FAR + 5.5);
+            a.tickets.add_ender_pearl((300, 0));
+            // The first tick renews: 40, then nine ticks run down.
+            for _ in 0..10 {
+                tick_pearls(a);
+            }
+            assert_eq!(pearl_tickets(a), [((300, 0), 31)]);
+
+            spares.give(spare);
+            let mut b = a.region_topology().born.into_iter().next().unwrap().game;
+            server.tickets.add_ender_pearl((0, 0));
+            b.copy_tick_settings_from(&server);
+            assert_eq!(pearl_tickets(&b), [((300, 0), 31)]);
+
+            a.hand_off_strays(None);
+            assert_eq!(pearl_tickets(a), [], "a stale copy stayed behind");
+        });
+    });
+}
+
+/// A pearl that flies over a border into ground no player is near goes on ticking there and renews its
+/// ticket, and its sender keeps none.
+#[test]
+#[ignore = "daily"]
+fn an_ender_pearl_goes_on_ticking_past_a_region_border_with_nobody_near() {
+    crate::game::region_teleport_tests::on_server_stack(|| {
+        region_of_two_far_players(|a, spare, _shared, spares| {
+            spares.give(spare);
+            let mut b = a.region_topology().born.into_iter().next().unwrap().game;
+            a.lan.as_ref().unwrap().hub.publish_roster();
+            b.lan.as_mut().unwrap().hub.guests.remove(0);
+            b.update_chunk_tickets();
+            assert!(!b.tickets.levels().entity_ticking(300, 0));
+
+            hanging_pearl(a, FAR - 0.3);
+            a.creatures.projectiles.for_each_mut(|p| p.velocity.x = 0.5);
+            a.tickets.add_ender_pearl((299, 0));
+            tick_pearls(a);
+            a.hand_off_strays(None);
+            assert_eq!(a.creatures.projectiles.iter().count(), 0);
+            assert_eq!(pearl_tickets(a), [], "the sender kept a ticket");
+
+            b.run_region_tasks();
+            assert_eq!(pearl_tickets(&b), [((300, 0), 40)]);
+            b.creatures.projectiles.for_each_mut(|p| p.velocity.x = 0.0);
+            // Longer than one ticket lasts.
+            for tick in 0..60 {
+                tick_pearls(&mut b);
+                b.update_chunk_tickets();
+                assert!(
+                    b.tickets.levels().entity_ticking(300, 0),
+                    "the pearl froze after {tick} ticks"
+                );
+            }
+            assert_eq!(b.creatures.projectiles.iter().count(), 1);
         });
     });
 }

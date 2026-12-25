@@ -102,10 +102,7 @@ def diff_tick(a, b, strict):
     matched_a = set()
     pairs = []
     leftover_b = []
-    # Exact uuid+type matches first, one-to-one: a uuid match already taken is not reused, and a
-    # present but unmatched uuid is left unmatched rather than paired by position. Position
-    # fallback runs only on what is left, so a uuid-less entity listed before its uuid twin on
-    # the other side cannot steal that twin's only match.
+    # Reserve exact uuid+type matches first, one-to-one, before any position fallback.
     for entity in b_entities:
         if not entity.get('uuid'):
             continue
@@ -115,17 +112,35 @@ def diff_tick(a, b, strict):
             pairs.append((candidate, entity))
         else:
             leftover_b.append(entity)
-    for entity in b_entities:
-        if entity.get('uuid'):
+    leftover_b.extend(entity for entity in b_entities if not entity.get('uuid'))
+    # A missing UUID on either side permits a type+position match. Pair known UUIDs
+    # with anonymous entities in both directions before matching two anonymous
+    # entities, which would otherwise steal the only eligible match for a known UUID.
+    # Within each pass, retain input order and never pair two different known UUIDs.
+    # Partition unmatched candidates once, avoiding a scan of all known UUIDs
+    # for every unmatched known UUID when neither dump contains anonymous entities.
+    a_by_known = {False: [], True: []}
+    for entity in a_entities:
+        if id(entity) not in matched_a:
+            a_by_known[bool(entity.get('uuid'))].append(entity)
+    for a_known, b_known in ((False, True), (True, False), (False, False)):
+        candidates = a_by_known[a_known]
+        if not candidates:
             continue
-        match = next((e for e in a_entities
-                      if id(e) not in matched_a and e.get('type') == entity.get('type')
-                      and e.get('pos') == entity.get('pos')), None)
-        if match is None:
-            leftover_b.append(entity)
-        else:
-            matched_a.add(id(match))
-            pairs.append((match, entity))
+        remaining = []
+        for entity in leftover_b:
+            if bool(entity.get('uuid')) != b_known:
+                remaining.append(entity)
+                continue
+            match = next((e for e in candidates
+                          if id(e) not in matched_a
+                          and e.get('type') == entity.get('type') and e.get('pos') == entity.get('pos')), None)
+            if match is None:
+                remaining.append(entity)
+            else:
+                matched_a.add(id(match))
+                pairs.append((match, entity))
+        leftover_b = remaining
     for left, right in pairs:
         label = f"{left['type']}/{left.get('uuid') or right.get('uuid') or '?'}"
         for field in sorted(set(left) | set(right)):
@@ -216,15 +231,17 @@ def run_diff(path_a, path_b, dimensions, strict, base_a=0, base_b=0, window=None
     capture (exit 2), not a difference. The standalone `diff` passes no window and compares
     every supplied row."""
     a_lines, b_lines = load_dump(path_a, base_a), load_dump(path_b, base_b)
+    a_dimensions = {dim for dim, _ in a_lines}
+    b_dimensions = {dim for dim, _ in b_lines}
+    captured = a_dimensions | b_dimensions
     if not dimensions:
         # the documented overworld default, independently of either side's contents: an
         # overworld captured only in B must still be compared (and reported missing in A)
-        dimensions = ['minecraft:overworld'] if \
-            any(d == 'minecraft:overworld' for d, _ in a_lines) or \
-            any(d == 'minecraft:overworld' for d, _ in b_lines) else \
-            sorted({d for d, _ in a_lines} & {d for d, _ in b_lines})
-    if not any(d in dimensions for d, _ in a_lines) and not any(d in dimensions for d, _ in b_lines):
-        print(f'no captured ticks for dimensions {", ".join(dimensions) or "(none)"} in either dump '
+        dimensions = (['minecraft:overworld'] if 'minecraft:overworld' in captured
+                      else sorted(a_dimensions & b_dimensions))
+    missing_dimensions = [dim for dim in dimensions if dim not in captured]
+    if not dimensions or missing_dimensions:
+        print(f'no captured ticks for dimensions {", ".join(missing_dimensions) or "(none)"} in either dump '
               f'({path_a}: {len(a_lines)} lines, {path_b}: {len(b_lines)} lines)', file=sys.stderr)
         return 2
     if window is not None:

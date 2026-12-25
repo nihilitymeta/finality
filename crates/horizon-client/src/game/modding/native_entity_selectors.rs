@@ -272,6 +272,7 @@ mod tests {
                     });
                     let self_selector = Selector {
                         kind: 's',
+                        include_entities: true,
                         limit: 1,
                         ..Default::default()
                     };

@@ -85,6 +85,23 @@ pub(crate) struct NativeSidebar {
     pub(crate) lines: Vec<(Text, Option<Text>)>,
 }
 
+/// One sidebar a mod sent: the connection it is for (None: a player with no record), and its
+/// number among the server's, higher for a later one.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SidebarSend {
+    pub(crate) conn: Option<u32>,
+    pub(crate) number: u64,
+}
+
+/// What becomes of a [`SidebarSend`] in this game.
+enum SidebarWay {
+    Here,
+    /// Another game of the server holds the player: it goes there.
+    Follow,
+    /// A later one was shown, or the player has come back on another connection.
+    Stale,
+}
+
 /// The objective a mod's sidebar is sent as: the player's client only; the
 /// server's scoreboard never holds it. The space keeps it apart from every
 /// objective of the world: commands take only `[A-Za-z0-9_.+-]` in a name.
@@ -498,7 +515,8 @@ impl Game<'_> {
         true
     }
 
-    /// Drop the fake players belonging to a level as it closes.
+    /// Drop the fake players belonging to a level as it closes, and move any virtual operator
+    /// parked in that level back to the overworld so its dimension stays valid.
     pub(super) fn remove_level_fake_players(&mut self, dimension: &str) {
         self.with_lan_lifted(|game, host| {
             let mut i = 0;
@@ -507,6 +525,14 @@ impl Game<'_> {
                 if g.is_fake() && g.dimension == dimension {
                     let guest = host.hub.guests.remove(i);
                     game.cleanup_fake_player(host, &guest);
+                } else if g.is_virtual_operator()
+                    && g.dimension == dimension
+                    && dimension != "minecraft:overworld"
+                {
+                    host.hub
+                        .guests
+                        .update(i, |g| g.dimension = "minecraft:overworld".into());
+                    i += 1;
                 } else {
                     i += 1;
                 }
@@ -538,6 +564,19 @@ impl Game<'_> {
             ));
         }
         let Some((_, id)) = self.player_lookup(uuid) else {
+            // Spawn-location listeners can hide the newcomer before the first roster packet.
+            // Keep them out of online enumeration and normal player-state lookups until placed.
+            if let Some(host) = &self.lan
+                && let Some(conn) = host.placing
+                && let Some(guest) = host.hub.guest(conn)
+                && guest.uuid == uuid
+                && guest.participates_online()
+            {
+                return Some(mod_api::__private::game::player_ref(
+                    mod_api::EntityRef::new(epoch, guest.entity_id as u32),
+                    uuid,
+                ));
+            }
             // A player another region holds (native_far_players.rs).
             return self.far_player_ref(&self.far_player(uuid)?);
         };
@@ -545,6 +584,14 @@ impl Game<'_> {
             mod_api::EntityRef::new(epoch, id),
             uuid,
         ))
+    }
+
+    /// The player `uuid` with the entity id `id`, both as the caller knows them: for a hook told
+    /// of a player [`Self::player`] doesn't find, such as a fake one or another player on a
+    /// client. None with no world open.
+    pub(in crate::game) fn player_handle_of(&self, uuid: u128, id: u32) -> Option<PlayerRef> {
+        let entity = mod_api::EntityRef::new(self.native_lifecycle.epoch()?, id);
+        Some(mod_api::__private::game::player_ref(entity, uuid))
     }
 
     /// The chunks players started and stopped watching that the hub
@@ -631,12 +678,20 @@ impl Game<'_> {
         // prefer an online guest to the integrated host; never find a fake by UUID.
         if (self.lan_acting_uuid != Some(uuid) || self.lan_acting_fake)
             && let Some(guest) = self.lan.as_ref().and_then(|host| {
-                host.hub.guests.simulation_iter().find(|guest| {
-                    guest.placed
-                        && guest.participates_online()
-                        && guest.uuid == uuid
-                        && !self.lan_guest_swaps.contains(&guest.conn)
-                })
+                host.hub
+                    .guests
+                    .simulation_iter()
+                    .find(|guest| {
+                        guest.placed
+                            && guest.participates_online()
+                            && guest.uuid == uuid
+                            && !self.lan_guest_swaps.contains(&guest.conn)
+                    })
+                    .or_else(|| {
+                        host.hub.virtual_operator().filter(|guest| {
+                            guest.uuid == uuid && !self.lan_guest_swaps.contains(&guest.conn)
+                        })
+                    })
             })
         {
             return Some((PlayerRead::Guest(guest), guest.entity_id as u32));
@@ -730,7 +785,10 @@ impl Game<'_> {
         let guests = &self.lan.as_ref()?.hub.guests;
         let guest = guests
             .get(guests.identity_index(player.fields().uuid, player.fields().entity.id())?)?;
-        if !guest.placed || !guest.is_fake() || self.lan_guest_swaps.contains(&guest.conn) {
+        if !guest.placed
+            || !(guest.is_fake() || guest.is_virtual_operator())
+            || self.lan_guest_swaps.contains(&guest.conn)
+        {
             return None;
         }
         Some(PlayerRead::Guest(guest))
@@ -907,7 +965,17 @@ impl Game<'_> {
     /// `HumanEntity#getFoodLevel/getSaturation/getExhaustion`. None until the
     /// guest's body exists, as well as for stale or unavailable players.
     pub(super) fn player_food(&self, player: PlayerRef) -> Option<PlayerFood> {
-        self.player_read_both(player)?.food()
+        let mut food = self.player_read_both(player)?.food()?;
+        // A client is not sent exhaustion in SetHealth. Report the channel value
+        // when it has arrived; otherwise the documented 0.
+        if !self.is_logical_server() {
+            food.exhaustion = self
+                .remote
+                .as_ref()
+                .and_then(|remote| remote.exhaustion)
+                .unwrap_or(0.0);
+        }
+        Some(food)
     }
 
     /// `Player.getAbilities`; Paper `Player#getAllowFlight/isFlying/getFlySpeed/getWalkSpeed`.
@@ -926,7 +994,8 @@ impl Game<'_> {
         };
         // Construct from the online records, not the live-body resolver: outer
         // players remain connected while their bodies are displaced by a turn.
-        host.hub
+        let mut players: Vec<PlayerRef> = host
+            .hub
             .online_players()
             .map(|g| {
                 mod_api::__private::game::player_ref(
@@ -934,14 +1003,15 @@ impl Game<'_> {
                     g.uuid,
                 )
             })
-            // The players other regions hold, and with regions on the server's own when this is a region.
-            .chain(host.hub.far_players().into_iter().map(|player| {
-                mod_api::__private::game::player_ref(
-                    mod_api::EntityRef::new(epoch, player.entity_id),
-                    player.uuid,
-                )
-            }))
-            .collect()
+            .collect();
+        // The players other regions hold, and with regions on the server's own when this is a region.
+        host.hub.for_each_far_player_id(|entity_id, uuid| {
+            players.push(mod_api::__private::game::player_ref(
+                mod_api::EntityRef::new(epoch, entity_id),
+                uuid,
+            ));
+        });
+        players
     }
 
     /// Find a connected player by their account name, case-insensitively.
@@ -970,13 +1040,26 @@ impl Game<'_> {
             .find(|g| g.uuid == player.uuid() && g.entity_id as u32 == player.entity().id())
     }
 
+    /// The active virtual operator's record when `player` names it.
+    pub(super) fn virtual_operator_record(&self, player: PlayerRef) -> Option<&Guest> {
+        (self.native_lifecycle.epoch()? == player.entity().epoch()).then_some(())?;
+        self.lan
+            .as_ref()?
+            .hub
+            .virtual_operator()
+            .filter(|g| g.uuid == player.uuid() && g.entity_id as u32 == player.entity().id())
+    }
+
     /// The stable name of a connected or acting player. None for a stale or
     /// unavailable player; displaced online players retain their identity.
     pub(super) fn player_name(&self, player: PlayerRef) -> Option<String> {
         if self.native_acting_player() == Some(player) {
             return self.lan_acting_name.clone();
         }
-        match self.online_player_record(player) {
+        match self
+            .online_player_record(player)
+            .or_else(|| self.virtual_operator_record(player))
+        {
             Some(guest) => Some(guest.name.clone()),
             None => Some(self.far_of(player)?.name),
         }
@@ -1002,7 +1085,10 @@ impl Game<'_> {
             };
             return Some(dim);
         }
-        if let Some(guest) = self.online_player_record(player) {
+        if let Some(guest) = self
+            .online_player_record(player)
+            .or_else(|| self.virtual_operator_record(player))
+        {
             return Some(Dim::from_name(guest.dimension).key());
         }
         if let Some(far) = self.far_of(player) {
@@ -1082,6 +1168,7 @@ impl Game<'_> {
     pub(super) fn message_player_uuid(&self, player: PlayerRef) -> Option<u128> {
         (self.native_acting_player() == Some(player)
             || self.online_player_record(player).is_some()
+            || self.virtual_operator_record(player).is_some()
             || self.far_of(player).is_some())
         .then_some(player.uuid())
     }
@@ -1167,7 +1254,7 @@ impl Game<'_> {
         let Some(host) = &self.lan else {
             return false;
         };
-        let Some(g) = host.hub.online_players().find(|g| g.uuid == uuid) else {
+        let Some(g) = host.hub.packet_recipient(uuid) else {
             if self.away_server_players().any(|p| p.uuid == uuid) {
                 for packet in packets {
                     self.queue_for_away(uuid, packet, false);
@@ -1185,6 +1272,41 @@ impl Game<'_> {
         host.hub.send_list_to(g.conn, packets);
         true
     }
+    /// Where a mod's sidebar goes that was sent as `send`; `shown` is the number of the last one
+    /// of its kind on a record. A player who left this game, also in the tick it was sent in, is
+    /// followed with the whole sidebar, not its packets: what their client shows is noted on their
+    /// record, and a vanilla client told twice of a new objective ends its connection.
+    fn sidebar_way(&self, uuid: u128, send: SidebarSend, shown: fn(&Guest) -> u64) -> SidebarWay {
+        let held = self
+            .lan
+            .as_ref()
+            .and_then(|host| host.hub.guests.iter().find(|g| g.uuid == uuid));
+        let theirs = |conn: u32| send.conn.is_none_or(|c| c == conn);
+        match held {
+            Some(g) if theirs(g.conn) && shown(g) < send.number => SidebarWay::Here,
+            Some(_) => SidebarWay::Stale,
+            None => match self.far_player(uuid) {
+                Some(far) if theirs(far.conn) => SidebarWay::Follow,
+                Some(_) => SidebarWay::Stale,
+                None => SidebarWay::Here,
+            },
+        }
+    }
+
+    /// The next number of the server's sidebars, for the connection that player has now.
+    pub(super) fn sidebar_send(&self, uuid: u128) -> SidebarSend {
+        let conn = self
+            .lan
+            .as_ref()
+            .and_then(|host| host.hub.guests.iter().find(|g| g.uuid == uuid))
+            .map(|g| g.conn)
+            .or_else(|| self.far_player(uuid).map(|far| far.conn));
+        SidebarSend {
+            conn,
+            number: self.regions.tasks.next_sidebar(),
+        }
+    }
+
     /// Shows `sidebar` on that player's screen, in place of the one shown
     /// before, or takes it away (None). Only their client holds it: the
     /// server's scoreboard, its `/scoreboard` and the other players don't
@@ -1196,6 +1318,28 @@ impl Game<'_> {
     /// player is on now) back to the objectives the world shows there, and
     /// sends nothing when no personal sidebar is on. False when they aren't on.
     pub(super) fn native_sidebar(&mut self, uuid: u128, sidebar: Option<&NativeSidebar>) -> bool {
+        let send = self.sidebar_send(uuid);
+        self.native_sidebar_as(uuid, sidebar, send)
+    }
+
+    /// [`Self::native_sidebar`], sent as `send`. False also when a later one or another connection
+    /// has taken its place.
+    pub(super) fn native_sidebar_as(
+        &mut self,
+        uuid: u128,
+        sidebar: Option<&NativeSidebar>,
+        send: SidebarSend,
+    ) -> bool {
+        match self.sidebar_way(uuid, send, |g| g.personal_sidebar_number) {
+            SidebarWay::Here => {}
+            SidebarWay::Stale => return false,
+            SidebarWay::Follow => {
+                let sidebar = sidebar.cloned();
+                return self.forward_to_far_player(uuid, move |game| {
+                    game.native_sidebar_as(uuid, sidebar.as_ref(), send);
+                });
+            }
+        }
         self.load_scoreboard();
         // The slot of the player's team colour (DisplaySlot ids: list 0, sidebar 1, below name 2, then
         // the team colours in the order of the chat colours).
@@ -1222,7 +1366,8 @@ impl Game<'_> {
                     .position(|c| c.1 == color)?;
                 Some(3 + index as i32)
             });
-        let was_set = found.as_ref().is_some_and(|(_, _, set, _)| *set);
+        // A player whose record isn't here: a vanilla client ignores the removal of what it hasn't.
+        let was_set = found.as_ref().is_none_or(|(_, _, set, _)| *set);
         let one_shot_claims_slot = found.as_ref().is_some_and(|(.., claims_slot)| *claims_slot);
         let slots: Vec<i32> = std::iter::once(1).chain(team_slot).collect();
         let mut packets = Self::sidebar_packets(SIDEBAR_OBJECTIVE, sidebar, was_set, &slots);
@@ -1257,7 +1402,10 @@ impl Game<'_> {
         if sent && let Some((conn, ..)) = found {
             let set = sidebar.is_some();
             if let Some(host) = self.lan.as_mut() {
-                host.hub.update_guest(conn, |g| g.personal_sidebar = set);
+                host.hub.update_guest(conn, |g| {
+                    g.personal_sidebar = set;
+                    g.personal_sidebar_number = send.number;
+                });
             }
         }
         sent
@@ -1275,6 +1423,27 @@ impl Game<'_> {
         uuid: u128,
         sidebar: Option<&NativeSidebar>,
     ) -> bool {
+        let send = self.sidebar_send(uuid);
+        self.native_send_sidebar_as(uuid, sidebar, send)
+    }
+
+    /// [`Self::native_send_sidebar`], sent as `send`, as [`Self::native_sidebar_as`] does.
+    pub(super) fn native_send_sidebar_as(
+        &mut self,
+        uuid: u128,
+        sidebar: Option<&NativeSidebar>,
+        send: SidebarSend,
+    ) -> bool {
+        match self.sidebar_way(uuid, send, |g| g.sent_sidebar_number) {
+            SidebarWay::Here => {}
+            SidebarWay::Stale => return false,
+            SidebarWay::Follow => {
+                let sidebar = sidebar.cloned();
+                return self.forward_to_far_player(uuid, move |game| {
+                    game.native_send_sidebar_as(uuid, sidebar.as_ref(), send);
+                });
+            }
+        }
         self.load_scoreboard();
         let found = self
             .lan
@@ -1288,7 +1457,8 @@ impl Game<'_> {
                     g.sent_sidebar_claims_slot,
                 )
             });
-        let (_, managed, existed, claims_slot) = found.unwrap_or_default();
+        // As above: with no record here, removed first.
+        let (_, managed, existed, claims_slot) = found.unwrap_or((0, false, true, false));
         let slots: &[i32] = if managed { &[] } else { &[1] };
         let mut packets = Self::sidebar_packets(SENT_SIDEBAR_OBJECTIVE, sidebar, existed, slots);
         if sidebar.is_none()
@@ -1310,6 +1480,7 @@ impl Game<'_> {
             if let Some(host) = self.lan.as_mut() {
                 host.hub.update_guest(conn, |g| {
                     g.sent_sidebar_exists = set;
+                    g.sent_sidebar_number = send.number;
                     g.sent_sidebar_claims_slot = set;
                 });
             }
@@ -1753,6 +1924,18 @@ impl Game<'_> {
     /// keeps world data in level attachments.
     pub(super) fn world_dir(&self) -> Option<PathBuf> {
         (!self.world_root.as_os_str().is_empty()).then(|| self.world_root.clone())
+    }
+
+    /// The `dimensions` of the open world's settings, as `resolve_world_gen_snapshot` read them
+    /// when it opened: a mod's own fields included. None on a client.
+    pub(super) fn world_gen_dimensions(&self) -> Option<mod_api::Compound> {
+        if !self.is_logical_server() {
+            return None;
+        }
+        match self.level.world_gen_settings.as_ref()?.get("dimensions")? {
+            horizon_core::nbt::Tag::Compound(dimensions) => Some(dimensions.clone()),
+            _ => None,
+        }
     }
 }
 
@@ -2534,7 +2717,10 @@ impl Game<'_> {
         let Some(host) = &self.lan else {
             return false;
         };
-        if host.hub.provenance_on() && line.split_whitespace().next() == Some("antidupe") {
+        let root = line.split_whitespace().next();
+        if (host.hub.provenance_on() && root == Some("antidupe"))
+            || (host.hub.anticheat_command_level().is_some() && root == Some("anticheat"))
+        {
             return false;
         }
         if self
@@ -2582,6 +2768,11 @@ impl Game<'_> {
         if self.lan.is_none()
             || self.native_commands.level(line).is_none()
             || (self.provenance_on() && line.split_whitespace().next() == Some("antidupe"))
+            || (self
+                .lan
+                .as_ref()
+                .is_some_and(|h| h.hub.anticheat_command_level().is_some())
+                && line.split_whitespace().next() == Some("anticheat"))
         {
             return false;
         }
@@ -3177,13 +3368,7 @@ mod tests {
     }
 
     fn stack(item: &str, count: u32) -> Option<ItemStack> {
-        Some(ItemStack {
-            stack_id: horizon_core::provenance::StackId::NONE,
-            item: item.into(),
-            count,
-            damage: 0,
-            extra: None,
-        })
+        Some(ItemStack::new(item, count))
     }
 
     #[test]
@@ -6171,7 +6356,6 @@ pub(super) mod fake_action_tests {
     #[test]
     #[ignore = "daily"]
     fn a_viewer_keeps_the_vehicle_menu_a_fake_player_used() {
-        use super::super::minecarts::{CART_KEY_Y, CartKind, Minecart};
         use horizon_client::containers::BlockEntity;
         use horizon_client::lan::menu::Slots;
         super::super::native_entity_refs::tests::with_game(|game| {
@@ -8122,7 +8306,10 @@ mod network_settings_tests {
         let loop_ctx = Arc::new(
             LoadContext::new(
                 DataLoadOrigin::ServerDataLoad,
-                Arc::new(LoadInputs::new(Default::default(), std::path::PathBuf::new())),
+                Arc::new(LoadInputs::new(
+                    Default::default(),
+                    std::path::PathBuf::new(),
+                )),
                 [],
             )
             .loop_context(LoopSide::Server, []),
@@ -8215,13 +8402,8 @@ mod network_settings_tests {
 
         // Unbounded `@a` (parsed through the real selector parser, which populates
         // `types: [("minecraft:player", false)]`) includes Bob while skipping local Alice (UUID 11).
-        let at_a = match_far_players_for_selector(
-            &region_a,
-            epoch,
-            &parse_selector("@a"),
-            true,
-            &[11],
-        );
+        let at_a =
+            match_far_players_for_selector(&region_a, epoch, &parse_selector("@a"), true, &[11]);
         assert_eq!(at_a.len(), 1);
         assert_eq!(at_a[0].uuid(), 22);
 

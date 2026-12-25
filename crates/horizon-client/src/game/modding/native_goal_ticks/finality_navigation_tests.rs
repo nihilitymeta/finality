@@ -5,7 +5,7 @@ use mod_api::{Goal, GoalContext, GoalFlags};
 use std::sync::{Arc, Mutex};
 
 #[test]
-#[ignore = "requires prepared 26.3 data"]
+#[ignore = "requires prepared vanilla data"]
 fn finality_cover_visibility_distinguishes_open_wall_gate_glass_and_unknown() {
     with_game(|game| {
         let stone = game
@@ -37,6 +37,7 @@ fn finality_cover_visibility_distinguishes_open_wall_gate_glass_and_unknown() {
         {
             let world = game.mob_world_base(&[]);
             let cx = GoalCx {
+                blows: None,
                 m: &mut cow,
                 w: &world,
                 host: game,
@@ -58,6 +59,7 @@ fn finality_cover_visibility_distinguishes_open_wall_gate_glass_and_unknown() {
         {
             let world = game.mob_world_base(&[]);
             let cx = GoalCx {
+                blows: None,
                 m: &mut cow,
                 w: &world,
                 host: game,
@@ -75,6 +77,7 @@ fn finality_cover_visibility_distinguishes_open_wall_gate_glass_and_unknown() {
         {
             let world = game.mob_world_base(&[]);
             let cx = GoalCx {
+                blows: None,
                 m: &mut cow,
                 w: &world,
                 host: game,
@@ -94,6 +97,7 @@ fn finality_cover_visibility_distinguishes_open_wall_gate_glass_and_unknown() {
         {
             let world = game.mob_world_base(&[]);
             let cx = GoalCx {
+                blows: None,
                 m: &mut cow,
                 w: &world,
                 host: game,
@@ -108,6 +112,7 @@ fn finality_cover_visibility_distinguishes_open_wall_gate_glass_and_unknown() {
         {
             let world = game.mob_world_base(&[]);
             let cx = GoalCx {
+                blows: None,
                 m: &mut cow,
                 w: &world,
                 host: game,
@@ -125,7 +130,7 @@ fn finality_cover_visibility_distinguishes_open_wall_gate_glass_and_unknown() {
 }
 
 #[test]
-#[ignore = "requires prepared 26.3 data"]
+#[ignore = "requires prepared vanilla data"]
 fn finality_luau_goal_escapes_to_reachable_cover() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("scripts")).unwrap();
@@ -195,6 +200,7 @@ fn finality_luau_goal_escapes_to_reachable_cover() {
         let mut world = game.mob_world_base(&[]);
         world.goal_host = Some(game);
         let mut backend = GoalCx {
+            blows: None,
             m: &mut cow,
             w: &world,
             host: game,
@@ -208,7 +214,7 @@ fn finality_luau_goal_escapes_to_reachable_cover() {
 }
 
 #[test]
-#[ignore = "requires prepared 26.3 data"]
+#[ignore = "requires prepared vanilla data"]
 fn finality_hears_server_step() {
     if crate::game::native_entity_refs::tests::run_fresh_cases(
         "game::native_goal_ticks::finality_navigation_tests::finality_hears_server_step",
@@ -261,6 +267,7 @@ fn finality_hears_server_step() {
             let mut world = game.mob_world_base(&[]);
             world.goal_host = Some(game);
             let mut backend = GoalCx {
+                blows: None,
                 m: &mut cow,
                 w: &world,
                 host: game,
@@ -271,7 +278,7 @@ fn finality_hears_server_step() {
 }
 
 #[test]
-#[ignore = "requires prepared 26.3 data"]
+#[ignore = "requires prepared vanilla data"]
 fn finality_luau_goal_chooses_a_reachable_destination() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("scripts")).unwrap();
@@ -360,6 +367,7 @@ fn finality_luau_goal_chooses_a_reachable_destination() {
         let mut world = game.mob_world_base(&[]);
         world.goal_host = Some(game);
         let mut backend = GoalCx {
+            blows: None,
             m: &mut cow,
             w: &world,
             host: game,

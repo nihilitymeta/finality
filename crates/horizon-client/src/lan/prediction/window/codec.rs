@@ -4,6 +4,7 @@
 //! The body is written by destructuring it whole: a field added to `PlayerMotion`, `Replay` or
 //! `Record` stops the build here until it is written or skipped on purpose.
 
+use super::super::launch::stock_strength;
 use super::super::record::{Change, ClientTick, Record, Restart, Worn};
 use super::super::{Over, Played, Replay};
 use crate::effects::StatusFlags;
@@ -80,11 +81,36 @@ impl W {
 pub struct R<'a> {
     bytes: &'a [u8],
     at: usize,
+    /// Whether a status carries its active effects (format 9 on).
+    effects: bool,
+    /// Whether a launch carries its strength as `f64` (format 10 on); earlier formats carry a
+    /// stock Riptide level as `u8`.
+    launch_strength: bool,
 }
 
 impl<'a> R<'a> {
     pub fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, at: 0 }
+        Self {
+            bytes,
+            at: 0,
+            effects: true,
+            launch_strength: true,
+        }
+    }
+    /// A reader of a format 7 or 8 window, whose statuses carry no effects, when `legacy`.
+    pub fn of(bytes: &'a [u8], legacy: bool) -> Self {
+        Self {
+            effects: !legacy,
+            ..Self::new(bytes)
+        }
+    }
+    /// Reads launches from a format 7..9 window, whose launches carry a stock Riptide level.
+    pub fn with_legacy_launch(mut self, legacy_launch: bool) -> Self {
+        self.launch_strength = !legacy_launch;
+        self
+    }
+    pub fn launch_strength(&self) -> bool {
+        self.launch_strength
     }
     pub fn done(&self) -> bool {
         self.at == self.bytes.len()
@@ -247,9 +273,11 @@ pub fn put_status(w: &mut W, status: &StatusFlags) {
         dolphins_grace,
         weaving,
         infested,
+        freezing,
         water_breathing,
         breath_of_the_nautilus,
         protection,
+        active_effects,
     } = status;
     for v in [jump_boost, levitation, resistance] {
         w.opt(*v, W::i32);
@@ -260,6 +288,7 @@ pub fn put_status(w: &mut W, status: &StatusFlags) {
         dolphins_grace,
         weaving,
         infested,
+        freezing,
         water_breathing,
         breath_of_the_nautilus,
     ] {
@@ -270,13 +299,22 @@ pub fn put_status(w: &mut W, status: &StatusFlags) {
         w.str(name);
         w.f32(*v);
     }
+    w.len(active_effects.len());
+    for e in active_effects {
+        w.opt(e.registry_index.map(|i| i as u32), W::u32);
+        w.i32(e.duration);
+        w.i32(e.amplifier);
+        w.bool(e.ambient);
+        w.bool(e.visible);
+        w.bool(e.show_icon);
+    }
 }
 
 pub fn get_status(r: &mut R) -> Result<StatusFlags> {
     let jump_boost = r.opt(R::i32)?;
     let levitation = r.opt(R::i32)?;
     let resistance = r.opt(R::i32)?;
-    let mut flags = [false; 7];
+    let mut flags = [false; 8];
     for f in &mut flags {
         *f = r.bool()?;
     }
@@ -286,12 +324,32 @@ pub fn get_status(r: &mut R) -> Result<StatusFlags> {
         dolphins_grace,
         weaving,
         infested,
+        freezing,
         water_breathing,
         breath_of_the_nautilus,
     ] = flags;
     let mut protection = Vec::new();
     for _ in 0..r.count()? {
         protection.push((r.str()?, r.f32()?));
+    }
+    let mut active_effects = Vec::new();
+    let effects = if r.effects { r.count()? } else { 0 };
+    for _ in 0..effects {
+        let registry_index = r.opt(R::u32)?;
+        let duration = r.i32()?;
+        let amplifier = r.i32()?;
+        let ambient = r.bool()?;
+        let visible = r.bool()?;
+        let show_icon = r.bool()?;
+        if let Some(def) =
+            registry_index.and_then(|i| horizon_client_core::potions::effect_by_index(i as usize))
+        {
+            let mut effect = crate::effects::EffectInstance::from_def(def, duration, amplifier);
+            effect.ambient = ambient;
+            effect.visible = visible;
+            effect.show_icon = show_icon;
+            active_effects.push(effect);
+        }
     }
     Ok(StatusFlags {
         jump_boost,
@@ -302,9 +360,11 @@ pub fn get_status(r: &mut R) -> Result<StatusFlags> {
         dolphins_grace,
         weaving,
         infested,
+        freezing,
         water_breathing,
         breath_of_the_nautilus,
         protection,
+        active_effects,
     })
 }
 
@@ -345,7 +405,7 @@ pub fn put_body(w: &mut W, body: &PlayerMotion) {
         fire_ticks,
         silent: _,
         glowing: _,
-        no_gravity: _,
+        no_gravity,
         air,
         respiration,
         position,
@@ -400,6 +460,7 @@ pub fn put_body(w: &mut W, body: &PlayerMotion) {
         speed,
         item_use_speed,
         item_use_slows_sprint,
+        slippery: _,
         nudge,
         last_climbable,
         on_climbable,
@@ -412,6 +473,7 @@ pub fn put_body(w: &mut W, body: &PlayerMotion) {
         teleported_delta,
         events: _,
         shoulder_removal_pending: _,
+        wake_pending: _,
         attributes,
         impulse,
         spawn_extra_particles_on_fall,
@@ -440,6 +502,8 @@ pub fn put_body(w: &mut W, body: &PlayerMotion) {
         collision_exclusions,
         collision_reads: _,
         inside_quiet: _,
+        // Taken before a tick ends.
+        lids: _,
     } = body;
     for v in [
         *swimming,
@@ -471,6 +535,7 @@ pub fn put_body(w: &mut W, body: &PlayerMotion) {
         *was_in_powder_snow,
         *leather_boots,
         *freeze_immune,
+        *no_gravity,
         *burn_from_stepping_immune,
         *server_copy,
         *replaying,
@@ -604,7 +669,7 @@ pub fn put_body(w: &mut W, body: &PlayerMotion) {
 
 /// [`put_body`] read onto `body` (a new one, for what wasn't written).
 pub fn get_body(r: &mut R, body: &mut PlayerMotion) -> Result<()> {
-    let mut bools = [false; 35];
+    let mut bools = [false; 36];
     for b in &mut bools {
         *b = r.bool()?;
     }
@@ -638,6 +703,7 @@ pub fn get_body(r: &mut R, body: &mut PlayerMotion) -> Result<()> {
         body.was_in_powder_snow,
         body.leather_boots,
         body.freeze_immune,
+        body.no_gravity,
         body.burn_from_stepping_immune,
         body.server_copy,
         body.replaying,
@@ -845,8 +911,8 @@ pub fn put_tick(w: &mut W, t: &ClientTick) {
     w.opt(position, W::three);
     w.opt(flags, W::u8);
     w.opt(seen, W::u64);
-    w.opt(launch, |w, (level, lift)| {
-        w.u8(level);
+    w.opt(launch, |w, (strength, lift)| {
+        w.f64(strength);
         w.bool(lift);
     });
     w.opt(used, W::bool);
@@ -865,7 +931,14 @@ pub fn get_tick(r: &mut R) -> Result<ClientTick> {
         position: r.opt(R::three)?,
         flags: r.opt(R::u8)?,
         seen: r.opt(R::u64)?,
-        launch: r.opt(|r| Ok((r.u8()?, r.bool()?)))?,
+        launch: r.opt(|r| {
+            let strength = if r.launch_strength {
+                r.f64()?
+            } else {
+                stock_strength(r.u8()?)
+            };
+            Ok((strength, r.bool()?))
+        })?,
         used: r.opt(R::bool)?,
         slowed: r.opt(|r| Ok((r.f32()?, r.bool()?)))?,
     })
@@ -918,6 +991,9 @@ pub fn put_record(w: &mut W, record: &Record) {
         near_dropped,
         log: _,
         lag,
+        // A window keeps no lids and no geysers.
+        lids: _,
+        geysers: _,
     } = record;
     put_tick(w, current);
     w.len(ticks.len());
@@ -1008,6 +1084,8 @@ pub fn get_record(r: &mut R, template: &Attributes) -> Result<Record> {
         near_dropped,
         log: None,
         lag,
+        lids: None,
+        geysers: Vec::new(),
     })
 }
 
@@ -1117,6 +1195,8 @@ pub fn put_replay(w: &mut W, replay: &Replay) {
         air_hover_ticks,
         lag_credit,
         lag_drift,
+        paid: _,
+        shoved: _,
         launch,
         held,
         seen_use,
@@ -1206,6 +1286,8 @@ pub fn get_replay(r: &mut R, mut template: PlayerMotion) -> Result<Replay> {
         ticks.push_back(get_played(r)?);
     }
     Ok(Replay {
+        paid: None,
+        shoved: 0,
         body,
         said,
         agreed,
@@ -1235,5 +1317,9 @@ pub fn get_replay(r: &mut R, mut template: PlayerMotion) -> Result<Replay> {
         seen_use,
         ticks,
         boundaries: Default::default(),
+        lids: None,
+        lid_met: 0,
+        heard: None,
+        blown: Vec::new(),
     })
 }

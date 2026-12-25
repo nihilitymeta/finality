@@ -27,14 +27,18 @@ fn entry(m: &MissingMod) -> String {
             "horizon.missing_mods.changed_entry",
             &[&m.id, &known(&m.saved_version), &known(current)],
         );
-        // A changed mod can still lose blocks whose namespace nothing registers now.
-        if !m.blocks {
+        // A changed mod can still lose blocks or persistent-registry entries nothing registers
+        // now.
+        if !m.blocks && !m.registry {
             return label;
         }
         return lang::tr(
             "horizon.missing_mods.entry_kinds",
             &[&label, &level_mods::affected_kinds(m)],
         );
+    }
+    if m.unknown() {
+        return lang::tr("horizon.missing_mods.left_out", &[&m.id]);
     }
     let label = if m.saved_version.is_empty() {
         lang::tr("horizon.missing_mods.entry_unknown", &[&m.id])
@@ -61,8 +65,11 @@ fn has_changed(mods: &[MissingMod]) -> bool {
 }
 
 /// The prompt's description: what opening does to a missing mod's content, what a changed
-/// version may do, or both when the list has each.
+/// version may do, or both when the list has each; for a world that doesn't say its mods, that.
 fn description(mods: &[MissingMod]) -> String {
+    if mods.iter().all(MissingMod::unknown) {
+        return lang::get("horizon.missing_mods.unknown_description");
+    }
     lang::get(match (loses_content(mods), has_changed(mods)) {
         (true, true) => "horizon.missing_mods.mixed_description",
         (true, false) => "horizon.missing_mods.description",

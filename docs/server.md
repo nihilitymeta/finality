@@ -1,6 +1,6 @@
 # Hosting a Horizon server: design
 
-Horizon's dedicated server should be the easiest and lightest Minecraft 26.3 server to host. It should be one
+Horizon's dedicated server should be the easiest and lightest Minecraft 26.4.1 server to host. It should be one
 small native program with no Java and no Python, one command to install it, one config file, and a CLI, a web
 panel and a control API to manage it. At the same view and simulation distance and with the same players, it
 should beat vanilla, Paper and Fabric + Lithium on TPS/MSPT, RAM, CPU, chunk generation and start time.
@@ -95,6 +95,7 @@ It includes native, wasm and content packages installed in that inventory, in in
 inventory is `{"mods":[]}`. The supervisor's `GET /api/v1/mods` uses this query, never a build-record fallback.
 `memory` answers what `horizon-ctl memory` shows for a game with a window: the resident set, the allocator's
 committed bytes, and the server's parts (chunks, entities, players, chunk send caches, generation).
+`view-center` moves an online player's chunk streaming center for privileged camera automation without moving the player.
 
 **A proxy moving a player between two servers** uses more requests on this endpoint (`lan/arrivals.rs`,
 `game/interface/dedicated/transfer.rs`). They are a built-in module, **off by default**, that the owner turns on in
@@ -130,6 +131,15 @@ run any console command.
 Answers are one JSON line, `{"ok": true, ...}` or `{"error": "..."}`, and a refused request changes nothing. A
 unique id is written as 32 hexadecimal digits with or without dashes in a request, and as lowercase text with
 dashes in an answer (`123e4567-e89b-12d3-a456-426614174000`). A hand-over id is 32 lowercase hexadecimal digits.
+
+`view-center <uuid>` answers that player's chunk streaming center as `{"ok":true,"uuid":"...","chunk":[x,z]}`, or with
+`"chunk": null` when streaming follows the player. `view-center <uuid> X Z` takes world block coordinates, converts them
+to the chunk containing that block, and answers the same object plus `"ok": true`; `view-center <uuid> off` clears it.
+The next server tick sends the client cache centre and streams or forgets chunks around the center as it does around a
+moving player. This changes only chunk tracking and loading: the player entity, entity tracking, mob spawning and
+nearby-player rules still follow the real player, and the center ends at respawn, level change or logout. It is the
+dedicated-control form of the mod API's `PlayerRef::set_view_center`, intended for a co-located privileged camera or
+automation relay; it is not a public browser endpoint.
 
 `transfer-status` is what a proxy reads before it sends players to a server. It names no player and changes nothing:
 
@@ -187,7 +197,7 @@ it and is sent its inventory), then answers:
 ```json
 {"ok": true, "record": {
   "version": 1,
-  "data_version": 5023,
+  "data_version": 5141,
   "handover": "9f2c4be0a1d34e6b8c0f1e2d3c4b5a69",
   "uuid": "123e4567-e89b-12d3-a456-426614174000",
   "name": "Alex",
@@ -198,7 +208,7 @@ it and is sent its inventory), then answers:
   "game_mode": 0,
   "player": "<base64>",
   "advancements": { },
-  "stats": {"stats": { }, "DataVersion": 5023}
+  "stats": {"stats": { }, "DataVersion": 5141}
 }}
 ```
 
@@ -207,7 +217,7 @@ writes to `players/data/<uuid>.dat` before it gzips it, taken from the connected
 values mods attached to the player. `advancements` and `stats` are the JSON the server writes to
 `players/advancements/<uuid>.json` and `players/stats/<uuid>.json`, or null on a server that keeps none.
 `version` is the version of this record (1); `data_version` is the world data version of the server that made it
-(5023 for 26.3). The other fields are a few of the compound's values, for a proxy that does not read NBT. While the
+(5141 for 26.4.1). The other fields are a few of the compound's values, for a proxy that does not read NBT. While the
 player is frozen, the reply also gives `"freeze_ticks_left"` beside the record: the ticks before the hand-over ends
 by itself, so that a proxy does not commit on the target too late for its release to come in time.
 
@@ -449,7 +459,7 @@ downloaded on the owner's behalf. `horizon-server` looks for prepared resources 
 
 1. `[engine] resources` in `server.toml`;
 2. `resources/` in the server folder;
-3. `.local/horizon-client/26.3` beside the engine or up to four folders above it: a release folder, the
+3. `.local/horizon-client/26.4.1` beside the engine or up to four folders above it: a release folder, the
    installer's `game-files` (below), or a checkout.
 
 If none is found, `init` says where it looked. Today the owner runs `horizon-prepare --prepare --server-jar
@@ -460,11 +470,11 @@ prepared on their own computer to the server (`scp -r`). Planned wrappers:
   server jar plus their launcher install.
 - **Prepared elsewhere:** `horizon-server import-resources DIR` copies a folder prepared on the owner's own
   computer, for example by the launcher, to a headless machine. It first checks the folder: `horizon-resources.json`
-  is there and names Minecraft 26.3, the derived files match their checksums, and the font and texture folders
+  is there and names Minecraft 26.4.1, the derived files match their checksums, and the font and texture folders
   aren't empty; otherwise it lists what is wrong and changes nothing. It copies next to the destination and
   renames the copy in, so a failure partway keeps the old copy. The destination is the first place the server
   reads: `[engine] resources` when set, else `resources/` in the server folder when it exists or the server
-  wasn't installed by `install.sh`, else the installer's `game-files/horizon-client/26.3` (where the release's
+  wasn't installed by `install.sh`, else the installer's `game-files/horizon-client/26.4.1` (where the release's
   `.local/horizon-client` points). It ends by saying to start or restart the server.
 
 A server-only `prepare` (from `server.jar` alone, without the client jar or a JDK) is the follow-up that
@@ -499,7 +509,7 @@ comes out of the headless-engine work.
 **Docker** (`packaging/server/Dockerfile`, built the same way as the relay's image): a multi-stage build that
 ends on `debian:bookworm-slim` as user `horizon`, with the server build as `horizon-engine`, so the image needs
 no ALSA or udev. It uses volume `/data` for the server folder, takes the owner's prepared game files as a read-only
-mount on `/opt/horizon/.local/horizon-client/26.3`, exposes port `25565/tcp`, and keeps the control API and
+mount on `/opt/horizon/.local/horizon-client/26.4.1`, exposes port `25565/tcp`, and keeps the control API and
 the panel on 127.0.0.1 inside the container: `docker exec <name> horizon-server status|cmd|backup`.
 On the first start, `HORIZON_EULA=true` and `HORIZON_WORLD`, `HORIZON_SEED`, `HORIZON_LEVEL_TYPE`,
 `HORIZON_GENERATOR_SETTINGS`, `HORIZON_PORT`,
@@ -612,8 +622,10 @@ resources = ""               # the prepared game files; empty: resources/ here, 
 restart_on_crash = true
 
 [backups]
+path = "backups"             # backup folder: relative to the server folder, or an absolute path on another drive
 every = "6h"                 # automatic backups while the server runs: 30m, 6h, 1d...; "0" turns them off
 keep = 12                    # automatic backups kept (backups made by hand are never deleted)
+replaced_keep = 0            # replaced worlds kept in the backups folder (0: keep all)
 
 [updates]
 keep = 1                     # other releases kept by updates, besides the one in use and the one rollback goes to
@@ -693,9 +705,14 @@ typed: a file that sets one there and not under `[world]` still starts, the valu
   despawn_range_hard = 80
   despawn_range_soft = 28
   ```
-- **Duplication exploit toggles (`[exploits]`).** Opt-in, vanilla when omitted: every key defaults to `false` for 1:1
-  vanilla 26.3 parity, and `init` leaves the section out until you set one. Setting a key to `true` disables only
-  that duplication path:
+- **Chunk loading and duplication toggles (`[exploits]`).** Every key defaults to `false`. Restart the
+  server to apply changes.
+  - `disable_vanilla_chunk_loaders` keeps portal, End gateway and ender pearl destinations loaded for
+    travel without granting block or entity ticks. This applies to saved portal tickets too. Snowballs
+    expire at an inactive exit to prevent a backlog of golem shots. Players, forced chunks, mod tickets
+    and the dragon fight can still simulate the area.
+    During a rolling upgrade with an older supervisor, set the boolean in `[properties]` until the
+    upgraded supervisor starts. It moves the setting to `[exploits]`, where an explicit value takes precedence.
   - `disable_rail_duplication = false` — when `true`, if a piston move breaks and drops a rail (`rail`,
     `powered_rail`, `detector_rail`, `activator_rail`) mid-push, Horizon cancels the duplicate moving-piston copy so
     total rail count stays conserved.
@@ -711,7 +728,7 @@ typed: a file that sets one there and not under `[world]` still starts, the valu
     TNT entity. Normal TNT priming and pushing unprimed TNT remain unaffected.
 
   (The legacy 1.21 tripwire string duper, MC-59471, was already patched by Mojang in 1.21.2 and does not exist in
-  26.3 or Horizon.)
+  26.4.1 or Horizon.)
 
   SMP preset that disables item dupers while keeping TNT entity dupers enabled (add `disable_tnt_duplication = true`
   to disable TNT dupers too):
@@ -722,6 +739,7 @@ typed: a file that sets one there and not under `[world]` still starts, the valu
   disable_carpet_duplication = true
   disable_gravity_block_duplication = true
   # disable_tnt_duplication = true
+  # disable_vanilla_chunk_loaders = true
   ```
 - **Import.** `horizon-server init` in a folder with a `server.properties`, or `horizon-server import
   server.properties`, reads it with vanilla's own parser (`ServerProperties`). Keys with typed fields go into
@@ -735,11 +753,11 @@ typed: a file that sets one there and not under `[world]` still starts, the valu
 - **Changes without opening the file.** `horizon-server config set KEY=VALUE...` (the launcher's Servers
   page uses it) writes through `toml_edit`, checks the result as `server.toml` is checked, and writes nothing
   if a value is wrong. On a running server it sends what vanilla changes live through its console:
-  `difficulty`, `defaultgamemode` and `whitelist on|off`; `server.motd` and `server.max_players` go to the
-  game as the management protocol's `serversettings/motd/set` and `serversettings/max_players/set` do, so
-  the server list and the next logins use them at once; the backup settings apply at once because the
-  supervisor reads them each time. Everything else waits for the next start, and the command says which. A
-  hot reload of the view distance needs engine support and comes later.
+  `difficulty`, `defaultgamemode` and `whitelist on|off`; `server.motd`, `server.max_players`,
+  `server.view_distance` and `server.simulation_distance` go to the game as the management protocol's
+  `serversettings/.../set` do, so the server list, the next logins and the players who are online use them
+  at once; the backup settings apply at once because the supervisor reads them each time. Everything else
+  waits for the next start, and the command says which.
 - `server.properties`, `ops.json`, `whitelist.json`, `banned-*.json` and `world/` keep vanilla's names and
   formats. A vanilla server folder works as is, and so does going back to vanilla.
 
@@ -772,7 +790,8 @@ Planned:
 horizon-server prepare --server-jar PATH
 ```
 
-- Every command takes `--dir` (the server folder; default: the current folder).
+- Every command takes `--dir` (the server folder; default: the current folder) and `--backups-path`
+  (override `[backups] path` for this run; `HORIZON_BACKUPS_PATH` does the same).
 - While the server runs, management commands go through the control API, so the engine applies them as
   vanilla's console would and its lists stay right. While it's stopped, `op`, `deop`, `whitelist`, `ban`,
   `pardon`, `ban-ip` and `pardon-ip` edit the vanilla files directly with the same code the engine uses
@@ -825,19 +844,36 @@ runtime or new dependency. Server-sent events can replace the polling later if a
 ## 7. Backups, updates and crash restart
 
 - **Backups.** The supervisor runs `save-off`, then `save-all flush`, then zips the world plus the vanilla
-  files and `server.toml` into `backups/<UTC time>-<name>.zip`, then runs `save-on`. Players stay online. Zip
+  files and `server.toml` into `<backups>/<UTC time>-<name>.zip`, then runs `save-on`. Players stay online. Zip
   works for everyone, Windows included. It runs on the `every` schedule, on demand and before an
   update. It keeps the last `keep` automatic backups and never deletes one made by hand (`auto` is the automatic
   backups' own name: a hand backup cannot take it). A backup is written
   to a temporary name and renamed when complete, so a crash never leaves a half-written backup that looks
-  finished. A stopped server is backed up straight from its files.
+  finished. A stopped server is backed up straight from its files. The backups folder is `backups/` by
+  default; `[backups] path` sets it to another folder, relative to the server folder or absolute (a second
+  drive). It must be outside the world and `.horizon`. Each server needs its own, and a
+  subfolder for each server works: a folder other than the plain `backups/` (also a link there or another
+  drive) remembers its server (`horizon-server.txt`), and another server is refused while that one exists. Changing the path leaves existing backups in the old
+  folder. `--backups-path DIR` on the command (or `HORIZON_BACKUPS_PATH`) overrides the configured path for
+  that run; the flag wins, and `horizon-server start` passes it to the server it starts.
 - **Restore.** `restore NAME` takes a file name, a unique prefix, or the name given to `backup` (the newest
-  with it). The server stops. The current world is moved to `backups/replaced-<time>/` (never deleted), the
-  backup is unpacked into a temporary folder and checked (`level.dat` is there), then moved in, and the server
-  starts again if it was running. One command, or one click with confirmation in the panel. `restore NAME
+  with it). The server stops. The current world is moved to `<backups>/replaced-<time>/` (never deleted unless
+  `backups.replaced_keep` is set), the backup is unpacked into a temporary folder and checked (`level.dat` is
+  there), then moved in, and the server starts again if it was running. One command, or one click with
+  confirmation in the panel. The worlds are swapped by renames inside the server folder, written down in
+  `.horizon/restore-swap.json` first: a restore that a crash or a power cut ends halfway is undone at the next
+  start (or the next `backup`, `restore`, `update` or `convert`). Every step is on the disk before the next
+  begins. Only then does the replaced world go to the
+  backups folder. If that is on another drive, it is copied and deleted here once the copy is whole and on that disk; if the
+  drive is full or gone, the replaced world stays in `.horizon/replaced-<time>/` and the server says so. The
+  world and the server folder must be on the same drive. `restore NAME
   --dimension minecraft:the_nether` (API: `dimension` in the body; MCP: `dimension`) brings back only that
   dimension's folder (`dimensions/<namespace>/<path>`), the same way, and leaves the other dimensions,
-  `level.dat` and the players as they are; the folder it replaces goes to `backups/replaced-<time>/`.
+  `level.dat` and the players as they are; the folder it replaces goes to `<backups>/replaced-<time>/`.
+  `backups.replaced_keep` (0 to 1000; 0 is the default and keeps all) deletes older `replaced-<time>/` folders
+  after a restore or rollback so they don't accumulate forever. Only folders with the mark a restore leaves in
+  them (`.horizon-restore`) are deleted, and none that holds another world: those an older version made stay, and
+  the server names them.
 - **Stopped game.** A `stop` that reaches the game in game, over RCON or through `horizon-server cmd` leaves the
   supervisor, control API and panel alive with no engine process; `stop` on the supervisor's own stdin (`run`, a
   hosting panel's console) still ends both, and while the game is stopped that stdin takes `start` and `stop`.
@@ -860,7 +896,7 @@ runtime or new dependency. Server-sent events can replace the polling later if a
      `<dir>/.horizon/dist/`;
   2. unpacks it into `<dir>/releases/<tag>`, beside the others, with its game files linked to
      `<dir>/game-files` as the installers do;
-  3. stops the game, backs up the world (`backups/<time>-before-<tag>.zip`), records the release in use in
+  3. stops the game, backs up the world (`<backups>/<time>-before-<tag>.zip`), records the release in use in
      `<dir>/previous` and points `<dir>/current` at the new one;
   4. checks that the new game loads on this system (`--help`), then starts it;
   5. waits for `Done` and a non-error status reply, for 300 s (`--timeout`). A legacy game without a control
@@ -868,8 +904,9 @@ runtime or new dependency. Server-sent events can replace the polling later if a
 
   If the new game doesn't load, stops, or isn't up in time, the supervisor goes back by itself: `current`
   points at the release before, `previous` is left as it was, the world is put back from the backup (the
-  one the new game left is kept in `backups/replaced-<time>/`), and the game starts again on the old
-  release. `rollback` switches to `previous` by hand, through the same path (the world is backed up first
+  one the new game left is kept in `<backups>/replaced-<time>/`), and the game starts again on the old
+  release. This rollback works when the backups folder is on another filesystem from the world too.
+  `rollback` switches to `previous` by hand, through the same path (the world is backed up first
   and kept as it is). The supervisor keeps running as it was: the new `horizon-server` itself takes over
   the next time the server starts (`stop` and `start`, or the service's restart). A stopped server is
   switched and its new game checked to load; it starts on the new release next time. One install serves
@@ -895,18 +932,23 @@ runtime or new dependency. Server-sent events can replace the polling later if a
     vanilla's console command and answer `changed` and its lines),
     `GET metrics/prometheus` (Prometheus text);
   - built (server-admin): `GET config` (the token hidden), `PATCH config {changes}` (as `config set`;
-    not `engine.*`, `panel.*`, `api.*`, nor the RCON, query and management keys, so the API can't widen who
-    reaches the server or change what program runs), `DELETE backups?name=`, `GET backups/download?name=`
-    (the zip, streamed);
+    not `engine.*`, `panel.*`, `api.*`, `backups.path`, nor the RCON, query and management keys, so the
+    API can't widen who reaches the server, change what program runs or target its backup folder),
+    `DELETE backups?name=`, `GET backups/download?name=` (the zip, streamed);
   - built (server-admin): `GET events` (server-sent events: log lines, the phase, and the engine's typed join,
     leave, kick, chat and death events, which the supervisor fetches with `server-events SINCE` on the
     engine's control endpoint every 250 ms; JSON when the client doesn't ask for a stream).
 - **Auth.** Every call needs `Authorization: Bearer <token from .horizon/api.json>` (file mode 0600), and the
   `Host` header must name the address it listens on (as the panel's). `[api] bind` and `[api] token` fix the
   address and the token for a program that runs elsewhere (a moderation bot); `bind` takes loopback or a
-  tailnet address only — the API is plain HTTP, so no setting (`api.allow_public` is legacy and ignored)
-  opens it to a LAN or the internet, where the bearer token would travel in cleartext. The `Host` check
-  always applies.
+  tailnet address only while TLS is off (`api.allow_public` is legacy and ignored). That address check does
+  not encrypt traffic: HTTP stays plain, and `100.64.0.0/10` can belong to a network other than Tailscale, so
+  keep cleartext HTTP on loopback or a protected path such as a Tailscale or SSH tunnel. Setting
+  `[api] tls = true` serves HTTPS using the same PKCS12 setup as the
+  management protocol (`api.tls_keystore`, with password from `HORIZON_API_TLS_KEYSTORE_PASSWORD` else
+  `api.tls_keystore_password`, or a generated self-signed keystore in `.horizon/api-keystore.p12`), lets
+  `bind` use any address including `0.0.0.0`, and writes `tls: true` and the certificate's SHA-256
+  `fingerprint` to `.horizon/api.json`. The `Host` check always applies.
 - **MCP** (built, `mcp.rs`). `horizon-server mcp` is an MCP server on stdio, for Claude Code or any MCP client
   run as the same OS user. It reads the token itself, and its tools map one to one onto the API: `status`,
   `players`, `run_command`, `logs`, `events`, `kick`, `ban`, `pardon`, `ban_ip`, `pardon_ip`, `op`, `deop`,

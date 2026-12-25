@@ -129,7 +129,7 @@ impl Session {
                 }
                 let instance = instances::for_launch(arg_str(args, "instance"))?;
                 let tag = instance.resolve_version(arg_str(args, "version"))?;
-                let mut cmd = backend::client(&tag)?;
+                let (mut cmd, recheck) = backend::client_leaving_unsaved(&tag, None)?;
                 instances::apply(&mut cmd, &instance)?;
                 cmd.args(game_tools::control_args());
                 if let Some(world) = arg_str(args, "world") {
@@ -159,6 +159,13 @@ impl Session {
                 )
                 .map_err(|error| error.to_string())?;
                 let client = Logged::start(Job::Client, cmd)?;
+                // The game started on a kept ownership answer: ask again beside it, as CLI
+                // Play does (`attached_with_recheck`), so a "no" blocks the next Play.
+                if let Some(uuid) = recheck {
+                    std::thread::spawn(move || {
+                        let _ = account::session::recheck_with_progress(&uuid, &|_| {});
+                    });
+                }
                 // Started once its control socket answers, as horizon-ctl launch waits.
                 let deadline = std::time::Instant::now() + Duration::from_secs(120);
                 while !game_tools::listening() {
@@ -178,8 +185,13 @@ impl Session {
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 self.client = Some(client);
+                let held = arg_str(args, "version")
+                    .is_none()
+                    .then(|| horizon_launcher::held_update::start_line(&instance))
+                    .flatten()
+                    .map_or_else(String::new, |line| format!("\n{line}"));
                 Ok(format!(
-                    "Started the {tag} client. The game_* tools play it; game_wait_ready waits until the world is ready."
+                    "Started the {tag} client. The game_* tools play it; game_wait_ready waits until the world is ready.{held}"
                 ))
             }
             "server" => {
@@ -271,7 +283,7 @@ impl Session {
                     "sign_in_configured": account::client_id().is_some(),
                     // Sign-ins outlast the launcher: in the keychain, or in the secrets file
                     // where it refused them (`secrets_file`: the file holds a sign-in).
-                    "keychain": account::store().persistent(),
+                    "keychain": account::no_keychain(&accounts.accounts).is_none(),
                     "secrets_file": account::in_secrets_file(),
                     // Play needs an account that owns the game (the owner gate).
                     "owner": accounts.has_owner(account::store()),
@@ -373,6 +385,11 @@ impl Session {
                 let (text, error) = match self.call(name, &args) {
                     Ok(text) => (text, false),
                     Err(e) => (e, true),
+                };
+                let text = match name {
+                    // It renews sign-ins: one that wasn't kept is said with the answer.
+                    "play" => account::with_unsaved(Some(text)).unwrap_or_default(),
+                    _ => text,
                 };
                 let mut result =
                     json!({ "content": [{ "type": "text", "text": text }], "isError": error });

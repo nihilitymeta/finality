@@ -137,7 +137,7 @@ impl Game<'_> {
             title: None,
             rect: [0.0, 0.0, batch.width, batch.height],
             slots: 0,
-            mouse: self.cursor(),
+            mouse: self.screen_mouse(),
             partial_tick: self.clock.fraction() as f32,
         }))
     }
@@ -164,10 +164,25 @@ impl Game<'_> {
                 let closes = self.screen != Screen::Playing || self.title.is_some();
                 self.decide_screen(&current, &new, closes)
             };
+            // Closing a title replacement returns to the stock title mode:
+            // a `ModScreen` answer to that close must not cover it again and
+            // trap Escape. `Cancel` still keeps the replacement open.
+            let closing_title_replacement =
+                screen == Screen::Playing && self.title_replacement_up();
             match decision {
                 ScreenDecision::Keep => return,
-                ScreenDecision::ModScreen(mod_id) => {
-                    replaced = (screen != Screen::Playing && screen != Screen::Mod).then_some(screen);
+                ScreenDecision::ModScreen(mod_id) if !closing_title_replacement => {
+                    replaced = if screen != Screen::Playing && screen != Screen::Mod {
+                        Some(ReplacedScreen::Stock(screen))
+                    } else if screen == Screen::Playing {
+                        // Returning to the title: the covered mode is the
+                        // replacement identity.
+                        self.title
+                            .as_ref()
+                            .map(|title| ReplacedScreen::Title(title.mode.id()))
+                    } else {
+                        None
+                    };
                     screen = Screen::Mod;
                     owner = Some(mod_id);
                 }
@@ -176,6 +191,8 @@ impl Game<'_> {
                         return;
                     }
                 }
+                // Closing a title replacement: fall through to the stock mode.
+                ScreenDecision::ModScreen(_) => {}
                 ScreenDecision::Open => {}
             }
             // The title is observed as an overlay. Its Closing just fired;
@@ -198,7 +215,7 @@ impl Game<'_> {
             self.ui.options.discard_draw();
         }
         if self.screen == Screen::Mod
-            && self.native_replaced_screen == Some(Screen::Inventory)
+            && self.native_replaced_screen == Some(ReplacedScreen::Stock(Screen::Inventory))
             && requested != Screen::Inventory
         {
             // Leaving an inventory replacement (Escape, `mod_screen_close`, or
@@ -240,16 +257,23 @@ impl Game<'_> {
         new: &ScreenView<'_>,
         closes: bool,
     ) -> ScreenDecision {
+        // Protected title modes (onboarding, the account ban notice) are
+        // never covered, cancelled, or diverted: they preempt a replacement
+        // and show as asked, whatever a listener answers.
+        let protected = [current.id, new.id]
+            .iter()
+            .any(|id| matches!(*id, "onboarding" | "ban_notice"));
         match self.screen_change(current, new, true, closes) {
             Some(Answered {
                 answer: ScreenOpening::Cancel,
                 ..
-            }) => ScreenDecision::Keep,
+            }) if !protected => ScreenDecision::Keep,
             Some(Answered {
                 answer: ScreenOpening::ModScreen,
                 mod_id,
                 ..
-            }) if !self.mod_screen_blocked()
+            }) if !protected
+                && !self.mod_screen_blocked()
                 && self.settings.file.bool("horizonAllowModScreenReplacement") =>
             {
                 ScreenDecision::ModScreen(mod_id)
@@ -258,7 +282,7 @@ impl Game<'_> {
                 answer: ScreenOpening::Vanilla(target),
                 mod_id,
                 ..
-            }) => ScreenDecision::Vanilla(target, mod_id),
+            }) if !protected => ScreenDecision::Vanilla(target, mod_id),
             _ => ScreenDecision::Open,
         }
     }
@@ -381,6 +405,7 @@ impl Game<'_> {
     /// What `set_screen` does once the hooks have answered: `screen` opens,
     /// and the mod `owner`'s own screen when one answered `ModScreen`.
     fn apply_screen(&mut self, screen: Screen, owner: Option<&str>) {
+        self.screen_state.build.clear_drawn_widgets();
         let leaving_mod_screen = self.screen == Screen::Mod && screen != Screen::Mod;
         let abandoning_menu =
             leaving_mod_screen && screen != Screen::Inventory && self.mod_screen_menu().is_some();
@@ -421,6 +446,11 @@ impl Game<'_> {
         }
         let had_grab = self.native_screen_pointer.grab;
         self.native_screen_pointer.screen_changed(screen);
+        if screen == Screen::Playing {
+            // Back to the world, which grabs the pointer (`MouseHandler.grabMouse`): a move a
+            // mod asked for and not yet made is gone, as the grab leaves vanilla's pointer.
+            self.pointer_request.set(None);
+        }
         if had_grab && !matches!(screen, Screen::Mod | Screen::Playing) {
             // Another screen replaced a grabbing mod screen: it takes a free pointer.
             self.capture(false);
@@ -500,7 +530,7 @@ impl Game<'_> {
             } else {
                 self.slot_count()
             },
-            mouse: self.cursor(),
+            mouse: self.screen_mouse(),
             partial_tick: self.clock.fraction() as f32,
         })
     }
@@ -508,6 +538,13 @@ impl Game<'_> {
     pub(super) fn test_observed_title(&self) -> Option<std::sync::Arc<mod_api::Text>> {
         self.observe_view(self.screen_change_view(self.screen))
             .title
+    }
+    /// A mod screen covers a title mode: while a mod screen is up for it
+    /// (`native_replaced_screen` is `Title`) and the title is still there.
+    pub(in crate::game) fn title_replacement_up(&self) -> bool {
+        self.screen == Screen::Mod
+            && matches!(self.native_replaced_screen, Some(ReplacedScreen::Title(_)))
+            && self.title.is_some()
     }
     /// A mod's own screen cannot open now: over a book, a sign editor, a
     /// dialog or a prompt, with neither a player nor a title screen, while a
@@ -559,7 +596,7 @@ impl Game<'_> {
             ScreenDecision::Keep => return false,
             ScreenDecision::ModScreen(mod_id) => {
                 if self.screen == Screen::Mod
-                    && self.native_replaced_screen == Some(Screen::Inventory)
+                    && self.native_replaced_screen == Some(ReplacedScreen::Stock(Screen::Inventory))
                 {
                     self.close_container();
                 }
@@ -633,21 +670,38 @@ impl Game<'_> {
     /// from the title screen shown to the new one, then `screen_closing` for
     /// the one it leaves, and the change applies unless a mod answered
     /// `Cancel`. `ModScreen` covers the current title mode rather than
-    /// changing it. Then `screen_init_post` follows and the
-    /// frame's observer is told, so it does not announce it again. Each call
-    /// also sets the title's gate: when no mod listens to the screen hooks
-    /// (`screen_hooks_heard`), `set_mode` applies at once. Run after each window
-    /// event and control command, and each frame.
+    /// changing it, governed by `horizonAllowModScreenReplacement`, with
+    /// `replaced_screen` reporting the covered mode; protected modes
+    /// (onboarding, the ban notice) are never covered and preempt a
+    /// replacement. Then `screen_init_post` follows and the frame's
+    /// observer is told, so it does not announce it again. Each call also
+    /// sets the title's gate: when no mod listens to the screen hooks
+    /// (`screen_hooks_heard`), `set_mode` applies at once. Run after each
+    /// window event and control command, and each frame.
     pub(super) fn settle_title_mode(&mut self) {
         let gated = self.screen_hooks_heard();
+        let replacement_up = self.title_replacement_up();
         let Some(title) = self.title.as_mut() else {
             return;
         };
         title.gated = gated;
         let Some((mode, pending)) = title.take_requested() else {
+            let changed_title = self.screen == Screen::Playing
+                && self
+                    .screen_state
+                    .build
+                    .drawn_widgets
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|drawn| drawn.id != title.mode.id());
+            if changed_title {
+                self.screen_state.build.clear_drawn_widgets();
+            }
             return;
         };
-        let (current, id) = (title.mode.id(), mode.id());
+        let covered = title.mode.id();
+        let current = if replacement_up { "mod" } else { covered };
+        let id = mode.id();
         // What changed before is told first.
         let now = self.observed_now();
         self.observe_change(now);
@@ -672,6 +726,7 @@ impl Game<'_> {
                     title.reject_requested(pending);
                 }
                 self.apply_screen_with_mod_book(Screen::Mod, Some(mod_id));
+                self.native_replaced_screen = Some(ReplacedScreen::Title(covered));
                 self.screen_state.observed = self.observed_now();
                 let observed = self
                     .observed_now()
@@ -695,6 +750,9 @@ impl Game<'_> {
             title.apply_requested(mode, pending);
             title.clear_removed_children();
         }
+        if self.title_replacement_up() {
+            self.apply_screen(Screen::Playing, None);
+        }
         self.build_screen();
         self.screen_state.observed = self.observed_now();
         self.run_screen_init_post_id(id);
@@ -706,7 +764,8 @@ impl Game<'_> {
     /// screen, then `screen_closing` for an overlay it replaces, before it
     /// shows; `screen_init_post` follows. `Cancel` cannot keep the title
     /// shut with no world open, but a mod can cover it with its own screen
-    /// or select another title mode.
+    /// or select another title mode, under the replacement option and never
+    /// over a protected mode.
     pub(super) fn show_title(&mut self, mut title: horizon_client::title::Title) {
         title.set_rule_registry(Arc::new(crate::game::api_values::game_rule_registry()));
         self.show_title_with_registry(title);
@@ -731,7 +790,11 @@ impl Game<'_> {
                 "Mod `{mod_id}` asked screen_opening for ScreenTarget::{target:?} while a world is opening"
             );
         }
+        if self.title_replacement_up() {
+            self.apply_screen(Screen::Playing, None);
+        }
         self.title = None;
+        self.screen_state.build.clear_drawn_widgets();
         self.screen_state.removed_children.clear();
         self.build_screen();
         self.screen_state.observed = self.observed_now();
@@ -756,7 +819,16 @@ impl Game<'_> {
         let from = match (from, self.title.as_ref()) {
             (Some(old), _) => Some(old.view()),
             // No renderer yet (startup, a test): the title is still known.
-            (None, Some(title)) => Some(screen_view_with_id(&none, title.mode.id())),
+            // A title replacement is the screen actually closing, so it
+            // reports as `mod`, as Escape and `settle_title_mode` report it.
+            (None, Some(title)) => Some(screen_view_with_id(
+                &none,
+                if self.title_replacement_up() {
+                    "mod"
+                } else {
+                    title.mode.id()
+                },
+            )),
             (None, None) => from_screen,
         };
         let to = to.map(|id| screen_view_with_id(&none, id));
@@ -794,6 +866,7 @@ impl Game<'_> {
             _ => true,
         };
         if changed {
+            self.screen_state.build.clear_drawn_widgets();
             let old = self
                 .screen_state
                 .observed
@@ -837,6 +910,7 @@ impl Game<'_> {
     /// built controls in registration order, applying any removals until
     /// the next re-init.
     pub(super) fn run_screen_init_post(&mut self, screen: &ScreenView<'_>) {
+        self.screen_state.build.clear_drawn_widgets();
         self.native_screen_init_pre(screen);
         self.native_screen_init_post(screen);
         if !mod_api::__private::listened(mod_api::HookId::ScreenInitPostV2) {
@@ -952,7 +1026,9 @@ pub(super) struct OpenNativeScreen {
     block: Option<String>,
     block_origin: Option<Pos>,
     screen: mod_api::Screen,
-    player_equipment: bool,
+    /// The armour column's and the off-hand slot's top left, when the menu declares
+    /// `player_equipment` and the screen shows them.
+    equipment: [Option<[f32; 2]>; 2],
     slot_icons: Vec<Option<String>>,
     data: Vec<i32>,
     extra: Option<horizon_protocol::menu_extra::Message>,
@@ -967,9 +1043,22 @@ impl OpenNativeScreen {
             None => self.block_origin.map(|(x, y, z)| [x, y, z]),
         }
     }
+    /// `ContainerSetData`'s short for data slot `id` of window `window`'s
+    /// menu: it leaves a value that already has this short, the whole value
+    /// `horizon:menu_data` sent before it, and sets any other.
+    fn set_short(&mut self, window: i32, id: i16, short: i16) -> bool {
+        let whole = usize::try_from(id)
+            .ok()
+            .and_then(|i| self.data.get(i))
+            .is_some_and(|&value| value as i16 == short);
+        if window == self.window && whole {
+            return true;
+        }
+        self.set_data(window, id, i32::from(short))
+    }
     /// Data slot `id` of window `window`'s menu: false for another window's
     /// (an old or replaced one), which this screen leaves alone.
-    fn set_data(&mut self, window: i32, id: i16, value: i16) -> bool {
+    fn set_data(&mut self, window: i32, id: i16, value: i32) -> bool {
         if window != self.window {
             return false;
         }
@@ -978,7 +1067,7 @@ impl OpenNativeScreen {
             if self.data.len() <= i {
                 self.data.resize(i + 1, 0);
             }
-            self.data[i] = i32::from(value);
+            self.data[i] = value;
         }
         true
     }
@@ -1168,6 +1257,7 @@ impl Game<'_> {
         // joined first): its social properties apply from here too, not only
         // while a title exists to poll them.
         crate::title::apply_fetched_account_properties();
+        self.refresh_chat_abilities();
         let blocked = self.toasts_held() || self.toast_slots_used() & 1 != 0;
         let pending = self.title.as_mut().and_then(|title| {
             title.poll_backup();
@@ -1236,6 +1326,7 @@ impl Game<'_> {
             HookId::ScreenRenderBackground,
             HookId::ScreenRenderForeground,
             HookId::ScreenRenderPost,
+            HookId::ScreenWidgets,
         ]
         .into_iter()
         .any(mod_api::__private::listened)
@@ -1244,10 +1335,21 @@ impl Game<'_> {
     pub(super) fn screen_render_begin(&self, draw: &mut HudBatch, screen: &ScreenView<'_>) -> bool {
         let mut canceled = false;
         self.native_screen_render_pre(draw, screen, &mut canceled);
+        self.screen_state.build.widget_render_canceled.set(canceled);
         !canceled
     }
     /// `Render.Post`, including when Pre cancelled the screen's drawing.
     pub(super) fn screen_render_end(&self, draw: &mut HudBatch, screen: &ScreenView<'_>) {
+        if self
+            .screen_state
+            .build
+            .widget_render_canceled
+            .replace(false)
+        {
+            self.screen_state.build.clear_drawn_widgets();
+        } else {
+            self.draw_screen_widgets(draw, screen);
+        }
         self.native_screen_render_post(draw, screen);
     }
     /// The open screen as a native mod sees it (`ScreenView`): its id,
@@ -1289,7 +1391,7 @@ impl Game<'_> {
             } else {
                 self.slot_count()
             },
-            mouse: self.cursor(),
+            mouse: self.screen_mouse(),
             partial_tick: self.clock.fraction() as f32,
         })
     }
@@ -1306,7 +1408,7 @@ impl Game<'_> {
             title: None,
             rect: [0.0, 0.0, batch.width, batch.height],
             slots: 0,
-            mouse: self.cursor(),
+            mouse: self.screen_mouse(),
             partial_tick: self.clock.fraction() as f32,
         }))
     }
@@ -1343,10 +1445,8 @@ impl Game<'_> {
         let button = if self.pad_synthetic_input() {
             if self.pad.menu.held[1] {
                 Some(MouseButton::Right)
-            } else if self.pad.menu.held[0] {
-                Some(MouseButton::Left)
             } else {
-                None
+                self.pad.menu.held[0].then_some(MouseButton::Left)
             }
         } else {
             self.drag_button
@@ -1421,11 +1521,7 @@ impl Game<'_> {
         let Some(screen) = self.screen_view_now() else {
             return;
         };
-        self.native_screen_pointer_motion(
-            &screen,
-            *delta,
-            super::glfw_modifiers(self.modifiers),
-        );
+        self.native_screen_pointer_motion(&screen, *delta, super::glfw_modifiers(self.modifiers));
     }
     /// The Post of a mouse input whose Pre let it through, once the screen's
     /// own handling has run. The screen is the one open then (none, and no
@@ -1810,10 +1906,7 @@ pub(super) fn use_totem(level: DamageLevel<'_>, hurting: Hurting<'_>, off_hand: 
 /// `native_living_death_protection` for the damage code: a non-hand protective item stack
 /// supplied after neither hand carried one, or `None` when no listener supplies a non-empty stack
 /// or any listener cancels.
-pub(super) fn death_protection(
-    level: DamageLevel<'_>,
-    hurting: Hurting<'_>,
-) -> Option<ItemStack> {
+pub(super) fn death_protection(level: DamageLevel<'_>, hurting: Hurting<'_>) -> Option<ItemStack> {
     if !mod_api::__private::listened(mod_api::HookId::LivingDeathProtection) {
         return None;
     }
@@ -1923,17 +2016,20 @@ pub(super) fn incoming_damage(
         return false;
     };
     let mut snapshot = (*container).try_into_api().expect("scalar damage snapshot");
-    HitLevel::for_hit(level.reborrow(), mob, source.causing).native_living_incoming_damage(
-        mod_api::__private::LivingIncomingDamageCall {
-            entity,
-            kind,
-            source: &source,
-            victim: &victim,
-            weapon: weapon.as_ref(),
-            container: &mut snapshot,
-            canceled: &mut canceled,
-        },
-    );
+    let snapshot_hit = level.hit_entity();
+    let mut hit_level = HitLevel::for_hit(level.reborrow(), mob, source.causing);
+    if let Some(hit) = snapshot_hit {
+        hit_level.0.set_hit_entity(hit);
+    }
+    hit_level.native_living_incoming_damage(mod_api::__private::LivingIncomingDamageCall {
+        entity,
+        kind,
+        source: &source,
+        victim: &victim,
+        weapon: weapon.as_ref(),
+        container: &mut snapshot,
+        canceled: &mut canceled,
+    });
     *container = snapshot
         .try_into_engine(&())
         .expect("scalar damage snapshot");
@@ -2373,10 +2469,8 @@ pub(super) fn mod_container_zero_crossing_event(
 ) -> Option<&'static str> {
     if previous == 0 && count > 0 {
         Some("minecraft:container_open")
-    } else if previous > 0 && count == 0 && block_present {
-        Some("minecraft:container_close")
     } else {
-        None
+        (previous > 0 && count == 0 && block_present).then_some("minecraft:container_close")
     }
 }
 
@@ -2859,6 +2953,25 @@ impl Game<'_> {
             self.clear_client_particles();
         }
     }
+    /// Starts the HUD pass for the mods' layers and elements; none draw while the HUD is hidden.
+    pub(super) fn begin_hud_layers(&mut self, show_hud: bool) {
+        self.hud_layer_next = show_hud.then_some(0);
+        self.hud_pass.begin();
+    }
+    /// Draws the mod layers above the last vanilla layer drawn.
+    pub(super) fn end_hud_layers(&mut self, batch: &mut HudBatch) {
+        self.draw_mod_gui_layers(None, batch);
+        self.hud_layer_next = None;
+    }
+    /// Takes back what the elements drew whose parent drew nothing this frame
+    /// (`register_hud_elements`), once the open screen drew: the chat screen draws the chat layer.
+    pub(super) fn settle_hud_elements(&mut self, batch: &mut HudBatch) {
+        let order = horizon_client::gui_layers::order();
+        for (element, vertices) in self.hud_pass.hidden(order) {
+            batch.remove(vertices);
+            self.hud_layers_drawn.forget(element);
+        }
+    }
     /// Draws one vanilla HUD layer between the mods' hooks: first the mods' layers
     /// placed below it (`draw_mod_gui_layers`), then `native_gui_layer_pre` (which
     /// may hide it), the layer, then `native_gui_layer_post`. `None` when a mod hid
@@ -2876,11 +2989,18 @@ impl Game<'_> {
         let drawn = (!canceled).then(|| draw(self, batch));
         let vertices = batch.vertices.get(start..).unwrap_or_default();
         self.hud_layers_drawn.record(layer, vertices);
+        let order = horizon_client::gui_layers::order();
+        if order.has_elements()
+            && !vertices.is_empty()
+            && let Some(at) = order.position(layer)
+        {
+            self.hud_pass.drew(at);
+        }
         self.native_gui_layer_post(layer, batch);
         drawn
     }
-    /// `GuiLayerManager.renderInner` for the mods' layers (`native_register_gui_layers`) not
-    /// drawn yet this frame and placed below vanilla layer `until`, or for all that are left
+    /// `GuiLayerManager.renderInner` for the mods' layers (`native_register_gui_layers`,
+    /// `native_register_hud_elements`) not drawn yet this frame and placed below vanilla layer `until`, or for all that are left
     /// with `None`, at the HUD's end. Each fires `native_gui_layer_pre` (which may hide it),
     /// `native_gui_layer_draw`, then `native_gui_layer_post`, as a vanilla layer does. So a
     /// vanilla layer that is not drawn this frame keeps its place: the mods' layers around it
@@ -2902,6 +3022,7 @@ impl Game<'_> {
             let Some(layer) = order.mod_layer(at) else {
                 continue;
             };
+            let first = batch.vertices.len();
             let mut canceled = false;
             self.native_gui_layer_pre(layer, batch, &mut canceled);
             if !canceled {
@@ -2909,8 +3030,12 @@ impl Game<'_> {
                 self.native_gui_layer_draw(layer, batch);
                 let vertices = batch.vertices.get(start..).unwrap_or_default();
                 self.hud_layers_drawn.record(layer, vertices);
+                if !vertices.is_empty() {
+                    self.hud_pass.drew(at);
+                }
             }
             self.native_gui_layer_post(layer, batch);
+            self.hud_pass.added(order, at, first..batch.vertices.len());
         }
         // Past `until` itself: it is drawn next, by `gui_layer`.
         self.hud_layer_next = Some(next.max(end + usize::from(until.is_some())));
@@ -2938,7 +3063,8 @@ impl Game<'_> {
                 self.mod_screen_detached_menu = None;
                 return;
             }
-            let creative = self.native_replaced_screen == Some(Screen::Creative);
+            let creative =
+                self.native_replaced_screen == Some(ReplacedScreen::Stock(Screen::Creative));
             self.set_screen(Screen::Playing);
             if self.screen == Screen::Mod {
                 // `screen_opening` kept it open.
@@ -3033,7 +3159,10 @@ impl Game<'_> {
     /// where the WebAssembly mod of the same id kept its storage, so a
     /// player's settings carry over. Not created here.
     pub(super) fn native_data_dir(&self, mod_id: &str) -> PathBuf {
-        Self::mod_data_root().join(mod_id)
+        self.mods
+            .data_root
+            .get_or_init(Self::mod_data_root)
+            .join(mod_id)
     }
     pub(super) fn mod_data_root() -> PathBuf {
         Self::game_dir()
@@ -3051,7 +3180,7 @@ impl Game<'_> {
     /// Shows these recipes in the panel instead of its items, as many as
     /// fit a page, under `title` and a back button, with a row of `tabs`
     /// (each an icon; `tab` is the selected one) between them. At most 256
-    /// recipes and 16 tabs; no recipes shows the items again. The same title
+    /// recipes and 64 tabs; no recipes shows the items again. The same title
     /// and tab again keep the page the player turned to.
     pub(super) fn native_panel_recipes(
         &mut self,
@@ -3636,15 +3765,15 @@ impl Game<'_> {
         self.with_level(|_, level, _| level.new_block_entity_for_state(state))
     }
     /// The tables of the mod blocks' block entities of one kind, by block state: `table` of each
-    /// mod block, made once, shared by its states. A table naming a `facing` property (written
-    /// for the block facing north) is turned for each state by that property's value
-    /// (`machines::turned_faces`); a block whose states don't all give a direction there has
-    /// none, with a warning.
+    /// mod block, made once, shared by its states. A table with a `facing` property (given the
+    /// block; the table is written for the block facing north) is turned for each state by that
+    /// property's value (`machines::turned_faces`); a block whose states don't all give a
+    /// direction there keeps it unturned, with a warning.
     fn mod_tables_by_state<T>(
         &self,
         kind: &str,
         mut table: impl FnMut(&str) -> Option<T>,
-        facing: impl Fn(&T) -> Option<&str>,
+        facing: impl Fn(&str, &T) -> Option<String>,
         turn: impl Fn(&T, Direction) -> T,
     ) -> FxHashMap<u32, Arc<T>> {
         use crate::game::machines::dir_from_name;
@@ -3665,7 +3794,7 @@ impl Game<'_> {
             let Some(base) = table(block) else {
                 continue;
             };
-            let Some(property) = facing(&base) else {
+            let Some(property) = facing(block, &base) else {
                 let base = Arc::new(base);
                 out.extend(states.iter().map(|&(i, _)| (i, Arc::clone(&base))));
                 continue;
@@ -3673,7 +3802,7 @@ impl Game<'_> {
             let faced: Option<Vec<(u32, Direction)>> = states
                 .iter()
                 .map(|&(i, properties)| {
-                    let value = properties.get(property)?;
+                    let value = properties.get(&property)?;
                     Some((i, dir_from_name(value)?))
                 })
                 .collect();
@@ -3713,7 +3842,7 @@ impl Game<'_> {
                 }
                 container.and_then(|c| checked_block_container(block, c))
             },
-            |c| c.facing.as_deref(),
+            |block, _| mod_api::__private::parts_installation::block_container_facing(block),
             |c, toward| ModContainer {
                 faces: crate::game::machines::turned_faces(&c.faces, toward),
                 ..c.clone()
@@ -3749,7 +3878,7 @@ impl Game<'_> {
                     f
                 })
             },
-            |f| f.facing.as_deref(),
+            |_, f| f.facing.clone(),
             |f, toward| {
                 let mut turned = f.clone();
                 turned.faces = crate::game::machines::turned_faces(&f.faces, toward);
@@ -3771,7 +3900,7 @@ impl Game<'_> {
                     e
                 })
             },
-            |e| e.facing.as_deref(),
+            |block, _| mod_api::__private::parts_installation::block_energy_facing(block),
             |e, toward| ModEnergyBuffer {
                 insert_faces: crate::game::machines::turned_faces(&e.insert_faces, toward),
                 extract_faces: crate::game::machines::turned_faces(&e.extract_faces, toward),
@@ -3918,7 +4047,9 @@ impl Game<'_> {
         if self.container == Some(pos) && !self.spectator() {
             count = count.saturating_add(1);
         }
-        if let Some(&(golems, _)) = self.world.chest_openers.get(&pos) {
+        // The golems' openers are kept at the container's stored position.
+        let stored = self.world.block_entities.stored(pos);
+        if let Some(&(golems, _)) = self.world.chest_openers.get(&stored) {
             count = count.saturating_add(golems.max(0) as u32);
         }
         count
@@ -3964,26 +4095,37 @@ impl Game<'_> {
         mod_menu(c.menu.as_deref()?).map(|(menu, _)| menu)
     }
     /// A data slot of window `window`'s menu (`ContainerSetData`); false
-    /// when no mod screen is showing for that window.
+    /// when no mod screen is open for that window. One covered by another
+    /// screen takes it too: the host does not send the value again.
     pub(super) fn native_screen_data(&mut self, window: i32, id: i16, value: i16) -> bool {
-        if self.shown_native_screen().is_none() {
-            return false;
-        }
         self.mod_screen
             .as_mut()
-            .is_some_and(|s| s.set_data(window, id, value))
+            .is_some_and(|s| s.set_short(window, id, value))
+    }
+    /// `horizon:menu_data`, before its menu's `ContainerSetData` shorts: the
+    /// open mod screen's changed data slots whole, all set here at once, sent
+    /// when more than one changed or one is, or was, outside a short.
+    pub(super) fn receive_menu_data(&mut self, data: &[u8]) {
+        let Ok(values) = horizon_protocol::menu_data::decode(data) else {
+            log::debug!("Horizon: a bad menu data payload");
+            return;
+        };
+        let Some(screen) = self.mod_screen.as_mut() else {
+            return;
+        };
+        for (id, value) in values.slots {
+            if !screen.set_data(values.window, id as i16, value) {
+                return;
+            }
+        }
     }
     /// Where the open mod screen puts container slot `slot`.
     pub(super) fn native_screen_slot(&self, slot: usize) -> Option<(f32, f32)> {
         let s = self.shown_native_screen()?;
-        s.screen
-            .slots
-            .get(slot)?
-            .as_ref()
-            .map(|s| (s.position[0], s.position[1]))
+        s.screen.slots.get(slot)?.as_ref().map(|s| (s[0], s[1]))
     }
     /// The container slots the open mod screen shows (300.. ids), plus
-    /// 560..565 when the menu declares `player_equipment`.
+    /// the equipment slots it places (560..564 the armour, 564 the off hand).
     pub(super) fn native_screen_slots(&self) -> Option<Vec<usize>> {
         let s = self.shown_native_screen()?;
         let shown = s.screen.slots.iter().enumerate();
@@ -3991,31 +4133,35 @@ impl Game<'_> {
             .filter(|(_, p)| p.is_some())
             .map(|(i, _)| 300 + i)
             .collect();
-        if s.player_equipment {
-            out.extend(560..565);
+        let [armor, offhand] = s.equipment;
+        if armor.is_some() {
+            out.extend(560..564);
         }
+        out.extend(offhand.map(|_| 564));
         Some(out)
     }
     /// How many of those slots `native_screen_slots` lists, without building
     /// it (`Game::slot_count` asks every frame).
     pub(super) fn native_screen_slot_count(&self) -> Option<usize> {
         let s = self.shown_native_screen()?;
+        let [armor, offhand] = s.equipment;
         Some(
             s.screen.slots.iter().filter(|p| p.is_some()).count()
-                + if s.player_equipment { 5 } else { 0 },
+                + if armor.is_some() { 4 } else { 0 }
+                + usize::from(offhand.is_some()),
         )
     }
     /// Top-left of the armour column on the open mod screen, when the menu
-    /// declares `player_equipment`.
+    /// declares `player_equipment` and it shows them.
     pub(super) fn native_screen_armor(&self) -> Option<(f32, f32)> {
-        let s = self.shown_native_screen().filter(|s| s.player_equipment)?;
-        Some((s.screen.armor_x, s.screen.armor_y))
+        let [x, y] = self.shown_native_screen()?.equipment[0]?;
+        Some((x, y))
     }
     /// Top-left of the off-hand slot on the open mod screen, when the menu
-    /// declares `player_equipment`.
+    /// declares `player_equipment` and it shows it.
     pub(super) fn native_screen_offhand(&self) -> Option<(f32, f32)> {
-        let s = self.shown_native_screen().filter(|s| s.player_equipment)?;
-        Some((s.screen.offhand_x, s.screen.offhand_y))
+        let [x, y] = self.shown_native_screen()?.equipment[1]?;
+        Some((x, y))
     }
     /// The first row of the player's inventory on the open mod screen.
     pub(super) fn native_screen_inventory_y(&self) -> Option<f32> {
@@ -4225,7 +4371,7 @@ impl Game<'_> {
             self.settings
                 .mods
                 .info
-                .insert(m.id.clone(), horizon_client::mod_list::ModInfo::of(m, None));
+                .insert(m.id.clone(), horizon_client::mod_list::ModInfo::of(m, package.icon.as_ref()));
             Installed {
                 id: m.id.clone(),
                 title: [m.name.as_str(), " ", m.version.as_str()].concat(),
@@ -4235,10 +4381,28 @@ impl Game<'_> {
                 native: None,
             }
         }));
-        self.settings
-            .mods
-            .installed
-            .retain(|row| !rows.iter().any(|code| code.id == row.id));
+        let refused: Vec<_> = (native.refused().iter())
+            .map(|package| {
+                let m = &package.manifest;
+                self.settings
+                    .mods
+                    .info
+                    .insert(m.id.clone(), horizon_client::mod_list::ModInfo::of(m, package.icon.as_ref()));
+                Installed {
+                    id: m.id.clone(),
+                    title: [m.name.as_str(), " ", m.version.as_str()].concat(),
+                    description: m.description.clone(),
+                    problem: crate::entry::code_refusal(&m.id)
+                        .map(|why| format!("Not loaded: {why}")),
+                    dev: false,
+                    native: None,
+                }
+            })
+            .collect();
+        self.settings.mods.installed.retain(|row| {
+            !(rows.iter().chain(&refused)).any(|code| code.id == row.id)
+        });
+        self.settings.mods.installed.extend(refused);
         for mut row in rows {
             let settings = self.native_page_settings(&row.id);
             let mappings: Vec<KeyMapping> = registered
@@ -4480,6 +4644,12 @@ impl Game<'_> {
             ..m
         })
     }
+    /// Markers native mods put on the minimap this frame.
+    pub(super) fn native_minimap_markers_now(&self) -> Vec<mod_api::MinimapMarker> {
+        let mut markers = Vec::new();
+        self.native_minimap_markers(&mut markers);
+        markers
+    }
 }
 
 /// Whether `rgba` is a whole `width` x `height` image that fits a
@@ -4544,7 +4714,6 @@ fn content_container(block: &str) -> Option<ModContainer> {
         inputs: Vec::new(),
         outputs: Vec::new(),
         menu: Some(id.to_owned()),
-        facing: None,
     })
 }
 
@@ -5159,12 +5328,12 @@ mod tests {
                 registrar
                     .block_entity_part(&kind, Press)
                     .expect("native type");
-                registrar.block_entity_capability(&PROBE, &kind, |_, _, _, offer| {
+                registrar.block_entity_capability_offer(&PROBE, &kind, |_, _, _, offer| {
                     offer.offer(|_, _| Box::new(Marker(6300)));
                 });
                 record_key(&self.keys.shared, kind);
                 let vanilla = registrar.block_entity_type_key("minecraft:chest");
-                registrar.block_entity_capability(&PROBE, &vanilla, |_, _, _, offer| {
+                registrar.block_entity_capability_offer(&PROBE, &vanilla, |_, _, _, offer| {
                     offer.offer(|_, _| Box::new(Marker(26)));
                 });
                 record_key(&self.keys.vanilla, vanilla);
@@ -5233,7 +5402,14 @@ mod tests {
             let error = root.unwrap_err().to_string();
             assert!(error.contains("be_test:shared"), "{error}");
             assert!(error.contains("be_test:missing"), "{error}");
-            assert!(!std::path::Path::new(".horizon-cache").exists());
+            // Nothing was prepared: at most the lock the preparation ran under.
+            for entry in std::fs::read_dir(".horizon-cache/mod-content")
+                .into_iter()
+                .flatten()
+            {
+                let path = entry.unwrap().path();
+                assert_eq!(path.extension(), Some("lock".as_ref()), "{path:?}");
+            }
             return;
         }
         if let Some(id) = unknown {
@@ -6132,7 +6308,7 @@ mod tests {
             block_origin: None,
             block: Some("gtmod:machine".into()),
             screen: mod_api::Screen::default(),
-            player_equipment: false,
+            equipment: [None; 2],
             slot_icons: Vec::new(),
             data: Vec::new(),
             extra: None,
@@ -6140,6 +6316,37 @@ mod tests {
         assert!(s.set_data(4, 1, 7));
         assert!(!s.set_data(3, 1, 99));
         assert_eq!(s.data, [0, 7]);
+    }
+    /// A data slot keeps the i32 `horizon:menu_data` sent, outside a short,
+    /// when that value's `ContainerSetData` short follows; a short that is
+    /// another value's replaces it.
+    #[test]
+    fn mod_screen_data_keeps_a_value_outside_the_short() {
+        let mut s = super::OpenNativeScreen {
+            layout_revision: 0,
+            key: (0, 0, 0),
+            window: 4,
+            block_origin: None,
+            block: Some("gtmod:machine".into()),
+            screen: mod_api::Screen::default(),
+            equipment: [None; 2],
+            slot_icons: Vec::new(),
+            data: Vec::new(),
+            extra: None,
+        };
+        assert!(s.set_data(4, 0, 100_000));
+        assert!(s.set_data(4, 2, i32::MIN));
+        assert!(s.set_short(4, 0, 100_000_i32 as i16));
+        assert!(s.set_short(4, 2, 0));
+        assert_eq!(
+            s.data,
+            [100_000, 0, i32::MIN],
+            "each short is its whole value's"
+        );
+        assert!(s.set_short(4, 0, 7));
+        assert!(s.set_short(4, 1, -5));
+        assert!(!s.set_short(3, 2, 9), "another window's");
+        assert_eq!(s.data, [7, -5, i32::MIN]);
     }
 
     #[test]
@@ -7107,7 +7314,7 @@ pub(super) mod particle_count_tests {
 id = "particle_frame"
 name = "Particle Frame"
 version = "1.0.0"
-api = "0.1"
+api = "0.2"
 [material]
 file = "material.wgsl"
 [[particle_lights]]
@@ -7128,6 +7335,7 @@ color = [0.0, 1.0, 0.0]
                 .unwrap()
                 .set_native_shader_pack(Some((
                     report,
+                    Vec::new(),
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),

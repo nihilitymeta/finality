@@ -90,7 +90,7 @@ pub(in crate::gfx) fn written_quad_indices(
     buffer
 }
 
-fn quad_index_data(quads: u32) -> Vec<u32> {
+pub(in crate::gfx) fn quad_index_data(quads: u32) -> Vec<u32> {
     (0..quads)
         .flat_map(|q| {
             let b = q * 4;
@@ -103,7 +103,7 @@ fn quad_index_data(quads: u32) -> Vec<u32> {
 /// size rounded up to `COPY_BUFFER_ALIGNMENT`, the data written through the mapping the
 /// creation takes. `None` when the device refuses the buffer, which `create_buffer_init`
 /// reports by panicking on the mapped range instead.
-fn filled(
+pub(in crate::gfx) fn filled(
     device: &wgpu::Device,
     label: &str,
     contents: &[u8],

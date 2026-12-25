@@ -36,15 +36,35 @@ impl Game<'_> {
         {
             return;
         }
-        // `LevelRenderer`'s playerCompiledSectionCallback: the section holding
-        // the camera is there (the column is lit, as meshing needs).
-        let (cx, cz) = (
-            (player.position.x.floor() as i32) >> 4,
-            (player.position.z.floor() as i32) >> 4,
-        );
-        let section_ready = self.streaming.is_lit(cx, cz);
+        // `LevelRenderer`'s `playerCompiledSectionCallback` / `isSectionCompiledAndVisible`:
+        // wait until the section holding the camera has been compiled and faded in to >= 0.3.
+        // Without a renderer (headless / tests / dedicated server), fall back to the lit-column check.
+        // The renderer only meshes a section once its column and the eight around it are lit, so
+        // this also waits for those neighbours; the tracker's timeout still lets the player in.
+        // Vanilla reads the interpolated render camera; this uses the player's eye, which is
+        // the same block unless a third-person camera crosses a section edge.
+        let bx = player.position.x.floor() as i32;
+        let bz = player.position.z.floor() as i32;
         let camera_y = (player.position.y + f64::from(self.eye)).floor() as i32;
         let shape = self.world.shape;
+        let (column, eye) = ((bx >> 4, bz >> 4), [bx, camera_y, bz]);
+        let lit = self.streaming.is_lit(column.0, column.1);
+        let section_ready = match self.renderer.as_mut() {
+            Some(renderer) => {
+                // A limbo may send the player's chunk alone, whose sections no mesh job takes.
+                let air = lit
+                    && self.world.chunks.get(&column).is_some_and(|chunk| {
+                        chunk
+                            .section_index(camera_y)
+                            .is_some_and(|sy| chunk.sections[sy].is_uniform(self.world.air.0))
+                    });
+                if air {
+                    renderer.compile_air_section(eye);
+                }
+                renderer.is_section_compiled_and_visible(eye, self.settings.chunk_fade)
+            }
+            None => lit,
+        };
         let check = horizon_client::level_loading::PlayerCheck {
             outside_build_height: camera_y < shape.min_y || camera_y >= shape.min_y + shape.height,
             spectator: player.spectator,
@@ -81,6 +101,17 @@ impl Game<'_> {
 
     /// One client tick while connected (Minecraft.tick with a ClientLevel).
     pub(super) fn tick_remote_body(&mut self) -> Result<()> {
+        // ServerReconfigScreen still counts down to its disconnect button.
+        // There is no ClientLevel or game mode to tick until Login, even
+        // after the connection has switched back to the Play protocol.
+        if self
+            .remote
+            .as_ref()
+            .is_some_and(|r| r.reconfiguring.is_some())
+        {
+            self.ticks += 1;
+            return Ok(());
+        }
         self.tick_remote_level()?;
         // Its rockets tick after the player (even waiting for chunks), then ParticleEngine.tick.
         self.tick_own_rockets();
@@ -169,7 +200,9 @@ impl Game<'_> {
         }
         self.tick_subtitles();
         self.tick_client_load();
-
+        // Gui.tick: a dead player with no screen open gets the death screen,
+        // or its respawn, also when the level loading screen has just closed.
+        self.tick_remote_dead_player()?;
         // Those added before it tick before it: their pushes reach this move.
         let pushed = pushed_after.add_vector(self.remote_pushes(true));
         let sprint_window = self.settings.sprint_window;
@@ -307,9 +340,19 @@ impl Game<'_> {
         // Before the tick, and a rider's toggle in `remote_ride`.
         let was_flying = self.player.as_ref().is_some_and(|p| p.flying);
         self.sync_player_body();
+        // A dead player stays where it died, as on the death screen: also
+        // while the respawn it asked for is on its way (the server hides the
+        // screen), or while another screen is still open. It must not be
+        // driven by its vehicle either.
+        let dead = self.screen == Screen::Dead
+            || self
+                .player
+                .as_ref()
+                .is_some_and(|p| p.health.dead_or_dying());
         // Entity.rideTick runs the player's travel before seating it.
         let had_vehicle = self.riding.is_some();
-        let riding = self.screen != Screen::Dead && self.remote_ride(keys, sprint_window)?;
+        // A passenger moves with its vehicle (Entity.rideTick), not by itself.
+        let riding = !dead && self.remote_ride(keys, sprint_window)?;
         // An unavailable seat makes remote_ride detach and walk this tick.
         // We skipped collecting walking obstacles while still mounted.
         let entity_collisions = if had_vehicle && self.riding.is_none() {
@@ -323,9 +366,12 @@ impl Game<'_> {
         let Some(player) = self.player.as_mut() else {
             return Ok(());
         };
+        // `Entity.isPassenger()` for this tick, from the vehicle the player
+        // rides (as a guest turn sets it from the guest's vehicle): the
+        // flying fall reset in `Player.aiStep` and the swim gate read it.
+        player.is_passenger = riding;
         if !riding {
             player.fluids.boat = None;
-            player.is_passenger = false;
         }
         if !riding && !self.replay.playing() {
             self.previous_position = player.position;
@@ -345,7 +391,6 @@ impl Game<'_> {
             self.ui.death_time += 1;
         }
         let was_gliding = was_gliding_before_hook.unwrap_or(player.fall_flying);
-        let dead = self.screen == Screen::Dead;
         // LivingEntity.isImmobile: a sleeper lies still, even if its bed's
         // shape is unavailable here; only the server decides when to wake.
         if sleeping.is_some() {
@@ -389,7 +434,8 @@ impl Game<'_> {
                     if bypass_square_movement {
                         motion.controlled_simulation_tick_with_linear_stick(keys, sprint_window)?;
                     } else {
-                        motion.controlled_simulation_tick_with_sprint_window(keys, sprint_window)?;
+                        motion
+                            .controlled_simulation_tick_with_sprint_window(keys, sprint_window)?;
                     }
                     Ok(())
                 })

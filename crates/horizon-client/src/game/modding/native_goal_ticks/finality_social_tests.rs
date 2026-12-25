@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 #[test]
-#[ignore = "requires prepared 26.3 data"]
+#[ignore = "requires prepared vanilla data"]
 fn finality_rotation_pose_reaches_luau_goal() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("scripts")).unwrap();
@@ -46,6 +46,7 @@ kit.mod("pose_probe"):entity("minecraft:cow"):goals({{1, kit.Goal({
         let mut world = game.mob_world_base(&[]);
         world.goal_host = Some(game);
         let mut backend = GoalCx {
+            blows: None,
             m: &mut cow,
             w: &world,
             host: game,
@@ -55,7 +56,7 @@ kit.mod("pose_probe"):entity("minecraft:cow"):goals({{1, kit.Goal({
 }
 
 #[test]
-#[ignore = "requires prepared 26.3 data"]
+#[ignore = "requires prepared vanilla data"]
 fn finality_perception_load() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("scripts")).unwrap();
@@ -175,6 +176,7 @@ kit.mod("probe"):entity("minecraft:cow"):goals({{1, kit.Goal({
                         .zip(&mut goals)
                     {
                         let mut backend = GoalCx {
+                            blows: None,
                             m: cow,
                             w: &world,
                             host: game,
@@ -207,7 +209,7 @@ kit.mod("probe"):entity("minecraft:cow"):goals({{1, kit.Goal({
 }
 
 #[test]
-#[ignore = "requires prepared 26.3 data"]
+#[ignore = "requires prepared vanilla data"]
 fn finality_social_populated_goals() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("scripts")).unwrap();
@@ -295,6 +297,7 @@ cow:goals({{1, kit.Goal({
                 .zip(&mut goals)
             {
                 let mut backend = GoalCx {
+                    blows: None,
                     m: cow,
                     w: &world,
                     host: game,
@@ -322,7 +325,7 @@ cow:goals({{1, kit.Goal({
 /// lookup behind every voxel. Each of 100 cows checks up to 24 neighbours per
 /// callback; tick 1 also proves the per-callback ray budget raises an error.
 #[test]
-#[ignore = "requires prepared 26.3 data"]
+#[ignore = "requires prepared vanilla data"]
 fn finality_los_populated_goals() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("scripts")).unwrap();
@@ -343,7 +346,7 @@ kit.mod("los_probe"):entity("minecraft:cow"):goals({{1, kit.Goal({
                 if not good then err = e break end
                 ok += 1
             end
-            assert(ok == 32 and err and string.find(err, "budget", 1, true), tostring(err))
+            assert(ok == 32 and err and string.find(tostring(err), "budget", 1, true), tostring(err))
             return true
         end
         local checked = 0
@@ -399,14 +402,16 @@ kit.mod("los_probe"):entity("minecraft:cow"):goals({{1, kit.Goal({
                 .zip(&mut goals)
             {
                 let mut backend = GoalCx {
+                    blows: None,
                     m: cow,
                     w: &world,
                     host: game,
                 };
                 assert!(
                     goal.can_use(&mut GoalContext::new(&mut backend)),
-                    "tick {tick}, cow {}",
-                    cow.id
+                    "tick {tick}, cow {}: {:?}",
+                    cow.id,
+                    rt.lock().unwrap().bridge().lock().unwrap().last_error
                 );
             }
             if tick >= 5 {

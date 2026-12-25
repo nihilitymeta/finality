@@ -177,6 +177,10 @@ export type GoalMob = Mob & {
     emit_signal: (self: GoalMob, kind: string, options: SignalOptions) -> boolean,
     signals: (self: GoalMob, kind: string?) -> { SocialSignal },
     reachable_area: (self: GoalMob, max_cost: number, options: ReachableAreaOptions?) -> ReachableArea?,
+    -- The mob's own melee blow, dealt later in the same tick: its attack damage, held weapon and
+    -- knockback. It checks neither reach nor a cooldown and does not swing the arm: do that in the goal.
+    -- The last call in a callback counts. Nothing happens if the mob may not attack the target.
+    attack: (self: GoalMob, target: number | NearbyEntity | PlayerInfo) -> (),
 }
 
 export type GoalDef = {

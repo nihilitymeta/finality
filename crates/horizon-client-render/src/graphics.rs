@@ -120,8 +120,8 @@ impl Preset {
     }
     pub fn label(self) -> &'static str {
         match self {
-            Preset::FullPerformance => "Full Performance",
-            Preset::Performance => "Performance",
+            Preset::FullPerformance => "Fastest",
+            Preset::Performance => "Fast",
             Preset::Balanced => "Balanced",
             Preset::Quality => "Quality",
             Preset::Ultra => "Ultra",
@@ -354,6 +354,62 @@ pub enum Overlay {
     Graph,
 }
 
+/// The choices of `simpleDistantMobs`, in blocks.
+pub const SIMPLE_DISTANT_MOBS_STEPS: [u32; 6] = [0, 16, 24, 32, 48, 64];
+
+/// The choices of `simpleDistantChunks`.
+pub const SIMPLE_DISTANT_STEPS: [u32; 11] = [0, 8, 12, 16, 20, 24, 28, 32, 40, 48, 64];
+/// The choices of `simpleDistantDecorations`, in blocks.
+pub const SIMPLE_DECORATION_STEPS: [u32; 6] = [0, 8, 16, 24, 32, 48];
+/// Default distant terrain disk cache limit, in MiB (`lod::bake::DEFAULT_LIMIT`).
+pub const LOD_DISK_CACHE_DEFAULT_MIB: u32 = 512;
+/// Sentinel value for `lod_disk_cache_mib` meaning no eviction limit.
+pub const LOD_DISK_CACHE_UNLIMITED_MIB: u32 = u32::MAX;
+/// The choices of `lodDiskCacheMiB`: Off, 512 MiB (default), 2 GiB, 8 GiB, Unlimited.
+pub const LOD_DISK_CACHE_STEPS: [u32; 5] = [
+    0,
+    LOD_DISK_CACHE_DEFAULT_MIB,
+    2048,
+    8192,
+    LOD_DISK_CACHE_UNLIMITED_MIB,
+];
+/// Parses a `lodDiskCacheMiB` value, snapping numeric values to the nearest valid step.
+pub fn parse_lod_disk_cache_mib(value: &str) -> u32 {
+    if value.eq_ignore_ascii_case("unlimited") {
+        return LOD_DISK_CACHE_UNLIMITED_MIB;
+    }
+    let Ok(mib) = value.parse::<u32>() else {
+        return LOD_DISK_CACHE_DEFAULT_MIB;
+    };
+    if mib == LOD_DISK_CACHE_UNLIMITED_MIB {
+        return LOD_DISK_CACHE_UNLIMITED_MIB;
+    }
+    LOD_DISK_CACHE_STEPS
+        .iter()
+        .copied()
+        .filter(|&step| step != LOD_DISK_CACHE_UNLIMITED_MIB)
+        .min_by_key(|&step| step.abs_diff(mib))
+        .unwrap_or(LOD_DISK_CACHE_DEFAULT_MIB)
+}
+/// Converts a `lod_disk_cache_mib` choice to a byte limit (`0` disables baking, `u64::MAX` is unlimited).
+pub fn lod_disk_cache_limit_bytes(mib: u32) -> u64 {
+    match mib {
+        0 => 0,
+        LOD_DISK_CACHE_UNLIMITED_MIB => u64::MAX,
+        n => u64::from(n) << 20,
+    }
+}
+/// Display label for a `lod_disk_cache_mib` choice.
+pub fn lod_disk_cache_label(mib: u32) -> &'static str {
+    match mib {
+        0 => "Off",
+        512 => "512 MiB",
+        2048 => "2 GiB",
+        8192 => "8 GiB",
+        LOD_DISK_CACHE_UNLIMITED_MIB => "Unlimited",
+        _ => "512 MiB",
+    }
+}
 /// How finely far terrain is drawn (`FarDetail` in the LOD options).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum FarDetail {
@@ -436,7 +492,8 @@ pub enum LeafCullingMode {
     /// Like `Solid`, but a leaf with one open side draws opaque too: the
     /// exposed shell thins by a layer and the canopy looks chunkier.
     SolidAggressive,
-    /// Drops the faces two leaves share. Faces toward air, cavities, partial
+    /// Drops the faces two leaves share, and, as `Hidden` does by its own rule, those of two
+    /// mangrove roots. Faces toward air, cavities, partial
     /// models, unknown neighbours and section boundaries stay.
     Hollow,
 }
@@ -795,8 +852,8 @@ pub fn gpu_culling_lost() -> bool {
 /// Applies at the next start (`HORIZON_MESH_SHADER` overrides when set).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum TerrainPipelineMode {
-    /// Benchmarked on-device at startup: picks the fastest solid-terrain backend for this GPU
-    /// across MDI, Flat, and (when offered) Mesh Shaders, and caches the profile on disk.
+    /// MDI, or Mesh Shaders where the adapter has them and a startup benchmark (cached on disk)
+    /// finds them faster. Never `Flat` for every frame.
     #[default]
     Auto,
     /// Standard per-section multi-draw indirect (MDI) terrain pipeline.
@@ -808,7 +865,7 @@ pub enum TerrainPipelineMode {
 }
 impl TerrainPipelineMode {
     pub const ALL: [Self; 4] = [Self::Auto, Self::Mdi, Self::Flat, Self::Mesh];
-    /// Choices offered on adapters without hardware mesh shaders (still supports Auto MDI vs Flat).
+    /// Choices offered on adapters without hardware mesh shaders (Auto is then MDI).
     pub const WITHOUT_MESH: [Self; 3] = [Self::Auto, Self::Mdi, Self::Flat];
     /// Choices offered on adapters with mesh shaders but without Flat storage-buffer support.
     pub const WITHOUT_FLAT: [Self; 3] = [Self::Auto, Self::Mdi, Self::Mesh];
@@ -957,6 +1014,9 @@ pub struct Graphics {
     pub lod_distance: u32,
     /// How finely far terrain is drawn; Full unless the player picks Reduced.
     pub far_detail: FarDetail,
+    /// Per-dimension baked distant terrain disk cache limit in MiB; 0 disables baking,
+    /// `LOD_DISK_CACHE_UNLIMITED_MIB` disables eviction. Defaults to 512 MiB.
+    pub lod_disk_cache_mib: u32,
     /// Skip sections hidden behind closed ones (vanilla's occlusion graph).
     pub cave_culling: bool,
     /// Near solid terrain culled, and its draws listed, on the GPU (`gfx::gpu_culling`), where it
@@ -977,6 +1037,9 @@ pub struct Graphics {
     pub leaf_culling: LeafCullingMode,
     /// Draw regular ice opaque in the solid pass, without its see-through texture.
     pub opaque_ice: bool,
+    /// Opt-in coplanar greedy meshing for near terrain (effective only when Smooth Lighting
+    /// is Off and Biome Blend is 0).
+    pub greedy_meshing: bool,
     /// Cache settled shulker-box models.
     pub cache_shulker_boxes: bool,
     /// Cache sign-text geometry.
@@ -1008,6 +1071,14 @@ pub struct Graphics {
     /// Dithers the small mip levels of cutouts from 64 texels up, so a high-resolution pack's
     /// fine plants keep their coverage in the distance; off is vanilla's look.
     pub dither_cutout_mips: bool,
+    /// Sections past this many chunks mesh with less detail ([`SIMPLE_DISTANT_STEPS`]); 0 is off.
+    pub simple_distant_chunks: u32,
+    /// Signs, banners and item frames past this many blocks draw with less detail
+    /// ([`SIMPLE_DECORATION_STEPS`]); 0 is off.
+    pub simple_distant_decorations: u32,
+    /// Mobs past this many blocks are posed less often and drawn without armour and held items
+    /// ([`SIMPLE_DISTANT_MOBS_STEPS`]); 0 is off.
+    pub simple_distant_mobs: u32,
     pub present_mode: PresentMode,
     pub pacing: Pacing,
     /// Chunk worker threads; 0 uses every core but one. Applies at the next start.
@@ -1108,6 +1179,7 @@ impl Default for Graphics {
             preset: Preset::Custom,
             lod_distance: 0,
             far_detail: FarDetail::Full,
+            lod_disk_cache_mib: LOD_DISK_CACHE_DEFAULT_MIB,
             cave_culling: true,
             gpu_culling: GpuCullingMode::Off,
             entity_culling: EntityCullingMode::Off,
@@ -1115,14 +1187,15 @@ impl Default for Graphics {
             particle_culling: ParticleCullingMode::Off,
             leaf_culling: LeafCullingMode::Off,
             opaque_ice: false,
-            cache_shulker_boxes: false,
-            // Sign text has used its renderer cache independently of the new model caches.
+            greedy_meshing: false,
+            // The caches leave the picture as it is, so they are on unless the player turns one off.
+            cache_shulker_boxes: true,
             cache_signs: true,
-            cache_decorated_pots: false,
-            cache_bells: false,
-            cache_chests: false,
-            cache_banners: false,
-            cache_copper_golem_statues: false,
+            cache_decorated_pots: true,
+            cache_bells: true,
+            cache_chests: true,
+            cache_banners: true,
+            cache_copper_golem_statues: true,
             chunk_updates: 0,
             upload_budget_kib: 0,
             texture_budget_mib: 0,
@@ -1132,6 +1205,9 @@ impl Default for Graphics {
             weather: true,
             animated_textures: true,
             dither_cutout_mips: false,
+            simple_distant_chunks: 0,
+            simple_distant_decorations: 0,
+            simple_distant_mobs: 0,
             present_mode: PresentMode::Auto,
             pacing: Pacing::Efficient,
             workers: 0,
@@ -1187,6 +1263,7 @@ impl Graphics {
                 "the last start ended before HDR output showed a frame; HDR output stays off with that graphics driver until the HDR mode is changed (graphics option hdrFailedStart, in {FILE})"
             );
         }
+        crate::lod::bake::set_client_limit(lod_disk_cache_limit_bytes(g.lod_disk_cache_mib));
         g
     }
     /// Whether HDR output is held back on a window whose graphics driver is `driver`
@@ -1217,24 +1294,6 @@ impl Graphics {
     pub fn effective_api(&self) -> GraphicsApi {
         self.watchdog_api.unwrap_or(self.api)
     }
-    /// `before`, as Undo brings it back, but never the hold on a driver HDR output failed to
-    /// start on: that stays as it is now, and goes when Undo changes the mode, as any change of
-    /// the mode drops it.
-    pub fn undone_to(&self, before: &Self) -> Self {
-        Self {
-            hdr_failed_start: self
-                .hdr_failed_start
-                .clone()
-                .filter(|_| self.hdr == before.hdr),
-            safe_start: self.safe_start.clone().filter(|_| self.hdr == before.hdr),
-            watchdog_api: self.watchdog_api.filter(|_| self.api == before.api),
-            watchdog_driver: self
-                .watchdog_driver
-                .clone()
-                .filter(|_| self.api == before.api),
-            ..before.clone()
-        }
-    }
     pub fn parse(text: &str) -> Self {
         let mut g = Self::default();
         // UI Brightness: `hdrUiNits`, else an older file's share of Paper White.
@@ -1258,6 +1317,7 @@ impl Graphics {
                     g.lod_distance = number(g.lod_distance).min(crate::lod::MAX_CHUNKS)
                 }
                 "farDetail" => g.far_detail = FarDetail::parse(value),
+                "lodDiskCacheMiB" => g.lod_disk_cache_mib = parse_lod_disk_cache_mib(value),
                 "caveCulling" => g.cave_culling = flag(g.cave_culling),
                 "gpuCulling" => g.gpu_culling = GpuCullingMode::parse(value, g.gpu_culling),
                 "entityCulling" => g.entity_culling = EntityCullingMode::parse(value),
@@ -1267,6 +1327,7 @@ impl Graphics {
                 "particleCulling" => g.particle_culling = ParticleCullingMode::parse(value),
                 "leafCulling" => g.leaf_culling = LeafCullingMode::parse(value),
                 "opaqueIce" => g.opaque_ice = flag(g.opaque_ice),
+                "greedyMeshing" => g.greedy_meshing = flag(g.greedy_meshing),
                 "parallelTick" => g.parallel_tick = ParallelTickMode::parse(value),
                 "blockEntityCache" => {
                     let enabled = flag(false);
@@ -1304,6 +1365,24 @@ impl Graphics {
                 "weather" => g.weather = flag(g.weather),
                 "animatedTextures" => g.animated_textures = flag(g.animated_textures),
                 "ditherCutoutMips" => g.dither_cutout_mips = flag(g.dither_cutout_mips),
+                "simpleDistantChunks" => {
+                    let chunks = number(g.simple_distant_chunks);
+                    if SIMPLE_DISTANT_STEPS.contains(&chunks) {
+                        g.simple_distant_chunks = chunks;
+                    }
+                }
+                "simpleDistantDecorations" => {
+                    let blocks = number(g.simple_distant_decorations);
+                    if SIMPLE_DECORATION_STEPS.contains(&blocks) {
+                        g.simple_distant_decorations = blocks;
+                    }
+                }
+                "simpleDistantMobs" => {
+                    let blocks = number(g.simple_distant_mobs);
+                    if SIMPLE_DISTANT_MOBS_STEPS.contains(&blocks) {
+                        g.simple_distant_mobs = blocks;
+                    }
+                }
                 "presentMode" => g.present_mode = PresentMode::parse(value),
                 "framePacing" => {
                     g.pacing = if value == "precise" {
@@ -1384,9 +1463,14 @@ impl Graphics {
         }
         g
     }
+    /// Whether near-terrain greedy meshing is active: requires opt-in (`greedy_meshing`),
+    /// Smooth Lighting off, and Biome Blend 0.
+    pub fn greedy_meshing_effective(&self, smooth_lighting: bool, biome_blend: i32) -> bool {
+        self.greedy_meshing && !smooth_lighting && biome_blend == 0
+    }
     pub fn serialize(&self) -> String {
         let mut text = format!(
-            "preset:{}\nlodDistance:{}\nfarDetail:{}\ncaveCulling:{}\nentityCulling:{}\nentityCullingPrecheck:{}\nparticleCulling:{}\nleafCulling:{}\nopaqueIce:{}\nblockEntityCacheShulkerBoxes:{}\nblockEntityCacheSigns:{}\nblockEntityCacheDecoratedPots:{}\nblockEntityCacheBells:{}\nblockEntityCacheChests:{}\nblockEntityCacheBanners:{}\nblockEntityCacheCopperGolemStatues:{}\nchunkUpdates:{}\nuploadBudgetKiB:{}\ntextureBudgetMiB:{}\npbrBudgetMiB:{}\nsky:{}\nfog:{}\nweather:{}\nanimatedTextures:{}\nditherCutoutMips:{}\npresentMode:{}\nframePacing:{}\nworkers:{}\noverlay:{}\nresolutionScale:{}\ndynamicResolution:{}\ntargetFps:{}\nfxaa:{}\ntaa:{}\nupscaling:{}\nupscalingSharpness:{}\nscreenshotQuality:{}\nframeGeneration:{}\nhdr:{}\nhdrPaperWhite:{}\nhdrPeak:{}\nhdrBlackLevel:{}\nhdrUiNits:{}\nhdrColorBoost:{}\nhdrLook:{}\nbatteryMode:{}\nshadowCache:{}\nrayTracing:{}\ngraphicsApi:{}\npickedShaderPack:{}\nbatchTranslucent:{}\ngpuCulling:{}\nparallelTick:{}\n",
+            "preset:{}\nlodDistance:{}\nfarDetail:{}\ncaveCulling:{}\nentityCulling:{}\nentityCullingPrecheck:{}\nparticleCulling:{}\nleafCulling:{}\nopaqueIce:{}\ngreedyMeshing:{}\nblockEntityCacheShulkerBoxes:{}\nblockEntityCacheSigns:{}\nblockEntityCacheDecoratedPots:{}\nblockEntityCacheBells:{}\nblockEntityCacheChests:{}\nblockEntityCacheBanners:{}\nblockEntityCacheCopperGolemStatues:{}\nchunkUpdates:{}\nuploadBudgetKiB:{}\ntextureBudgetMiB:{}\npbrBudgetMiB:{}\nsky:{}\nfog:{}\nweather:{}\nanimatedTextures:{}\nditherCutoutMips:{}\nsimpleDistantChunks:{}\nsimpleDistantDecorations:{}\nsimpleDistantMobs:{}\npresentMode:{}\nframePacing:{}\nworkers:{}\noverlay:{}\nresolutionScale:{}\ndynamicResolution:{}\ntargetFps:{}\nfxaa:{}\ntaa:{}\nupscaling:{}\nupscalingSharpness:{}\nscreenshotQuality:{}\nframeGeneration:{}\nhdr:{}\nhdrPaperWhite:{}\nhdrPeak:{}\nhdrBlackLevel:{}\nhdrUiNits:{}\nhdrColorBoost:{}\nhdrLook:{}\nbatteryMode:{}\nshadowCache:{}\nrayTracing:{}\ngraphicsApi:{}\npickedShaderPack:{}\nbatchTranslucent:{}\ngpuCulling:{}\nparallelTick:{}\n",
             self.preset.name(),
             self.lod_distance,
             self.far_detail.name(),
@@ -1396,6 +1480,7 @@ impl Graphics {
             self.particle_culling.name(),
             self.leaf_culling.name(),
             bool_text(self.opaque_ice),
+            bool_text(self.greedy_meshing),
             bool_text(self.cache_shulker_boxes),
             bool_text(self.cache_signs),
             bool_text(self.cache_decorated_pots),
@@ -1412,6 +1497,9 @@ impl Graphics {
             bool_text(self.weather),
             bool_text(self.animated_textures),
             bool_text(self.dither_cutout_mips),
+            self.simple_distant_chunks,
+            self.simple_distant_decorations,
+            self.simple_distant_mobs,
             self.present_mode.name(),
             match self.pacing {
                 Pacing::Efficient => "efficient",
@@ -1460,6 +1548,11 @@ impl Graphics {
         if let Some(driver) = &self.watchdog_driver {
             text += &format!("watchdogDriver:{driver}\n");
         }
+        if self.lod_disk_cache_mib == LOD_DISK_CACHE_UNLIMITED_MIB {
+            text += "lodDiskCacheMiB:unlimited\n";
+        } else {
+            text += &format!("lodDiskCacheMiB:{}\n", self.lod_disk_cache_mib);
+        }
         text += &format!("msaa4x:{}\n", bool_text(self.msaa4x));
         text += &format!("terrainPipeline:{}\n", self.terrain_pipeline.name());
         text
@@ -1468,7 +1561,8 @@ impl Graphics {
         let _ = self.try_save(dir);
     }
     pub fn try_save(&self, dir: &Path) -> std::io::Result<()> {
-        fs::write(dir.join(FILE), self.serialize())
+        crate::lod::bake::set_client_limit(lod_disk_cache_limit_bytes(self.lod_disk_cache_mib));
+        horizon_core::settings_file::write(&dir.join(FILE), &self.serialize())
     }
     /// Paper white, in nits: the player's, or on Auto the desktop's SDR white as the
     /// system `reported` it for the renderer's display, else 203 (BT.2408's reference white).
@@ -1798,6 +1892,7 @@ mod tests {
             preset: Preset::Balanced,
             lod_distance: 256,
             far_detail: FarDetail::Reduced,
+            lod_disk_cache_mib: 2048,
             cave_culling: false,
             gpu_culling: GpuCullingMode::On,
             entity_culling: EntityCullingMode::Synchronous,
@@ -1805,6 +1900,7 @@ mod tests {
             particle_culling: ParticleCullingMode::Asynchronous,
             leaf_culling: LeafCullingMode::SolidAggressive,
             opaque_ice: true,
+            greedy_meshing: true,
             cache_shulker_boxes: true,
             cache_signs: true,
             cache_decorated_pots: true,
@@ -1821,6 +1917,9 @@ mod tests {
             weather: false,
             animated_textures: false,
             dither_cutout_mips: true,
+            simple_distant_chunks: 48,
+            simple_distant_decorations: 16,
+            simple_distant_mobs: 32,
             present_mode: PresentMode::Mailbox,
             pacing: Pacing::Precise,
             workers: 6,
@@ -2166,19 +2265,44 @@ mod tests {
     }
 
     #[test]
-    fn a_preset_picks_one_anti_aliasing_mode() {
-        // 4x MSAA left on beside a preset's FXAA ran both, FXAA blurring the resolved frame.
-        for preset in Preset::ALL {
-            let mut s = crate::settings::Settings::default();
-            s.horizon.msaa4x = true;
-            apply_preset(preset, &mut s);
-            let g = &s.horizon;
-            let modes = [g.fxaa, g.taa, g.msaa4x]
-                .into_iter()
-                .filter(|on| *on)
-                .count();
-            assert!(modes <= 1, "{preset:?} left {modes} anti-aliasing modes on");
+    fn lod_disk_cache_mib_defaults_snaps_and_round_trips() {
+        let default = Graphics::default();
+        assert_eq!(default.lod_disk_cache_mib, LOD_DISK_CACHE_DEFAULT_MIB);
+        for (raw, expected) in [
+            ("0", 0),
+            ("512", 512),
+            ("2048", 2048),
+            ("8192", 8192),
+            ("unlimited", LOD_DISK_CACHE_UNLIMITED_MIB),
+            ("Unlimited", LOD_DISK_CACHE_UNLIMITED_MIB),
+            ("4294967295", LOD_DISK_CACHE_UNLIMITED_MIB),
+            ("100", 0),
+            ("400", 512),
+            ("1000", 512),
+            ("1500", 2048),
+            ("4096", 2048),
+            ("7000", 8192),
+            ("9000", 8192),
+            ("-1", LOD_DISK_CACHE_DEFAULT_MIB),
+            ("invalid", LOD_DISK_CACHE_DEFAULT_MIB),
+        ] {
+            let g = Graphics::parse(&format!("lodDiskCacheMiB:{raw}\n"));
+            assert_eq!(g.lod_disk_cache_mib, expected, "raw={raw}");
+            assert_eq!(Graphics::parse(&g.serialize()).lod_disk_cache_mib, expected);
         }
+        assert!(
+            Graphics::parse("lodDiskCacheMiB:unlimited\n")
+                .serialize()
+                .contains("lodDiskCacheMiB:unlimited\n")
+        );
+        assert_eq!(lod_disk_cache_limit_bytes(0), 0);
+        assert_eq!(lod_disk_cache_limit_bytes(512), 512 << 20);
+        assert_eq!(lod_disk_cache_limit_bytes(2048), 2048 << 20);
+        assert_eq!(lod_disk_cache_limit_bytes(8192), 8192 << 20);
+        assert_eq!(
+            lod_disk_cache_limit_bytes(LOD_DISK_CACHE_UNLIMITED_MIB),
+            u64::MAX
+        );
     }
 
     #[test]

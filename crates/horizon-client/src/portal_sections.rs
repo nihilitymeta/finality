@@ -37,6 +37,11 @@ impl PortalSections {
         self.holding.clear();
         self.synced = None;
     }
+    /// Gives back the room the tables kept from a larger view.
+    pub fn shrink_to_fit(&mut self) {
+        self.chunks.shrink_to_fit();
+        self.holding.shrink_to_fit();
+    }
     /// Whether any resident chunk of `chunks` has a portal state in a section's palette
     /// (what scanning every chunk with [`Self::get`] answers), read again only for the
     /// chunks touched since the last ask: none, in a level where nothing was written.
@@ -57,6 +62,7 @@ impl PortalSections {
             }
             None => {
                 self.holding.clear();
+                self.chunks.retain(|key, _| chunks.contains_key(key));
                 for (&key, chunk) in chunks.iter() {
                     if !self.get(key, chunk, &mut portal).is_empty() {
                         self.holding.insert(key);
@@ -68,13 +74,15 @@ impl PortalSections {
         !self.holding.is_empty()
     }
     fn read(&mut self, chunks: &ChunkMap, key: (i32, i32), portal: &mut impl FnMut(u32) -> bool) {
-        match chunks.get(&key) {
-            Some(chunk) if !self.get(key, chunk, &mut *portal).is_empty() => {
-                self.holding.insert(key);
-            }
-            _ => {
-                self.holding.remove(&key);
-            }
+        let Some(chunk) = chunks.get(&key) else {
+            // Its weak handle would keep the unloaded chunk's allocation for good.
+            self.remove(&key);
+            return;
+        };
+        if self.get(key, chunk, &mut *portal).is_empty() {
+            self.holding.remove(&key);
+        } else {
+            self.holding.insert(key);
         }
     }
     pub fn remove(&mut self, key: &(i32, i32)) {
@@ -276,6 +284,10 @@ mod tests {
                 let expected = scan(&chunks, &mut reference);
                 positives += usize::from(expected);
                 assert_eq!(cache.any(&chunks, portal), expected, "step {step}");
+                assert!(
+                    cache.chunks.keys().all(|key| chunks.contains_key(key)),
+                    "step {step}: an unloaded chunk is still cached"
+                );
             }
         }
         assert!(
@@ -375,6 +387,33 @@ mod tests {
             at(15, MIN_Y + 47, 15),
             pred
         ));
+    }
+
+    /// A weak handle keeps the chunk's whole allocation, so a cache that kept one for each chunk
+    /// that was ever loaded grew with the area a server had generated.
+    #[test]
+    fn any_lets_go_of_unloaded_chunks() {
+        let portal = |id: u32| id == 7;
+        // Few unloads between two asks, then more than the map lists.
+        for count in [10, 20_000] {
+            let mut chunks = ChunkMap::default();
+            let mut cache = PortalSections::default();
+            let first = Arc::new(Chunk::empty(0, 0));
+            chunks.insert((0, 0), first.clone());
+            assert!(!cache.any(&chunks, portal));
+            assert_eq!(Arc::weak_count(&first), 1);
+            let shared = Arc::new(Chunk::empty(1, 0));
+            for x in 1..count {
+                chunks.insert((x, 0), shared.clone());
+            }
+            assert!(!cache.any(&chunks, portal));
+            for x in 0..count {
+                chunks.remove(&(x, 0));
+            }
+            assert!(!cache.any(&chunks, portal));
+            assert_eq!(Arc::weak_count(&first), 0);
+            assert!(cache.chunks.is_empty());
+        }
     }
 
     /// A write through `values_mut` or a `clear` right after an ask that had read every touch

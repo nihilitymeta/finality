@@ -4,8 +4,8 @@ Interaction.addAdditionalSaveData	port	crates/horizon-client/src/game/items/inte
 Interaction.onSyncedDataUpdated	port	crates/horizon-client/src/game/items/interactions.rs::RemoteInteraction::metadata	DATA_WIDTH 8, DATA_HEIGHT 9, DATA_RESPONSE 10
 Interaction.skipAttackInteraction	inline	crates/horizon-client/src/game/network/remote_vehicles.rs::Game::remote_object_hit	false: an attack click picks the box like any entity, and the box ignores the hurt on the server
 Interaction.interact	port	crates/horizon-client/src/game/network/remote/interaction_prediction.rs::Game::remote_use_entity	SUCCESS when the response is set (the arm swings), CONSUME otherwise; both end the click and nothing behind the box is used
-Interaction.getLastAttacker	missing		client copy only: the server keeps the attack targets; a client's copy answers only the click
-Interaction.getTarget	missing		client copy only: the server keeps the attack targets; a client's copy answers only the click
+Interaction.getLastAttacker	inline	crates/horizon-client/src/game/administration/commands/execute.rs::Game::relation	the saved attack record's player, when they are in the interaction's level
+Interaction.getTarget	inline	crates/horizon-client/src/game/administration/commands/execute.rs::Game::relation	the saved interaction record's player, when they are in the interaction's level
 Leashable.isLeashed	inline	crates/horizon-client/src/mobs/leash.rs::tick	the mob's extra.leash being set
 Leashable.setDelayedLeashHolderId	inline	crates/horizon-client/src/game/network/remote/apply_packet.rs::Game::apply_packet_body	SetEntityLink arm: a holder id not known yet waits as Holder::Mob until the knot arrives (remote_objects.rs)
 Leashable.readLeashData	port	crates/horizon-client/src/mobs/leash.rs::pending_from_nbt	holder UUID or fence knot block; kept pending until the holder exists
@@ -30,8 +30,8 @@ LinearInterpolationHandler.create	inline	crates/horizon-client/src/game/network/
 LinearInterpolationHandler.startInterpolating	inline	crates/horizon-client/src/game/network/remote/entities.rs::Game::move_entity_body	target kept as Lerp with steps 3
 LinearInterpolationHandler.doInterpolate	inline	crates/horizon-client/src/game/network/remote/tick_entities.rs::Game::tick_remote_entities_body	gap: minor: position eased by 1/steps; a boat's or minecart's yaw is set at once, not eased
 LivingEntity.<init>	port	crates/horizon-client/src/mobs.rs::Mob::new	box, health, random yaw
-LivingEntity.canFreeze	port	crates/horizon-client/src/mobs/ai/freezing.rs::can_freeze	the freeze_immune_entity_types tag and the freeze_immune_wearables on every armour slot, with the class answers below
-Skeleton.canFreeze	port	crates/horizon-client/src/mobs/ai/freezing.rs::can_freeze	false: a skeleton never freezes; the bogged, parched and wither skeleton extend AbstractSkeleton and are not affected, the stray is immune through the freeze_immune_entity_types tag
+LivingEntity.canFreeze	port	crates/horizon-client/src/mobs/ai/freezing.rs::can_freeze	the immune_to_freezing tag and the freeze_immune_wearables on every armour slot, with the class answers below
+Skeleton.canFreeze	port	crates/horizon-client/src/mobs/ai/freezing.rs::can_freeze	false: a skeleton never freezes; the bogged, parched and wither skeleton extend AbstractSkeleton, and all are immune through the immune_to_freezing tag (#undead)
 SulfurCube.canFreeze	port	crates/horizon-client/src/mobs/ai/freezing.rs::can_freeze	`!hasBodyItem() && super`: a cube carrying a block never freezes
 LivingEntity.canBreatheUnderwater	port	crates/horizon-client/src/mobs/ai.rs::can_breathe_under_water	the can_breathe_under_water tag, then the baby happy ghast and the sulfur cube with a block in its body
 LivingEntity.canBeAffected	port	crates/horizon-client/src/mobs.rs::Mob::can_be_affected	the three tags (immune_to_infested, immune_to_oozing, ignores_poison_and_regen which is #minecraft:undead) then the class overrides below; asked by addEffect before anything is stored

@@ -551,7 +551,6 @@ impl PieceFrame {
             < c.world
                 .height(HeightmapType::OceanFloorWg, pos[0], pos[2])?)
     }
-    #[allow(clippy::too_many_arguments)]
     pub fn generate_box(
         &self,
         c: &mut PieceContext<'_>,
@@ -603,7 +602,6 @@ impl PieceFrame {
         }
         Ok(())
     }
-    #[allow(clippy::too_many_arguments)]
     pub fn generate_maybe_box(
         &self,
         c: &mut PieceContext<'_>,
@@ -637,7 +635,6 @@ impl PieceFrame {
         }
         Ok(())
     }
-    #[allow(clippy::too_many_arguments)]
     pub fn maybe_block(
         &self,
         c: &mut PieceContext<'_>,
@@ -652,7 +649,6 @@ impl PieceFrame {
         }
         Ok(())
     }
-    #[allow(clippy::too_many_arguments)]
     pub fn upper_half_sphere(
         &self,
         c: &mut PieceContext<'_>,
@@ -727,7 +723,6 @@ impl PieceFrame {
         let pos = self.world_pos(x, y, z);
         create_chest(c, pos, table, None)
     }
-    #[allow(clippy::too_many_arguments)]
     pub fn create_dispenser(
         &self,
         c: &mut PieceContext<'_>,
@@ -947,7 +942,6 @@ pub enum TemplateHandler {
     Plain,
 }
 impl TemplatePiece {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         type_name: &'static str,
         template_name: &str,
@@ -1062,7 +1056,6 @@ fn filter_blocks(
     .unwrap_or(0) as usize;
     template.palettes()[palette]
         .blocks()
-        .iter()
         .filter(|b| {
             let name = resources
                 .registry
@@ -1087,7 +1080,7 @@ fn filter_blocks(
                     state: resources
                         .transforms
                         .rotate_at(b.state, pos, settings.rotation),
-                    nbt: b.nbt.clone(),
+                    nbt: b.nbt.cloned().map(Box::new),
                 })
         })
         .collect()

@@ -2035,6 +2035,11 @@ mod completed_test_coordinate_feedback_tests {
         let mut resources = None;
         let mut game = tests::server_game(&mut resources);
         game.build_registries();
+        // The run needs the packs' test instances and their structures.
+        let world = tempfile::tempdir().unwrap();
+        game.world_root = world.path().to_path_buf();
+        game.ensure_datapacks();
+        game.snapshot_test_defs().unwrap();
         game.set_allow_commands(true);
         game.level.player_uuid = Some([0, 0, 0, 77]);
         game.level.health = 20.0;
@@ -2089,6 +2094,11 @@ mod completed_test_coordinate_feedback_tests {
         let runner = game.game_tests.runner.as_ref().unwrap();
         assert_eq!(runner.tracked.len(), 1);
         assert!(runner.tracked.iter().all(|t| t.done && !t.failed));
+        assert_eq!(game.dim, Dim::Nether);
+        assert!(
+            game.streaming.forced.contains(&(0, 0)),
+            "only the test's level releases its forced chunks"
+        );
         messages.extend(
             game.chat_capture
                 .take()

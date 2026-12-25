@@ -276,16 +276,11 @@ impl Game<'_> {
     }
     /// `FogRenderer.computeFogColor`'s night vision brightenFactor:
     /// `GameRenderer.nightVisionScale`, but not while Darkness is on.
-    fn fog_night_vision(&self) -> f32 {
+    pub(in crate::game) fn fog_night_vision(&self) -> f32 {
         let partial = self.clock.fraction() as f32;
         match self.potions.effects.get("night_vision") {
             Some(e) if self.potions.effects.get("darkness").is_none() => {
-                // MobEffectInstance.endsWithin(200); -1 is infinite.
-                if e.duration < 0 || e.duration > 200 {
-                    1.0
-                } else {
-                    0.7 + ((e.duration as f32 - partial) * std::f32::consts::PI * 0.2).sin() * 0.3
-                }
+                self.night_vision_scale(e.duration, partial)
             }
             _ => 0.0,
         }
@@ -345,6 +340,32 @@ impl Game<'_> {
         })
         .collect()
     }
+    /// `camera_overlay_pre` for one of `Hud.extractCameraOverlays`' overlays: the opacity to
+    /// draw it at, or `None` when a mod left it out. `texture` is the game's name for it.
+    pub(super) fn ask_camera_overlay(
+        &self,
+        overlay: mod_api::CameraOverlay,
+        texture: &str,
+        alpha: f32,
+    ) -> Option<f32> {
+        if !mod_api::__private::listened(mod_api::HookId::CameraOverlayPre) {
+            return Some(alpha);
+        }
+        let texture = if texture.contains(':') {
+            std::borrow::Cow::Borrowed(texture)
+        } else {
+            std::borrow::Cow::Owned(format!("minecraft:{texture}"))
+        };
+        let mut alpha = alpha;
+        let mut canceled = false;
+        self.native_camera_overlay_pre(mod_api::__private::CameraOverlayPreCall {
+            overlay,
+            texture: &texture,
+            alpha: &mut alpha,
+            canceled: &mut canceled,
+        });
+        (!canceled).then_some(alpha)
+    }
     /// `ScreenEffectRenderer` + `Hud` camera overlays for this frame.
     /// `scale` is the player's `LivingEntity.getScale`.
     /// `hand_projection` is the frame's `camera::hand_projection`, which mods draw under.
@@ -393,8 +414,13 @@ impl Game<'_> {
             screen_effect_scale: self.screen_effect_scale(),
         };
         let mut scope = self.scope_scale;
-        let gui_overlays =
-            hud_overlays::camera_overlays(size[0] as i32, size[1] as i32, &overlays, &mut scope);
+        let gui_overlays = hud_overlays::camera_overlays_asked(
+            size[0] as i32,
+            size[1] as i32,
+            &overlays,
+            &mut scope,
+            &mut |overlay, texture, alpha| self.ask_camera_overlay(overlay, texture, alpha),
+        );
         self.screen_fx.build(&ScreenInputs {
             sprites: &self.gui.atlas.sprites,
             flags: &self.gui.atlas.flags,

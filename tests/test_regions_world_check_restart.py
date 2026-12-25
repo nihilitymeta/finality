@@ -1,7 +1,10 @@
 """The restart parts of tools/regions_world_check.py and the UUID conservation of tools/world_entities.py, on small
 hand-made inputs (no server): python3 -m unittest tests.test_regions_world_check_restart"""
 
+import json
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -90,6 +93,108 @@ class Deaths(unittest.TestCase):
 class EntityConservation(unittest.TestCase):
     STATS = {'files': 2, 'external_chunks': 0}
 
+    def test_saved_markers_are_conserved_but_dropped_items_may_disappear(self):
+        tool = Path(we.__file__)
+
+        def world(root, entities):
+            folder = root / 'dimensions' / 'minecraft' / 'overworld' / 'entities'
+            folder.mkdir(parents=True)
+            data = b'\x0a\x00\x00\x09\x00\x08Entities\x0a' + struct.pack('>I', len(entities))
+            for uuid, kind in entities:
+                name = ('minecraft:' + kind).encode()
+                data += (b'\x08\x00\x02id' + struct.pack('>H', len(name)) + name
+                         + b'\x0b\x00\x04UUID' + struct.pack('>5I', 4, uuid, 0, 0, 0) + b'\x00')
+            data += b'\x00'
+            (folder / 'r.0.0.mca').write_bytes(
+                struct.pack('>I', 513).ljust(8192, b'\x00')
+                + (struct.pack('>IB', len(data) + 1, 3) + data).ljust(4096, b'\x00'))
+
+        def run(*args):
+            return subprocess.run([sys.executable, str(tool), *map(str, args)],
+                                  capture_output=True, text=True, timeout=15)
+
+        marker, stand, item = (1, 'marker'), (2, 'armor_stand'), (3, 'item')
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            snapshots = {
+                'before': [marker, stand, item], 'lost-marker': [stand, item],
+                'lost-item': [marker, stand], 'lost-stand': [marker, item],
+            }
+            for name, entities in snapshots.items():
+                world(root / name, entities)
+                result = run('count', root / name, '--json', root / (name + '.json'))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+            for name, lost_kinds in (
+                ('before', {}), ('lost-marker', {'marker': 1}),
+                ('lost-item', {}), ('lost-stand', {'armor_stand': 1}),
+            ):
+                with self.subTest(snapshot=name):
+                    result = run('compare', root / 'before.json', root / (name + '.json'))
+                    self.assertEqual(result.returncode, int(bool(lost_kinds)), result.stdout + result.stderr)
+                    report = json.loads(result.stdout)
+                    self.assertEqual(report['lost_kinds'], lost_kinds)
+                    self.assertEqual(report['lost'], sum(lost_kinds.values()))
+
+            with self.subTest(snapshot='count classifications'):
+                counted = json.loads((root / 'before.json').read_text())[OW]
+                self.assertEqual({e['kind']: e['persistent'] for e in counted},
+                                 {'marker': True, 'armor_stand': True, 'item': False})
+
+    def test_external_entity_chunks_are_counted_and_missing_sidecars_fail(self):
+        tool = Path(we.__file__)
+
+        def chunk(uuid, external=False):
+            kind = b'minecraft:armor_stand'
+            root = (b'\x0a\x00\x00\x09\x00\x08Entities\x0a\x00\x00\x00\x01'
+                    b'\x08\x00\x02id' + struct.pack('>H', len(kind)) + kind
+                    + b'\x0b\x00\x04UUID' + struct.pack('>5I', 4, uuid, 0, 0, 0) + b'\x00')
+            if external:
+                # An uncompressed payload too large for the region's 255-sector limit.
+                extra = bytes(255 * 4096)
+                root += b'\x07\x00\x05extra' + struct.pack('>I', len(extra)) + extra
+            return root + b'\x00'
+
+        def world(root, with_external):
+            folder = root / 'entities'
+            folder.mkdir(parents=True)
+            header = bytearray(8192)
+            struct.pack_into('>I', header, 30 * 4, 513)
+            data = chunk(1)
+            contents = (struct.pack('>IB', len(data) + 1, 3) + data).ljust(4096, b'\x00')
+            sidecar = folder / 'c.-33.32.mcc'  # region (-2, 1), slot (31, 0)
+            if with_external:
+                struct.pack_into('>I', header, 31 * 4, 769)
+                contents += struct.pack('>IB', 1, 0x83).ljust(4096, b'\x00')
+                sidecar.write_bytes(chunk(2, external=True))
+            (folder / 'r.-2.1.mca').write_bytes(header + contents)
+            return sidecar
+
+        def run(*args):
+            return subprocess.run([sys.executable, str(tool), *map(str, args)],
+                                  capture_output=True, text=True, timeout=15)
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            before, after = root / 'before', root / 'after'
+            before_json, after_json = root / 'before.json', root / 'after.json'
+            sidecar = world(before, with_external=True)
+            world(after, with_external=False)
+            for path, output in ((before, before_json), (after, after_json)):
+                result = run('count', path, '--json', output)
+                self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(len(json.loads(before_json.read_text())[OW]), 2)
+            result = run('compare', before_json, after_json)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertEqual(json.loads(result.stdout)['lost'], 1)
+
+            sidecar.unlink()
+            missing_json = root / 'missing.json'
+            missing = run('count', before, '--json', missing_json)
+            self.assertEqual(missing.returncode, 1, missing.stdout + missing.stderr)
+            self.assertIn(sidecar.name, missing.stderr)
+            self.assertFalse(missing_json.exists())
+
     def test_a_persistent_entity_that_moved_to_another_dimension_is_kept_and_a_missing_one_is_lost(self):
         before = {OW: [entity('u1'), entity('u2', 'cow'), entity('u3', 'zombie', persistent=False)], END: []}
         after = {OW: [entity('u1')], END: [entity('u2', 'cow')]}
@@ -120,19 +225,39 @@ class EntityConservation(unittest.TestCase):
         got = we.conservation({OW: [entity('u9')]}, found, self.STATS, self.STATS)
         self.assertEqual((got['duplicates_before'], got['duplicates_after']), (0, 1))
 
-    def test_reads_the_26_3_entity_region_in_its_dimension(self):
-        # A single uncompressed chunk with one cow, UUID [1, 2, 3, 4].
-        nbt = (b'\x0a\x00\x00\x09\x00\x08Entities\x0a\x00\x00\x00\x01'
-               b'\x08\x00\x02id\x00\x0dminecraft:cow\x0b\x00\x04UUID'
-               + struct.pack('>5I', 4, 1, 2, 3, 4) + b'\x00\x00')
-        with tempfile.TemporaryDirectory() as root:
-            folder = Path(root) / 'dimensions/minecraft/the_end/entities'
+    def test_reads_nested_custom_dimensions_and_prefers_modern_builtin_paths(self):
+        def region(world, dimension, uuid):
+            # A single uncompressed chunk with one cow.
+            nbt = (b'\x0a\x00\x00\x09\x00\x08Entities\x0a\x00\x00\x00\x01'
+                   b'\x08\x00\x02id\x00\x0dminecraft:cow\x0b\x00\x04UUID'
+                   + struct.pack('>5I', 4, *uuid) + b'\x00\x00')
+            folder = world / dimension / 'entities'
             folder.mkdir(parents=True)
-            (folder / 'r.0.0.mca').write_bytes(
-                struct.pack('>I', 513).ljust(8192, b'\0')
-                + (struct.pack('>IB', len(nbt) + 1, 3) + nbt).ljust(4096, b'\0'))
-            found = we.read_world(root)
-        self.assertEqual(found[END], [entity('00000001-00000002-00000003-00000004', 'cow')])
+            path = folder / 'r.0.0.mca'
+            path.write_bytes(struct.pack('>I', 513).ljust(8192, b'\0')
+                             + (struct.pack('>IB', len(nbt) + 1, 3) + nbt).ljust(4096, b'\0'))
+            return path
+
+        custom = 'fixture:outer/inner'
+        nether = 'minecraft:the_nether'
+        with tempfile.TemporaryDirectory() as root:
+            world = Path(root)
+            region(world, 'dimensions/minecraft/the_end', (1, 2, 3, 4))
+            region(world, 'DIM1', (9, 9, 9, 9))
+            region(world, 'DIM-1', (5, 6, 7, 8))
+            custom_file = region(world, 'dimensions/fixture/outer/inner', (10, 11, 12, 13))
+            before_stats, after_stats = {}, {}
+            before = we.read_world(world, before_stats)
+            custom_file.unlink()
+            after = we.read_world(world, after_stats)
+
+        self.assertEqual(before[END], [entity('00000001-00000002-00000003-00000004', 'cow')])
+        self.assertEqual(before[nether], [entity('00000005-00000006-00000007-00000008', 'cow')])
+        self.assertEqual(before[custom], [entity('0000000a-0000000b-0000000c-0000000d', 'cow')])
+        self.assertEqual((before_stats['files'], after_stats['files']), (3, 2))
+        report = we.conservation(before, after, before_stats, after_stats)
+        self.assertEqual(report['compare'][custom]['lost_kinds'], {'cow': 1})
+        self.assertEqual((report['lost'], report['data_problems']), (1, []))
 
     def test_no_data_is_never_a_pass(self):
         # Nothing persistent before, no entity file, chunks left unread and an entity with no UUID are each a problem.

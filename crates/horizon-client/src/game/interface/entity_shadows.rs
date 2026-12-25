@@ -15,7 +15,8 @@ impl Game<'_> {
     /// `AbstractMinecartRenderer` (0.7, every cart), `TntRenderer`,
     /// `FallingBlockRenderer`, `EndCrystalRenderer` and `EnderDragonRenderer`
     /// (0.5). The camera entity seen from its own eyes is never extracted
-    /// (`LevelRenderer`), so it casts none.
+    /// (`LevelRenderer`), so it casts none, nor does an entity that isn't living whose
+    /// `render_non_living_pre` was canceled.
     pub(in crate::game) fn entity_shadow_casters(&self, alpha: f64) -> Vec<(DVec3, f32, f32)> {
         let lerp = |p: Vec3, q: Vec3| {
             DVec3::new(
@@ -29,18 +30,25 @@ impl Game<'_> {
         casters.extend(
             self.dropped
                 .iter()
+                .filter(|i| !self.render_canceled(i.id))
                 .map(|i| (lerp(i.previous, i.position), item.0, item.1)),
         );
         let orb = shadow_params("minecraft:experience_orb");
         casters.extend(
             self.orbs
                 .iter()
+                .filter(|o| !self.render_canceled(o.id))
                 .map(|o| (lerp(o.previous, o.position), orb.0, orb.1)),
         );
         // Text, block and item displays (DisplayRenderer's shadow radius).
-        casters.extend(self.text_displays.values().filter_map(|d| d.shadow(alpha)));
+        casters.extend(
+            self.text_displays
+                .iter()
+                .filter(|(id, _)| !self.render_canceled(**id as u32))
+                .filter_map(|(_, d)| d.shadow(alpha)),
+        );
         let mut object = |id: u32, kind: &str, previous: Vec3, position: Vec3| {
-            if !self.hides_as_camera(id) {
+            if !self.hides_as_camera(id) && !self.render_canceled(id) {
                 let (radius, strength) = shadow_params(kind);
                 casters.push((lerp(previous, position), radius, strength));
             }
@@ -61,7 +69,7 @@ impl Game<'_> {
         for c in &self.crystals {
             object(c.id, "minecraft:end_crystal", c.position, c.position);
         }
-        if let Some(d) = self.dragon.as_ref() {
+        for d in self.dragon.iter() {
             object(d.id, "minecraft:ender_dragon", d.previous, d.position);
         }
         casters
@@ -109,6 +117,7 @@ mod tests {
                 in_water: false,
                 owner: None,
                 guest: None,
+                primer: None,
                 no_gravity: false,
                 power: 4.0,
                 used_portal: false,
@@ -122,7 +131,7 @@ mod tests {
                 .registry
                 .default_state("minecraft:sand")
                 .unwrap();
-            game.falling.push(crate::game::FallingBlock {
+            game.falling.push(Box::new(crate::game::FallingBlock {
                 on_ground: false,
                 support: Default::default(),
                 attachment_lifetime: Default::default(),
@@ -140,10 +149,11 @@ mod tests {
                 drop_item: true,
                 fall_distance: 0.0,
                 stuck: Vec3::ZERO,
+                touched_water: false,
                 damage: Default::default(),
                 saved: None,
                 size_answer: None,
-            });
+            }));
             game.crystals.push(crate::game::dragon::Crystal {
                 attachment_lifetime: Default::default(),
                 join: Default::default(),

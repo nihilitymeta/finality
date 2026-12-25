@@ -1,7 +1,7 @@
 //! `/forceload`, `/fillbiome`, `/worldborder` and `/loot`.
 use super::{Arg, Context, Game, R, Target, err, items::Owner};
 use horizon_client::{
-    command::CommandError,
+    command::{CommandError, args::slot_range_ids},
     items::ItemStack,
     scoreboard_cmd::{Holder, Tracker},
     text::Text,
@@ -10,8 +10,16 @@ use horizon_client::{
 use horizon_core::position::ChunkPos;
 use horizon_core::random::RandomSource;
 
+fn inline_loot_json(table: &str) -> R<serde_json::Value> {
+    let (tag, _) =
+        horizon_core::nbt::parse_snbt(table).map_err(|e| err("argument.nbt.invalid", &[&e]))?;
+    Ok(horizon_client::scoreboard::tag_to_json(&tag))
+}
+
 /// `LocationCheck.test` / `BlockPredicate`: the measured loaded block-state subset.
-fn loot_location_block(
+/// None leaves the answer to the roll. That includes the origin of a roll with a
+/// captured `LootPlace`: it names the broken block, which may be gone by now.
+pub(in crate::game) fn loot_location_block(
     condition: &serde_json::Value,
     origin: [i32; 3],
     chunks: &horizon_client::chunk_map::ChunkMap,
@@ -52,6 +60,9 @@ fn loot_location_block(
         };
         // floor(integer block origin + .5 + integer offset), also for negatives.
         at[axis] = origin[axis].checked_add(offset)?;
+    }
+    if at == origin && horizon_world::loot::current_native_loot_place().is_some() {
+        return None;
     }
     // Unloaded positions are unsupported: never load or invent a block here.
     // `LocationPredicate.matches`: a block check fails where `Level.isLoaded` is false.
@@ -284,6 +295,30 @@ impl Game<'_> {
 
     // ---- /loot ---------------------------------------------------------------------------------
 
+    /// The immediate validation of `LootTableArgument` runs before command execution.
+    pub(super) fn validate_loot_argument(&self, ctx: &Context) -> R<()> {
+        let fishing = match ctx.command {
+            Some("loot.loot") => false,
+            Some("loot.fish") => true,
+            _ => return Ok(()),
+        };
+        let (Some(Arg::Resource(table)), Some(loot)) =
+            (ctx.get("loot_table"), self.server_loot.get())
+        else {
+            return Ok(());
+        };
+        let valid = if table.starts_with('{') {
+            loot.valid_command_loot_context(&inline_loot_json(table)?, fishing)
+        } else {
+            loot.tables()
+                .get(table)
+                .is_none_or(|data| loot.valid_command_loot_context(data, fishing))
+        };
+        valid
+            .then_some(())
+            .ok_or_else(|| err("argument.resource.validation_failed", &[]))
+    }
+
     /// `LootCommand`'s tool for `mine` and `fish`: the item the command gives, the source's hand for `mainhand`
     /// or `offhand` (`getSourceHandItem`), and none (`ItemStack.EMPTY`) when it names neither.
     fn tool_stack(&mut self, ctx: &Context) -> R<Option<ItemStack>> {
@@ -340,13 +375,12 @@ impl Game<'_> {
                 let Some(Arg::Resource(table)) = ctx.get("loot_table") else {
                     return Ok(0);
                 };
+                let fishing = id == "loot.fish";
                 // An inline table (ResourceOrIdArgument) keeps its random sequence.
                 if table.starts_with('{') {
-                    let (tag, _) = horizon_core::nbt::parse_snbt(table)
-                        .map_err(|e| err("argument.nbt.invalid", &[&e]))?;
-                    let json = horizon_client::scoreboard::tag_to_json(&tag);
+                    let json = inline_loot_json(table)?;
                     // LootCommand's omitted fishing tool is EMPTY, not mainhand.
-                    let held = if id == "loot.fish"
+                    let held = if fishing
                         && (ctx.get("tool").is_some() || ctx.has("mainhand") || ctx.has("offhand"))
                     {
                         self.tool_stack(ctx)?
@@ -375,11 +409,7 @@ impl Game<'_> {
                     if !world_items!(self).has_loot_table(table) {
                         return Err(err("argument.resource_or_id.failed_to_parse", &[table]));
                     }
-                    let held = if id == "loot.fish" {
-                        self.tool_stack(ctx)?
-                    } else {
-                        None
-                    };
+                    let held = if fishing { self.tool_stack(ctx)? } else { None };
                     let items = world_items!(self);
                     let drops = match items.loot_sequence(table) {
                         Some(seq) => {
@@ -464,8 +494,7 @@ impl Game<'_> {
                     // LootCommand.dropBlockLoot: the block's name
                     // (Block.getName()), not its registry id.
                     let block_name =
-                        Text::translate(&format!("block.{}", name.replace(':', ".")), &[])
-                            .plain();
+                        Text::translate(&format!("block.{}", name.replace(':', ".")), &[]).plain();
                     return Err(err("commands.drop.no_loot_table.block", &[&block_name]));
                 };
                 let mut pending = crate::game::spill::Pending::default();
@@ -477,6 +506,7 @@ impl Game<'_> {
                         &name,
                         self.world.block_name(key).cloned(),
                         self.world.block_lock(key),
+                        self.world.pending_loot(key),
                     );
                     true
                 } else if let Some(saved) = self.block_entity_nbt(p) {
@@ -494,31 +524,20 @@ impl Game<'_> {
                     Some(Some(target)) => crate::game::native_entities::target_id(target),
                     Some(None) => None,
                 };
-                // The hook may borrow the live level mutably. Keep a read-only
-                // view of the location for this roll rather than borrow Game.
-                let mut chunks = horizon_client::chunk_map::ChunkMap::default();
-                for (&key, chunk) in self.world.chunks.iter() {
-                    chunks.insert(key, chunk.clone());
-                }
                 let items = self
                     .server_items
                     .clone()
                     .unwrap_or_else(|| std::sync::Arc::new(world_items!(self).clone()));
-                let registry = self.pack.assets.registry;
-                let location = |condition: &serde_json::Value| {
-                    loot_location_block(condition, p, &chunks, registry, &items)
-                };
                 let roll = horizon_client::items::BlockLootRoll {
                     held: tool.as_ref(),
                     keep_empty,
-                    location: Some(&location),
                     breaker: entity.is_some(),
                     ..Default::default()
                 };
                 let mut drops = self.roll_block_loot(p, state, entity, roll);
                 if has_block_entity {
                     for drop in &mut drops {
-                        pending.attach(p, drop);
+                        pending.attach(&items, p, drop);
                     }
                 }
                 (items.split_stacks(drops), Some(table))
@@ -607,22 +626,21 @@ impl Game<'_> {
                     }
                     match self.slot_get(s) {
                         None => {
-                            if self.provenance_on() {
-                                self.slot_set_minted_by_command(s, Some(left.clone()), None);
-                            } else {
-                                self.slot_set(s, Some(left.clone()));
-                            }
+                            self.slot_set_minted_by_command(s, Some(left.clone()), None);
                             placed = true;
                             left.count = 0;
                             break;
                         }
-                        Some(mut cur)
-                            if cur.item == left.item
-                                && cur.damage == left.damage
-                                && cur.extra == left.extra =>
-                        {
-                            let max = self.items().get(&cur.item).map_or(64, |i| i.max_stack);
-                            let take = left.count.min(max.saturating_sub(cur.count));
+                        Some(mut cur) if cur.same_item_same_components(&left) => {
+                            // LootCommand.canMergeItems includes a full stack.
+                            // distributeToContainer counts the match even when
+                            // there is no room, then tries the remaining slots.
+                            let max = self.stack_max_size(&cur);
+                            if cur.count > max {
+                                continue;
+                            }
+                            placed = true;
+                            let take = left.count.min(max - cur.count);
                             if take > 0 {
                                 let event = if self.provenance_on() {
                                     self.prepare_command_mint(&mut cur, p, Some(take))
@@ -634,7 +652,6 @@ impl Game<'_> {
                                 if self.slot_set(s, Some(cur)) {
                                     self.report_command_mint(event);
                                 }
-                                placed = true;
                             }
                             if left.count == 0 {
                                 break;
@@ -644,6 +661,11 @@ impl Game<'_> {
                     }
                 }
                 if placed {
+                    // LootCommand.blockDistribute calls setChanged after each
+                    // inserted drop, even when setItem itself did not.
+                    let key = (p[0], p[1], p[2]);
+                    self.container_changed_at(key);
+                    self.post_shelf_activation(key);
                     used.push(d.clone());
                 }
             }
@@ -672,6 +694,8 @@ impl Game<'_> {
                     Some((p, n)) if n.parse::<usize>().is_ok() => {
                         (Some(p.to_owned()), n.parse::<usize>().unwrap_or(0))
                     }
+                    // `contents` is slot id 0, and so is `container.0`.
+                    _ if slot_name == "contents" => (Some("container".to_owned()), 0),
                     _ => (None, 0),
                 };
                 let first = self.slots_named(&o, &slot_name);
@@ -687,25 +711,43 @@ impl Game<'_> {
                             &[&p[0], &p[1], &p[2]],
                         ));
                     }
-                    return Err(err("commands.item.target.no_such_slot", &[&slot_name]));
+                    // LootCommand.blockReplace reports the numeric SlotArgument index.
+                    let slot_id = slot_range_ids(&slot_name)
+                        .and_then(|ids| ids.into_iter().next())
+                        .map(|id| id.to_string());
+                    return Err(err(
+                        "commands.item.target.no_such_slot",
+                        &[&slot_id.as_deref().unwrap_or(&slot_name)],
+                    ));
                 }
                 for i in 0..count {
                     let slot = match &prefix {
                         Some(p) => {
                             // LootCommand advances the slot id (`slot + i`),
                             // not the alias name: a counted `hotbar.8` reaches
-                            // id 9 (`inventory.0`). A block or player owner
-                            // resolves that id by its canonical container name.
+                            // id 9 (`inventory.0`). A block, player or
+                            // vehicle owner resolves that id by its canonical
+                            // container name.
                             let name = match (p.as_str(), &o) {
                                 (
                                     "hotbar",
                                     Owner::Block(_)
-                                    | Owner::Entity(Target::Player | Target::Guest(_)),
+                                    | Owner::Entity(
+                                        Target::Player
+                                        | Target::Guest(_)
+                                        | Target::Cart(_)
+                                        | Target::Boat(_),
+                                    ),
                                 ) => format!("container.{}", start + i),
                                 (
                                     "inventory",
                                     Owner::Block(_)
-                                    | Owner::Entity(Target::Player | Target::Guest(_)),
+                                    | Owner::Entity(
+                                        Target::Player
+                                        | Target::Guest(_)
+                                        | Target::Cart(_)
+                                        | Target::Boat(_),
+                                    ),
                                 ) => format!("container.{}", 9 + start + i),
                                 _ => format!("{p}.{}", start + i),
                             };
@@ -718,13 +760,7 @@ impl Game<'_> {
                     if self.slot_accepts(&slot, item.as_ref())
                         && self.slot_set_minted_by_command(&slot, item.clone(), None)
                     {
-                        used.push(item.unwrap_or(ItemStack {
-                            stack_id: horizon_core::provenance::StackId::NONE,
-                            item: "minecraft:air".into(),
-                            count: 0,
-                            damage: 0,
-                            extra: None,
-                        }));
+                        used.push(item.unwrap_or_else(|| ItemStack::new("minecraft:air", 0)));
                     }
                 }
             }
@@ -737,12 +773,11 @@ impl Game<'_> {
             // command returns how many stacks it used, not how many items.
             tracker.track(&holder(name), 1);
         }
-        let counts: Vec<u32> = used.iter().map(|u| u.count).collect();
         let (message, total) = tracker.message(
             false,
             None,
             |h, _| {
-                let n = counts.iter().copied().find(|c| *c > 0).unwrap_or(0);
+                let n = used.iter().find(|u| u.count > 0).map_or(0, |u| u.count);
                 match &table {
                     Some(t) => Text::translate(
                         "commands.drop.success.single_with_table",
@@ -849,7 +884,6 @@ mod border_damage_tests;
 #[cfg(test)]
 mod loot_mine_component_tests {
     use super::*;
-    use crate::game::{Audio, Options, Progress, Settings, load_resources};
     use horizon_client::{chunk::Chunk, containers::BlockEntity, save};
     use horizon_core::nbt::{Compound, Tag};
     use std::sync::Arc;
@@ -876,35 +910,12 @@ mod loot_mine_component_tests {
         let root = std::path::PathBuf::from(
             std::env::var_os("HORIZON_TEST_RESOURCES").expect("prepared resources required"),
         );
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            std::time::Instant::now(),
-            false,
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::loaded_game(
+            &mut resources,
+            root,
             crate::game::execution_role::ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
+        );
         game.build_registries();
         game.set_allow_commands(true);
         game.world
@@ -1060,35 +1071,12 @@ mod loot_mine_component_tests {
         let root = std::path::PathBuf::from(
             std::env::var_os("HORIZON_TEST_RESOURCES").expect("prepared resources required"),
         );
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            std::time::Instant::now(),
-            false,
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::loaded_game(
+            &mut resources,
+            root,
             crate::game::execution_role::ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
+        );
         game.build_registries();
         game.set_allow_commands(true);
         game.world
@@ -1176,41 +1164,18 @@ mod loot_mine_component_tests {
 
 #[cfg(test)]
 mod loot_position_tests {
-    use crate::game::{Audio, Game, Options, Progress, Settings, load_resources};
+    use crate::game::Game;
 
     #[test]
     #[ignore = "daily"]
     fn actual_loot_replacement_retains_the_emitted_zero_slot() {
         let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            std::time::Instant::now(),
-            false,
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::loaded_game(
+            &mut resources,
+            root,
             crate::game::execution_role::ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
+        );
         game.build_registries();
 
         game.set_allow_commands(true);

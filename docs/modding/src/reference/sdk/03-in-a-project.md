@@ -30,7 +30,9 @@ The build a mod is made for is its pin, always a full commit sha in the file:
 - a wasm mod: `sdk` under `[package.metadata.horizon]` in `Cargo.toml`.
 
 `cargo horizon-mod new` writes the current Nightly's build, or `--horizon`'s. `cargo horizon-mod update` moves either
-pin. Wherever a build is given, these forms are accepted:
+pin. A native mod's `[native] game` and `mixins` belong to its build: both commands take them from that SDK's
+checked `sdk.json`, so they fit the SDK whichever build the tool itself came from. An SDK with another `content_api`
+than the tool's is refused, naming the `cargo horizon-mod` to install instead. Wherever a build is given, these forms are accepted:
 
 | Written | Means |
 |---|---|
@@ -73,6 +75,10 @@ lines, such as `2.x`, can coexist. This does not repin the project's existing lo
 [launcher's registry lock rules](../../how-to/native-mods/01-the-mods-crate.md).
 
 ## Mirrors and offline use
+
+Leave `HORIZON_SDK_BASE` unset for normal use: the tool finds Horizon's download server and keeps its list of
+releases current by itself. The variable is only for an offline copy or a mirror of your own. While it is set, the
+stored list is not updated, so a newer SDK is refused, even when the variable names Horizon's own server.
 
 `HORIZON_SDK_BASE` replaces the releases' base for the SDK fetches of the tool and the launcher alike:
 

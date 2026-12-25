@@ -304,7 +304,8 @@ resolve to vanilla or custom named sprite providers without parsing identifiers 
 `mod_api::PlacementContext` owns the placement inputs, including world-space click
 coordinates and its `source: PlacementSource` (`PlacementSource::Player { yaw, pitch, sneaking }`
 for a player placement, or `PlacementSource::Directional { direction }` for a non-player
-directional placement such as a dispenser). Its `item` is `Option<ItemKey>`: `None` is a
+directional placement such as a dispenser). Read `placer()` for who places: it answers `source`, unless
+a mod changed the flat `yaw`, `pitch` or `sneaking` since the source was set, which then win. Its `item` is `Option<ItemKey>`: `None` is a
 real empty hand, including falling-block placement contexts, not an invented air
 item. Nonempty items resolve through the load-owned item table.
 
@@ -354,6 +355,10 @@ member returns `None` for the entire list, not a partial result.
 The other direction, the tags a member is in (`Holder.tags()`), is `tags.item_tags(item_key)`,
 `tags.block_tags(block_key)` and `tags.fluid_tags(fluid_key)`: the tags whose merged members hold
 it, sorted by tag name (`tags.name(tag_key)` gives a key's name back), an empty list for a member of none, and `None` as for the member reads.
+`tags.entity_type_tags(entity_type)` (`EntityType.getTags()`) and
+`tags.block_entity_type_tags(block_entity_type)` list the tags of an entity type id (`minecraft:zombie`)
+or block entity type id (`minecraft:furnace`) in the same form: an empty list for a type in no
+tag (or one no registry defines), and `None` when authoritative tags are unavailable.
 Each call walks that registry's tags, so a mod that asks often (a filter matching `c:ingots/*`)
 caches the answer until the next `tags_updated`.
 The engine `TagRegistry`, `StackData`, `StackView` and `DisplayContext` are not API types.

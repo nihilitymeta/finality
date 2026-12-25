@@ -6,10 +6,18 @@ use std::{
 };
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
+/// Whether spans recorded for every thread also read the thread's CPU clock (two syscalls a span).
+/// Off while only the dedicated server's slow ring wants them: wall time is what a lag spike needs.
+static CPU: AtomicBool = AtomicBool::new(true);
 thread_local! {
     static SPANS: RefCell<Vec<Span>> = const { RefCell::new(Vec::new()) };
     /// Spans recorded on this thread alone, wall time only ([`record_here`]).
     static HERE: Cell<bool> = const { Cell::new(false) };
+    /// The profiler's pie chart wants this thread's spans ([`record_for_chart`]): its own
+    /// request, so opening or closing the chart never changes a capture's [`record_here`].
+    static CHART: Cell<bool> = const { Cell::new(false) };
+    /// A resident tick in a server-only capture, including beside an integrated client.
+    static WORKER_CPU: Cell<bool> = const { Cell::new(false) };
     /// How many timed spans the thread is inside: the next span's [`Span::depth`].
     static DEPTH: Cell<u8> = const { Cell::new(0) };
     /// What this thread's slowest steps were busy with since it last took them ([`note`]).
@@ -37,6 +45,11 @@ pub struct Span {
 }
 
 pub fn enable(on: bool) {
+    enable_with(on, true);
+}
+/// [`enable`], with the spans' CPU time measured only when `cpu`.
+pub fn enable_with(on: bool, cpu: bool) {
+    CPU.store(cpu, Ordering::Relaxed);
     ENABLED.store(on, Ordering::Relaxed);
 }
 /// Whether spans are being recorded.
@@ -49,10 +62,23 @@ pub fn enabled() -> bool {
 pub fn record_here(on: bool) {
     HERE.with(|h| h.set(on));
 }
-/// Whether this thread records spans: all of them on, or [`record_here`].
+/// [`record_here`] for the profiler's pie chart (F3+1), kept apart from it: each turns off
+/// only its own request.
+pub fn record_for_chart(on: bool) {
+    CHART.with(|c| c.set(on));
+}
+/// Request both clocks on this worker alone without turning on the render thread.
+pub fn record_worker(on: bool) {
+    WORKER_CPU.set(on);
+}
+/// Whether this thread records spans: all of them on, or a local recording.
 #[inline]
 pub fn recording_here() -> bool {
-    ENABLED.load(Ordering::Relaxed) || HERE.with(Cell::get) || timeline::on()
+    ENABLED.load(Ordering::Relaxed)
+        || HERE.with(Cell::get)
+        || CHART.with(Cell::get)
+        || WORKER_CPU.get()
+        || timeline::on()
 }
 /// Whether a [`guard`] here would be seen by anything: this thread records spans, the
 /// sampler runs, or a heap-census build tags allocations. A caller that boxes its guard
@@ -65,7 +91,7 @@ pub fn observed() -> bool {
 /// by `record_here` alone keep wall time only.
 #[inline]
 fn cpu_if_enabled() -> Option<Duration> {
-    if ENABLED.load(Ordering::Relaxed) {
+    if (ENABLED.load(Ordering::Relaxed) && CPU.load(Ordering::Relaxed)) || WORKER_CPU.get() {
         thread_cpu()
     } else {
         None
@@ -83,14 +109,21 @@ pub fn time<T>(name: &'static str, f: impl FnOnce() -> T) -> T {
 pub struct Guard {
     open: Option<(&'static str, Instant, Option<Duration>, u8)>,
     _heap: Option<horizon_threads::heap_census::Tag>,
-    /// The sampler's span before this one.
+    /// The sampler's span before this one; [`NOT_SAMPLED`] when no sampling session ran at the start.
     outer: u16,
 }
+/// `Guard::outer` of a span entered while no sampling session ran: the thread's span cell
+/// (which only the sampler reads) was left alone, so leaving restores nothing.
+const NOT_SAMPLED: u16 = u16::MAX;
 /// Start a span named `name` that ends when the returned [`Guard`] is dropped.
 #[inline]
 pub fn guard(name: &'static str) -> Guard {
     let _heap = horizon_threads::heap_tag(name);
-    let outer = horizon_threads::work::enter_span(name);
+    let outer = if horizon_threads::work::sampling() {
+        horizon_threads::work::enter_span(name)
+    } else {
+        NOT_SAMPLED
+    };
     if !recording_here() {
         return Guard {
             open: None,
@@ -107,7 +140,9 @@ pub fn guard(name: &'static str) -> Guard {
 }
 impl Drop for Guard {
     fn drop(&mut self) {
-        horizon_threads::work::leave_span(self.outer);
+        if self.outer != NOT_SAMPLED {
+            horizon_threads::work::leave_span(self.outer);
+        }
         let Some((name, started, cpu, depth)) = self.open.take() else {
             return;
         };
@@ -511,10 +546,14 @@ pub mod timeline {
                 HELD.fetch_sub(1, Ordering::Relaxed);
                 return;
             }
+            // The end is cut to whole microseconds as the start is, and the length is what lies
+            // between: cutting the length on its own could end a span 1 us before one inside it.
+            let start = started.saturating_duration_since(*origin);
+            let dur = (start + elapsed).as_micros() - start.as_micros();
             let event = Event {
                 name,
-                start_us: started.saturating_duration_since(*origin).as_micros() as u64,
-                dur_us: elapsed.as_micros().min(u128::from(u32::MAX)) as u32,
+                start_us: start.as_micros() as u64,
+                dur_us: dur.min(u128::from(u32::MAX)) as u32,
                 depth,
             };
             let mut thread = thread.lock().unwrap_or_else(PoisonError::into_inner);
@@ -557,10 +596,29 @@ pub mod startup {
     pub fn init(origin: Instant) {
         ORIGIN.get_or_init(|| origin);
         let sink = SINK.get_or_init(|| {
-            let path = std::env::var_os("HORIZON_STARTUP_TRACE")?;
+            let mut path = std::env::var_os("HORIZON_STARTUP_TRACE")?;
+            // `{pid}` in the name: a restarted server does not overwrite the old process's trace.
+            if let Some(text) = path.to_str()
+                && text.contains("{pid}")
+            {
+                path = text
+                    .replace("{pid}", &std::process::id().to_string())
+                    .into();
+            }
             std::fs::File::create(&path).ok().map(Mutex::new)
         });
         ON.store(sink.is_some(), Ordering::Relaxed);
+        if sink.is_some() {
+            // Places this trace's times on the wall clock, beside another process's.
+            let unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .saturating_sub(origin.elapsed());
+            write(format_args!(
+                r#""ph":"i","name":"trace.origin","ts":0,"s":"p","args":{{"unix_us":{}}}"#,
+                unix.as_micros()
+            ));
+        }
     }
 
     /// Whether a trace is being written.
@@ -630,9 +688,31 @@ pub mod startup {
         }
     }
 
+    /// What a platform runs where the start's long steps begin (see [`set_tick`]).
+    static TICK: OnceLock<fn(&'static str)> = OnceLock::new();
+
+    /// Registers the platform's tick, once: called with the name of each [`step`] as it starts
+    /// and at the [`tick`]s of the start-up's long single-threaded stretches, on whichever thread
+    /// reaches them. A platform whose event loop must be served while the game starts
+    /// (Android: the UI thread waits for the thread that polls) serves it there, on that
+    /// thread. False when one is set already.
+    pub fn set_tick(tick: fn(&'static str)) -> bool {
+        TICK.set(tick).is_ok()
+    }
+
+    /// A point of the start where a long stretch of work is about to run on this thread, named
+    /// `at`: the platform's tick, if one is set; otherwise nothing.
+    #[inline]
+    pub fn tick(at: &'static str) {
+        if let Some(tick) = TICK.get() {
+            tick(at);
+        }
+    }
+
     /// Starts a step named `name` (a literal: no quotes or backslashes).
     #[inline]
     pub fn step(name: &'static str) -> Option<Step> {
+        tick(name);
         let traced = on();
         (traced || horizon_threads::HEAP_CENSUS).then(|| Step {
             name,
@@ -646,6 +726,26 @@ pub mod startup {
     #[inline]
     pub fn time<T>(name: &'static str, f: impl FnOnce() -> T) -> T {
         let _step = step(name);
+        f()
+    }
+
+    /// [`step`] without the platform's [`tick`], for play and the stop: there a step only
+    /// records, and with tracing off does nothing.
+    #[inline]
+    pub fn quiet_step(name: &'static str) -> Option<Step> {
+        let traced = on();
+        (traced || horizon_threads::HEAP_CENSUS).then(|| Step {
+            name,
+            started: Instant::now(),
+            traced,
+            _heap: horizon_threads::heap_tag(name),
+        })
+    }
+
+    /// Runs `f` as a [`quiet_step`] named `name`.
+    #[inline]
+    pub fn quiet_time<T>(name: &'static str, f: impl FnOnce() -> T) -> T {
+        let _step = quiet_step(name);
         f()
     }
 
@@ -725,12 +825,56 @@ mod tests {
     use super::Span;
     use std::sync::{Mutex, MutexGuard};
 
+    thread_local! {
+        /// The names this thread's ticks were called with.
+        static TICKED: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    #[test]
+    fn a_platform_tick_hears_each_step_and_each_tick_on_the_thread_that_reaches_them() {
+        fn record(at: &'static str) {
+            TICKED.with(|ticked| ticked.borrow_mut().push(at));
+        }
+        // One tick per process: another test may have set the same one first.
+        let _ = super::startup::set_tick(record);
+        assert!(
+            !super::startup::set_tick(|_| {}),
+            "a second tick is refused"
+        );
+        TICKED.with(|ticked| ticked.borrow_mut().clear());
+        super::startup::tick("mods.verify");
+        drop(super::startup::step("core.assets"));
+        let here = TICKED.with(|ticked| ticked.borrow().clone());
+        assert_eq!(here, ["mods.verify", "core.assets"]);
+        // A tick on another thread is not heard here.
+        std::thread::spawn(|| super::startup::tick("worker"))
+            .join()
+            .unwrap();
+        assert_eq!(TICKED.with(|ticked| ticked.borrow().len()), 2);
+    }
+
     /// Spans on for every thread ([`super::enable`]) is process-wide: a test that turns them on
     /// would make another, run beside it, record what it expects left out. Those tests take
     /// this lock.
     fn spans_switch() -> MutexGuard<'static, ()> {
         static SWITCH: Mutex<()> = Mutex::new(());
         SWITCH.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Spans on without CPU time keep their wall time and leave the CPU time unmeasured.
+    #[test]
+    fn wall_only_spans_leave_cpu_unmeasured() {
+        let _switch = spans_switch();
+        super::take_raw();
+        super::enable_with(true, false);
+        super::time("wall_only", || ());
+        super::enable(true);
+        super::time("with_cpu", || ());
+        super::enable(false);
+        let spans = super::take_raw();
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].cpu_ms, None);
+        assert_eq!(spans[1].cpu_ms.is_some(), super::thread_cpu().is_some());
     }
 
     /// Samples taken inside a named span carry its id, with spans off, and the span is left after it.
@@ -1134,6 +1278,41 @@ mod tests {
         };
         assert!(slept.as_millis() < 25, "{slept:?} while asleep");
         assert!(worked.as_millis() >= 10, "{worked:?} while busy");
+    }
+
+    #[test]
+    fn a_span_never_ends_after_the_one_it_ran_inside() {
+        use super::timeline;
+        use std::time::{Duration, Instant};
+        let _switch = spans_switch();
+        let origin = Instant::now();
+        assert!(timeline::start(origin));
+        std::thread::Builder::new()
+            .name("tl-round".into())
+            .spawn(move || {
+                // Parent and child end together, the child starting at every part of a microsecond.
+                let at = |ns| origin + Duration::from_nanos(ns);
+                for start in 1_000..2_000 {
+                    timeline::span("child", at(start), at(6_200) - at(start), 1);
+                    timeline::span("parent", at(700), at(6_200) - at(700), 0);
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        let mut threads = timeline::finish();
+        threads.retain(|t| t.thread == "tl-round");
+        let [thread] = &threads[..] else {
+            panic!("{} threads", threads.len());
+        };
+        assert_eq!(thread.events.len(), 2_000);
+        for pair in thread.events.chunks(2) {
+            let [child, parent] = pair else {
+                unreachable!()
+            };
+            let end = |e: &timeline::Event| e.start_us + u64::from(e.dur_us);
+            assert!(end(child) <= end(parent), "{child:?} {parent:?}");
+        }
     }
 
     /// Each thread's finished spans reach the timeline with their depth and nesting in time; threads alive together under one name get labels of their own, ones after another share a lane.

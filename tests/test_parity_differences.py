@@ -1,5 +1,7 @@
 import io
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -9,17 +11,9 @@ from unittest import mock
 from tools import parity, parity_differences as differences
 from tests.environment import patched_environment
 
-# The pre-registry lists (tools/parity_hosts.json's known_failing/known_flaky at the base), as independent
-# expected values: the migration must reproduce them entry for entry, reasons verbatim.
-KNOWN_FAILING = {
-    "block_removal": "#18133: keeps banner_patterns:[] on dropped banners; no `set` record when a block-entity block is replaced",
-    "crafter": "#18133: hopper minecart slot0 record missing",
-    "datafix": "#18133: runner's .local resolves into shared-local, so every shard refuses its default root",
-    "dragon_render": "#18133: dragon tests exit 101; Rust log not in the artifact",
-    "portal_cooldown": "#18133: cooldown test fails; Rust log not in the artifact",
-    "save_roundtrip": "#18133: level.dat gains fml and horizon keys",
-    "seed_sync": "#18133: summoned armor stand gets a different UUID",
-}
+# The registry's known-failing and known-flaky lists as independent expected values, reasons verbatim. An entry
+# leaves both this list and tools/differences/ once parity-main passes its harness.
+KNOWN_FAILING = {}
 KNOWN_FLAKY = {
     "world_reopen": "counted 4 minecarts instead of 3 once on a loaded Mac mini runner, then passed at the same head (10-26)",
     "lunge_motion": "a loaded Mac mini runner: the server catches up with two ticks for one of the jump's moves (Alice falls a tick of gravity more, -0.3015 vs -0.2277; the harness now names it), and vanilla's own run once sent an extra motion while sprinting; the same trees pass alone (#5656, 11-01)",
@@ -38,11 +32,14 @@ def entry(**overrides):
     return {**base, **overrides}
 
 
+DATAFIX = entry(id="known-failing-datafix", name="datafix", harness="datafix(#\\d+)?")
+
+
 class RegistryTests(unittest.TestCase):
-    def test_the_registry_holds_one_entry_per_migrated_case_with_verbatim_reasons(self):
+    def test_the_registry_holds_exactly_the_expected_entries_with_verbatim_reasons(self):
         entries = differences.load()
-        self.assertEqual(len(entries), 14)
-        self.assertEqual({e["kind"] for e in entries}, {"deliberate", "quarantine", "known-failing", "known-flaky"})
+        self.assertEqual(len(entries), 7)
+        self.assertEqual({e["kind"] for e in entries}, {"deliberate", "quarantine", "known-flaky"})
         self.assertEqual(differences.harness_reasons("known-failing", entries=entries), KNOWN_FAILING)
         self.assertEqual(differences.harness_reasons("known-flaky", entries=entries), KNOWN_FLAKY)
         self.assertEqual(parity.known_failing(parity.host_config()), KNOWN_FAILING)
@@ -61,13 +58,11 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(parity.known_flaky({"known_flaky": {"food": "timer"}}), {"food": "timer"})
 
     def test_patterns_match_by_full_harness_or_shard_case_id(self):
-        entries = {e["id"]: e for e in differences.load()}
-        datafix = entries["known-failing-datafix"]
-        self.assertTrue(differences.matches_harness(datafix, "datafix"))
-        self.assertTrue(differences.matches_harness(datafix, "datafix#2"))
-        self.assertFalse(differences.matches_harness(datafix, "datafix_other"))
-        self.assertTrue(differences.matches_harness(entries["known-failing-crafter"], "crafter"))
-        self.assertFalse(differences.matches_harness(entries["known-failing-crafter"], "crafter#1"))
+        self.assertTrue(differences.matches_harness(DATAFIX, "datafix"))
+        self.assertTrue(differences.matches_harness(DATAFIX, "datafix#2"))
+        self.assertFalse(differences.matches_harness(DATAFIX, "datafix_other"))
+        self.assertTrue(differences.matches_harness(entry(), "crafter"))
+        self.assertFalse(differences.matches_harness(entry(), "crafter#1"))
 
     def test_malformed_entries_are_refused(self):
         for bad in (entry(kind="sometimes"),
@@ -98,13 +93,14 @@ class ScorerTests(unittest.TestCase):
         return {row["id"]: row for row in differences.score_results(results, entries or differences.load())}
 
     def test_a_failing_known_case_is_excused_and_a_passing_one_is_stale(self):
-        rows = self.rows({"crafter": "fail", "datafix#1": "fail", "datafix#2": "pass", "sculk": "pass"})
+        entries = [entry(), DATAFIX]
+        rows = self.rows({"crafter": "fail", "datafix#1": "fail", "datafix#2": "pass", "sculk": "pass"}, entries)
         self.assertEqual((rows["known-failing-crafter"]["matched"], rows["known-failing-crafter"]["failed"],
                           rows["known-failing-crafter"]["stale"]), (["crafter"], 1, False))
         # One failing shard keeps the harness's entry live even though another shard passed.
         self.assertFalse(rows["known-failing-datafix"]["stale"])
         self.assertNotIn("sculk", [case for row in rows.values() for case in row["matched"]])
-        rows = self.rows({"crafter": {"status": "pass"}})
+        rows = self.rows({"crafter": {"status": "pass"}}, entries)
         self.assertTrue(rows["known-failing-crafter"]["stale"])
         lines = differences.report_lines(list(rows.values()))
         self.assertTrue(any(line.startswith("STALE known-failing-crafter:") for line in lines), lines)
@@ -224,18 +220,41 @@ class FlakyStaleTests(unittest.TestCase):
 
 
 class CliTests(unittest.TestCase):
-    def test_report_mode_lists_every_entry_and_the_stale_ones(self):
+    def test_registry_path_must_be_a_directory(self):
+        script = Path(__file__).resolve().parents[1] / "tools" / "parity_differences.py"
         with tempfile.TemporaryDirectory() as tmp:
-            results = Path(tmp) / "results.json"
-            results.write_text(json.dumps({"crafter": "pass", "datafix#1": "fail"}))
+            root = Path(tmp)
+            results = root / "results.json"
+            results.write_text('{"synthetic": "fail"}', encoding="utf-8")
+            empty_registry = root / "empty"
+            empty_registry.mkdir()
+            for registry, status in ((root / "missing", 1), (results, 1), (empty_registry, 0)):
+                with self.subTest(registry=registry.name):
+                    result = subprocess.run(
+                        [sys.executable, "-B", str(script), "--registry", str(registry), "--results", str(results)],
+                        capture_output=True, text=True, timeout=15,
+                    )
+                    self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    if status:
+                        self.assertIn(f"differences registry: {registry}: not a directory", result.stderr)
+                    else:
+                        self.assertEqual(result.stderr, "")
+
+    def test_report_mode_lists_every_entry_and_the_stale_ones(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as folder:
+            results = Path(folder) / "results.json"
+            results.write_text(json.dumps({"crafter": "pass", "datafix": "fail"}))
+            for known in (entry(), DATAFIX):
+                (Path(tmp) / f"{known['id']}.json").write_text(json.dumps(known))
             import io
             from contextlib import redirect_stdout
             out = io.StringIO()
             with redirect_stdout(out):
-                code = differences.main(["--results", str(results)])
+                code = differences.main(["--results", str(results), "--registry", tmp])
         text = out.getvalue()
         self.assertEqual(code, 0)
-        self.assertEqual(sum(line.startswith("ENTRY ") for line in text.splitlines()), 14)
+        self.assertEqual(sum(line.startswith("ENTRY ") for line in text.splitlines()), 2)
         self.assertIn("STALE known-failing-crafter:", text)
         self.assertNotIn("STALE known-failing-datafix:", text)
 

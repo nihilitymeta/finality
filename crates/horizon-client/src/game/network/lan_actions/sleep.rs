@@ -111,7 +111,7 @@ impl Game<'_> {
             // leaves an already-occupied bed alone.
             self.occupy_bed(head);
             let block = self.world.block(head[0], head[1], head[2]);
-            let bed_exists = self.res.facts().get(block).name.ends_with("_bed");
+            let bed_exists = self.is_bed(block);
             let modded = !mod_api::__private::mods().is_empty();
             let name = if modded && !gone {
                 self.lan
@@ -186,7 +186,12 @@ impl Game<'_> {
                 }
             }
         };
-        if self.player.is_some() && !self.lan_acting_fake && !self.spectator() {
+        if self.player.is_some()
+            && !self.lan_acting_fake
+            && !self.lan_acting_virtual_operator
+            && !self.spectator()
+            && !self.current_staff_vanished()
+        {
             count(self.sleeping.is_some(), self.sleep_timer);
         }
         if let Some(host) = self.lan.as_ref() {
@@ -219,6 +224,7 @@ impl Game<'_> {
         g.placed
             && g.participates_in_player_simulation()
             && !g.spectator()
+            && !self.staff_vanished(g.uuid)
             && (g.bed.is_some()
                 || !self
                     .lan
@@ -257,7 +263,8 @@ impl Game<'_> {
     /// "Sleeping through this night" once enough are in bed, on the action bar.
     pub(in crate::game) fn announce_sleep_status(&mut self) {
         // `!this.players.isEmpty()`: a level without players keeps its counts.
-        let host_here = self.player.is_some() && !self.lan_acting_fake;
+        let host_here =
+            self.player.is_some() && !self.lan_acting_fake && !self.lan_acting_virtual_operator;
         let guests_here = self
             .lan
             .as_ref()
@@ -378,7 +385,12 @@ impl Game<'_> {
             let content = horizon_client::lan::data::component_nbt(&text.component());
             if let Some(host) = self.lan.as_mut() {
                 if let Some(uuid) = player {
-                    host.hub.system_message_about(uuid, content, |_| true);
+                    host.hub.system_line_about(
+                        uuid,
+                        Some(horizon_client::lan::SystemLine::Advancement),
+                        content,
+                        |_| true,
+                    );
                 } else {
                     host.hub.system_message(content);
                 }
@@ -413,6 +425,10 @@ mod sleep_hooks_tests;
 #[cfg(test)]
 #[path = "tests/sleep_level_tests.rs"]
 mod sleep_level_tests;
+#[cfg(test)]
+#[path = "tests/vanished_leak_tests.rs"]
+mod vanished_leak_tests;
+
 #[cfg(test)]
 mod sleep_status_tests {
     use crate::game::Game;

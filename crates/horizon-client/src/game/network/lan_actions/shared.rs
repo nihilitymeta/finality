@@ -90,7 +90,7 @@ pub(in crate::game) struct GuestPlay {
     /// `Stats.LEAVE_GAME` is counted: a guest is saved more than once on the
     /// way out, the statistic is awarded once (`Game::award_leave_game`).
     pub(super) left_game: bool,
-    last_inventory: Option<u64>,
+    last_inventory: Option<super::advancements::SeenInventory>,
     /// `ServerPlayer.levitationStartPos` and `levitationStartTime`.
     levitation: Option<([f64; 3], u64)>,
     /// The fall, lava ride, Nether trip and blast the guest's advancements track.
@@ -101,9 +101,7 @@ pub(in crate::game) struct GuestPlay {
     /// stood, with what it was worked out from: the box's width and height bits (the traveller's pose dimensions)
     /// and the memo over its cells.
     pub(super) portal_quiet: Option<([u64; 2], horizon_client::lan::box_memo::BoxMemo)>,
-    /// `ServerPlayer.wonGame`: the End poem is showing, the player waits for
-    /// its client's PERFORM_RESPAWN (`respawn_requested`).
-    pub(super) won_game: bool,
+    /// The client's PERFORM_RESPAWN came while the End poem was showing (`Guest::won_game`).
     pub(super) respawn_requested: bool,
     /// `Player.takeXpDelay`: ticks until the next orb can be taken.
     pub(super) xp_delay: u32,
@@ -151,14 +149,26 @@ pub(super) enum TurnRefused {
     Nested,
 }
 
+/// The body of the player a guest's turn took the place of. Their inventory, off hand and
+/// effects are in that guest's record meanwhile.
+pub(in crate::game) struct OuterPlayer {
+    /// The guest whose turn it is.
+    pub(in crate::game) conn: u32,
+    /// None for the host.
+    pub(in crate::game) uuid: Option<u128>,
+    pub(in crate::game) player: Option<PlayerMotion>,
+    pub(in crate::game) selected: usize,
+    pub(in crate::game) attachments: horizon_mod_runtime::attachments::ResidentAttachments,
+}
+
 /// The game's own state while a guest's is swapped in (`enter_guest`), and
 /// the guest's records that live outside `Guest`.
 pub(super) struct GuestSwap {
-    attachments: horizon_mod_runtime::attachments::ResidentAttachments,
+    /// Where this turn's [`OuterPlayer`] is in `lan_outer_players`.
+    outer: usize,
     conn: u32,
     i: usize,
     play: GuestPlay,
-    player: Option<PlayerMotion>,
     player_save_projection: (
         Option<horizon_world::living_fall::ImpulseContext>,
         Option<bool>,
@@ -169,7 +179,6 @@ pub(super) struct GuestSwap {
     eye: (f32, f32),
     yaw: f32,
     pitch: f32,
-    selected: usize,
     mode: horizon_client::command::args::GameMode,
     creative: bool,
     /// The previous game mode of the turn this one nests in: each player's
@@ -221,7 +230,7 @@ pub(super) struct GuestSwap {
     message: Option<(String, std::time::Instant)>,
     host_ender: Option<((i32, i32, i32), Option<u64>)>,
     adv_loaded: bool,
-    last_inventory: Option<u64>,
+    last_inventory: Option<super::advancements::SeenInventory>,
     levitation: Option<([f64; 3], u64)>,
     marks: super::advancements::TravelMarks,
     death_cause: Option<String>,
@@ -238,6 +247,8 @@ pub(super) struct GuestSwap {
     ),
     /// Whether the outer turn is a fake player.
     acting_fake: bool,
+    /// Whether the outer turn is the hidden virtual operator.
+    acting_virtual_operator: bool,
     /// That turn's other-player building boxes.
     building_boxes: BuildingPlayers,
     /// That turn's `known_movement`.
@@ -490,14 +501,6 @@ pub(super) fn swing_packet(id: i32, hand: Hand, animation: SwingAnimation) -> C 
     })
 }
 
-/// The block columns `Entity.isInWall` looks at: `AABB.ofSize` around the
-/// eyes, 0.8 of the body's width across (`BlockPos.betweenClosedStream`).
-fn eye_columns(at: [f64; 3], body: Dimensions) -> [std::ops::RangeInclusive<i32>; 2] {
-    let half = f64::from(body.width * 0.8) / 2.0;
-    let range = |v: f64| (v - half).floor() as i32..=(v + half).floor() as i32;
-    [range(at[0]), range(at[2])]
-}
-
 /// What `ServerPlayerGameMode.handleBlockBreakAction`'s STOP_DESTROY_BLOCK branch does with a
 /// guest's STOP.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -541,7 +544,7 @@ fn reset_use_attack_strength(ticker: &mut i32, before: u32, after: u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{copied_respawn_point, eye_columns, reset_use_attack_strength};
+    use super::{copied_respawn_point, reset_use_attack_strength};
     use crate::game::api_values::TryIntoApi;
     use horizon_client::pose::Pose;
     #[test]
@@ -1183,7 +1186,9 @@ mod tests {
             let display = index.first_display("minecraft:stick").unwrap();
             game.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
                 guest.inventory[0] = Some(planks.clone());
-                guest.recipe_book.add_recipes(index, &["minecraft:stick".to_owned()]);
+                guest
+                    .recipe_book
+                    .add_recipes(index, &["minecraft:stick".to_owned()]);
             });
             game.lan_open_crafting(12, [1, 64, 1]);
             let place = |game: &mut crate::game::Game<'_>| {
@@ -1207,7 +1212,12 @@ mod tests {
             place(game);
             let guest = &game.lan.as_ref().unwrap().hub.guests[0];
             assert_eq!(
-                guest.craft_grid.iter().flatten().map(|s| s.count).sum::<u32>(),
+                guest
+                    .craft_grid
+                    .iter()
+                    .flatten()
+                    .map(|s| s.count)
+                    .sum::<u32>(),
                 2,
                 "both planks are in the grid once no window is open"
             );
@@ -1284,9 +1294,9 @@ mod tests {
                     Clientbound::decode(id, r.rest()).unwrap()
                 })
                 .collect();
-            let close = sent.iter().position(
-                |p| matches!(p, Clientbound::ContainerClose(c) if c.container == window),
-            );
+            let close = sent
+                .iter()
+                .position(|p| matches!(p, Clientbound::ContainerClose(c) if c.container == window));
             let reply = sent.iter().position(
                 |p| matches!(p, Clientbound::CustomPayload(c) if c.channel == recipes::TRANSFER_CHANNEL),
             );
@@ -1915,6 +1925,7 @@ mod tests {
                             playing: false,
                             song_clock_present: false,
                             loaded_clock: false,
+                            playlist_slot: None,
                         },
                     ),
                 );
@@ -2579,19 +2590,22 @@ mod tests {
     /// suffocate there, as a full-sized player 0.3 from the wall doesn't.
     #[test]
     fn a_small_player_checks_only_the_blocks_at_their_small_eyes() {
-        let at = [205.95, 100.0, 530.5];
-        assert_eq!(
-            eye_columns(at, Pose::Standing.dimensions(0.1)),
-            [205..=205, 530..=530]
-        );
-        assert_eq!(
-            eye_columns(at, Pose::Standing.dimensions(1.0)),
-            [205..=206, 530..=530]
-        );
-        assert_eq!(
-            eye_columns([205.7, 100.0, 530.5], Pose::Standing.dimensions(1.0)),
-            [205..=205, 530..=530]
-        );
+        use horizon_client::mobs::suffocation::in_wall;
+        // A wall of full cubes from x 206 on.
+        let wall = |x: i32, _: i32, _: i32, eye: &horizon_core::geometry::Aabb| {
+            x >= 206 && eye.max(horizon_core::geometry::Axis::X) > 206.0
+        };
+        let eyes = |at: [f64; 3], scale: f32| {
+            let body = Pose::Standing.dimensions(scale);
+            in_wall(
+                body.width,
+                [at[0], at[1] + f64::from(body.eye_height), at[2]],
+                wall,
+            )
+        };
+        assert!(!eyes([205.95, 100.0, 530.5], 0.1));
+        assert!(eyes([205.95, 100.0, 530.5], 1.0));
+        assert!(!eyes([205.7, 100.0, 530.5], 1.0));
     }
 }
 
@@ -2981,7 +2995,6 @@ mod pickup_xp_tests {
 
 #[cfg(test)]
 mod respawn_world_point_tests {
-    use crate::game::{Audio, Game, Options, Progress, Settings, load_resources};
     use horizon_client::lan::{Joined, NetConfig, Out, PlayerSender, guest::Guest, hub::HubConfig};
     use horizon_core::geometry::Vec3;
     use horizon_protocol::packets::{configuration::ClientInformation, play::Clientbound};
@@ -2992,35 +3005,12 @@ mod respawn_world_point_tests {
     #[ignore = "daily"]
     fn guest_respawn_keeps_world_information_distinct_from_personal_landing() {
         let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            std::time::Instant::now(),
-            false,
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::loaded_game(
+            &mut resources,
+            root,
             crate::game::execution_role::ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
+        );
         let scratch = std::env::temp_dir().join(format!(
             "horizon-respawn-point-{}-{}",
             std::process::id(),
@@ -3332,7 +3322,6 @@ fn touching_unloaded_chunk(
 #[cfg(test)]
 mod guest_close_listener_tests {
     use super::*;
-    use crate::game::{Audio, Options, Progress, Settings, load_resources};
     use horizon_client::{
         chunk::Chunk,
         containers::BlockEntity,
@@ -3394,35 +3383,12 @@ mod guest_close_listener_tests {
         let root = std::path::PathBuf::from(
             std::env::var_os("HORIZON_TEST_RESOURCES").expect("prepared resources required"),
         );
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            std::time::Instant::now(),
-            false,
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::loaded_game(
+            &mut resources,
+            root,
             crate::game::execution_role::ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
+        );
         game.build_registries();
         game.set_allow_commands(true);
         game.world

@@ -36,8 +36,79 @@ fn valid_move_delta(delta: [f64; 3]) -> Option<horizon_core::geometry::Vec3> {
         ))
 }
 
+/// `ServerGamePacketListenerImpl.clampHorizontal` / `clampVertical`: what the server accepts
+/// of a reported position.
+const POSITION_HORIZONTAL_MAX: f64 = 3.0e7;
+const POSITION_VERTICAL_MAX: f64 = 2.0e7;
+/// The farthest `set_local_player_position` moves the player in one call, in blocks.
+const SET_POSITION_MAX_DISTANCE: f64 = 128.0;
+
+/// Validates a `set_local_player_position` target against where the player is: finite, inside
+/// the server's accepted range and within `SET_POSITION_MAX_DISTANCE` of `from`.
+fn valid_set_position(from: Vec3, position: [f64; 3]) -> Option<Vec3> {
+    let [x, y, z] = position;
+    if !position.iter().all(|v| v.is_finite())
+        || x.abs() > POSITION_HORIZONTAL_MAX
+        || z.abs() > POSITION_HORIZONTAL_MAX
+        || y.abs() > POSITION_VERTICAL_MAX
+    {
+        return None;
+    }
+    let to = Vec3::new(x, y, z);
+    let d = to.subtract(from);
+    (d.x * d.x + d.y * d.y + d.z * d.z <= SET_POSITION_MAX_DISTANCE * SET_POSITION_MAX_DISTANCE)
+        .then_some(to)
+}
+
 #[allow(dead_code)]
 impl Game<'_> {
+    /// For a client mod: puts the local player's feet at `position` on this client (see
+    /// `ClientHost::set_local_player_position`). The old position follows, so nothing is
+    /// interpolated, and the entity sections are told as a server teleport tells them. The
+    /// position report is not sent here: the next tick's `PositionSender` update sees the
+    /// move, and `request_position` makes it go out even when it is smaller than its
+    /// threshold. Returns whether the player moved.
+    pub(super) fn set_local_player_position(&mut self, position: [f64; 3]) -> bool {
+        if !self.local_player_can_move() {
+            return false;
+        }
+        let Some(from) = self.player.as_ref().map(|p| p.position) else {
+            return false;
+        };
+        let Some(to) = valid_set_position(from, position) else {
+            return false;
+        };
+        let column = |v: f64| (v.floor() as i32) >> 4;
+        if !self
+            .world
+            .chunks
+            .contains_key(&(column(to.x), column(to.z)))
+        {
+            return false;
+        }
+        if let Some(p) = self.player.as_mut() {
+            p.position = to;
+            p.old_position = to;
+            // The last move's contacts describe where the player was.
+            p.collision = Default::default();
+            p.ground.horizontal_collision = false;
+        }
+        self.previous_position = to;
+        // Ground and its supporting block at the destination (a zero displacement refreshes
+        // them as the server's own translation does), before anything is told of the move.
+        let _ = self.with_displacement_motion(|motion| {
+            motion.predict_player_displacement(horizon_core::geometry::Vec3::ZERO)
+        });
+        let id = super::wire_entity_id_to_u32(self.own_entity_id());
+        self.entity_section_step(id, [from.x, from.y, from.z], [to.x, to.y, to.z]);
+        if let Some(remote) = self.remote.as_mut() {
+            // Kept from the first move until the server hears of it.
+            remote.local_position_base.get_or_insert(from);
+            remote.position_sender.request_position();
+        }
+        true
+    }
+
     /// For a client mod: a push added to the local player's velocity, in blocks a tick, as an
     /// explosion's knockback is (the window's player moves itself, as vanilla's client does). Each component is
     /// clamped to -4..4; a spectator, or a value that is not a number, is left alone.
@@ -90,8 +161,10 @@ impl Game<'_> {
 
     /// For a client mod: moves the local player by `delta` through ordinary collision
     /// resolution (`Entity.move(MoverType.SELF, delta)`), keeping step height, ground,
-    /// fall, and velocity effects. Returns the actual displacement made, or `Ok(None)`
-    /// when no local player can move or `delta` is non-finite / out of bounds.
+    /// velocity, and movement-history effects (fall distance is updated when
+    /// `applyEffectsFromBlocks` runs, as in vanilla 26.4). Returns the actual displacement
+    /// made, or `Ok(None)` when no local player can move or `delta` is non-finite / out of
+    /// bounds.
     pub(super) fn move_local_player_by(
         &mut self,
         delta: [f64; 3],
@@ -283,6 +356,73 @@ mod motion_tests {
     }
 
     #[test]
+    fn set_position_target_must_be_finite_in_range_and_near() {
+        let here = Vec3::new(10.0, 64.0, -5.0);
+        assert_eq!(
+            valid_set_position(here, [12.5, 70.0, -5.0]),
+            Some(Vec3::new(12.5, 70.0, -5.0))
+        );
+        // 128 blocks away is the limit, inclusive.
+        assert!(valid_set_position(here, [138.0, 64.0, -5.0]).is_some());
+        assert_eq!(valid_set_position(here, [138.001, 64.0, -5.0]), None);
+        for bad in [
+            [f64::NAN, 64.0, 0.0],
+            [0.0, f64::INFINITY, 0.0],
+            [0.0, 64.0, f64::NEG_INFINITY],
+        ] {
+            assert_eq!(valid_set_position(here, bad), None, "{bad:?}");
+        }
+        // Beyond what the server accepts of a report, even from a player already out there.
+        let far = Vec3::new(3.0e7, 64.0, 0.0);
+        assert!(valid_set_position(far, [3.0e7, 64.0, 0.0]).is_some());
+        assert_eq!(valid_set_position(far, [3.0e7 + 1.0, 64.0, 0.0]), None);
+        let high = Vec3::new(0.0, 2.0e7, 0.0);
+        assert_eq!(valid_set_position(high, [0.0, 2.0e7 + 1.0, 0.0]), None);
+    }
+
+    #[test]
+    fn set_local_player_position_snaps_without_interpolation_and_keeps_velocity() {
+        if std::env::var_os("HORIZON_TEST_RESOURCES").is_none() {
+            return;
+        }
+        let mut resources = None;
+        let mut game = crate::game::native_machines::tests::server_game(&mut resources);
+        let start = horizon_core::geometry::Vec3::new(0.5, 64.0, 0.5);
+        game.player =
+            Some(horizon_client::motion::PlayerMotion::new(game.motion, start).unwrap());
+        game.previous_position = start;
+        game.player.as_mut().unwrap().velocity = horizon_core::geometry::Vec3::new(0.1, 0.2, 0.3);
+        let host = |g: &mut crate::game::Game<'_>, to: [f64; 3]| {
+            <dyn mod_api::ClientHost>::set_local_player_position(g, to)
+        };
+
+        // Chunk (1, 0) is not loaded: refused, nothing changed.
+        assert!(!host(&mut game, [20.5, 64.0, 0.5]));
+        assert_eq!(game.player.as_ref().unwrap().position, start);
+
+        game.world
+            .chunks
+            .insert((1, 0), std::sync::Arc::new(horizon_client::chunk::Chunk::empty(1, 0)));
+        assert!(host(&mut game, [20.5, 70.0, 0.5]));
+        let to = horizon_core::geometry::Vec3::new(20.5, 70.0, 0.5);
+        let p = game.player.as_ref().unwrap();
+        assert_eq!((p.position, p.old_position, game.previous_position), (to, to, to));
+        assert_eq!(
+            (p.velocity.x, p.velocity.y, p.velocity.z),
+            (0.1, 0.2, 0.3)
+        );
+
+        // Not finite, or a hop past the distance limit: refused.
+        assert!(!host(&mut game, [f64::NAN, 70.0, 0.5]));
+        assert!(!host(&mut game, [20.5 + 129.0, 70.0, 0.5]));
+        assert_eq!(game.player.as_ref().unwrap().position, to);
+
+        // No local player: refused.
+        game.player = None;
+        assert!(!host(&mut game, [20.5, 70.0, 0.5]));
+    }
+
+    #[test]
     fn move_local_player_delta_checks_finite_inclusive_bounds() {
         assert_eq!(
             valid_move_delta([0.0, 0.0, 0.0]),
@@ -418,13 +558,35 @@ mod motion_tests {
         assert!(p.collision.horizontal);
         assert_eq!(p.velocity.x, 0.0, "horizontal collision zeroes velocity.x");
 
-        // Fall and land on the stone floor: updates on_ground and resets fall_distance.
+        // Fall and land on the stone floor: `Entity.move` updates `on_ground`, zeros
+        // `velocity.y`, and records movement history; since 26.4 fall distance accumulates
+        // and resets when `applyEffectsFromBlocks` flushes that history.
+        let apply_block_effects = |game: &mut Game<'_>| {
+            let entities = game.player_entity_collisions();
+            let player = game.player.as_mut().unwrap();
+            horizon_client::motion::MotionWorld {
+                entities: &entities,
+                player,
+                scene: &mut game.world,
+                assets: &game.pack.assets,
+                collision_binding: game.collision,
+                resources: game.motion,
+                health: &game.health_resources,
+                loop_context: &game.loop_context,
+                damage_hooks: &game.damage_hooks,
+                tag_items: None,
+                block_registries: None,
+            }
+            .apply_effects_from_blocks()
+            .unwrap();
+        };
         {
             let p = game.player.as_mut().unwrap();
             p.position = horizon_core::geometry::Vec3::new(1.5, 67.0, 1.5);
             p.ground.on_ground = false;
             p.fall_distance = 0.0;
             p.velocity = horizon_core::geometry::Vec3::new(0.0, -0.5, 0.0);
+            p.history.clear();
         }
         let fell = <dyn mod_api::ClientHost>::move_local_player_by(&mut game, [0.0, -1.5, 0.0])
             .unwrap()
@@ -432,6 +594,13 @@ mod motion_tests {
         assert!((fell[1] + 1.5).abs() < 1e-6);
         let p = game.player.as_ref().unwrap();
         assert!(!p.ground.on_ground);
+        assert_eq!(
+            p.fall_distance, 0.0,
+            "Entity.move defers fall_distance to applyEffectsFromBlocks in 26.4"
+        );
+        assert_eq!(p.history.records().len(), 1);
+        apply_block_effects(&mut game);
+        let p = game.player.as_ref().unwrap();
         assert!(p.fall_distance > 1.0, "fall_distance={}", p.fall_distance);
 
         let landed = <dyn mod_api::ClientHost>::move_local_player_by(&mut game, [0.0, -2.5, 0.0])
@@ -441,8 +610,10 @@ mod motion_tests {
         let p = game.player.as_ref().unwrap();
         assert!((p.position.y - 64.0).abs() < 1e-6);
         assert!(p.ground.on_ground);
-        assert_eq!(p.fall_distance, 0.0);
         assert_eq!(p.velocity.y, 0.0);
+        apply_block_effects(&mut game);
+        let p = game.player.as_ref().unwrap();
+        assert_eq!(p.fall_distance, 0.0);
 
         // Outside the world phase -> LevelWriteError::Unavailable without unwinding.
         let outside = {

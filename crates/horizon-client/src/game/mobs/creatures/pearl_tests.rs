@@ -92,7 +92,7 @@ fn a_pearl_feels_the_water_its_box_touches() {
         controlling_player_movement: None,
         nearest_player: None,
         others: &[],
-        dragon: None,
+        dragons: Vec::new(),
         armor_stands: &[],
         leash_boats: &[],
         who_lookup: None,
@@ -104,6 +104,7 @@ fn a_pearl_feels_the_water_its_box_touches() {
         village: None,
         species_slots: None,
         others_solid: None,
+        solid_entities: &[],
         daylight: true,
         monsters_burn: false,
         entity_tags: None,
@@ -137,6 +138,7 @@ fn a_pearl_feels_the_water_its_box_touches() {
         asks_baby_spawn: false,
         asks_is_ladder: false,
         border: None,
+        compact_tickets: None,
         section_writer: None,
     };
     let pw = ProjWorld {

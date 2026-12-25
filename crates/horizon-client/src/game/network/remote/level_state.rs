@@ -3,7 +3,34 @@
 use super::*;
 
 impl Game<'_> {
-    pub(super) fn set_registries_body(&mut self, registries: Arc<Dynamic>) -> Result<()> {
+    pub(super) fn set_registries_body(&mut self, mut registries: Arc<Dynamic>) -> Result<()> {
+        let older = self
+            .remote
+            .as_ref()
+            .is_some_and(|r| !r.session.server_version().is_pinned_layout());
+        // By registry, how many entries gave way to the game's own, and the first one's error.
+        let mut own = std::collections::BTreeMap::<&str, (usize, String)>::new();
+        // A refused entry leaves nothing applied.
+        while let Err(error) = self.apply_registries(registries.clone()) {
+            let root = self.res.core.item_data.root();
+            let Some((kind, replaced)) = older
+                .then(|| horizon_client::net::with_own_entry(&registries, &*error, root))
+                .flatten()
+            else {
+                return Err(error);
+            };
+            own.entry(kind).or_insert_with(|| (0, error.to_string())).0 += 1;
+            registries = Arc::new(replaced);
+        }
+        for (kind, (count, first)) in own {
+            log::warn!(
+                "Can't read {count} entries of the server's {kind} registry, using the game's own: {first}"
+            );
+        }
+        Ok(())
+    }
+    fn apply_registries(&mut self, registries: Arc<Dynamic>) -> Result<()> {
+        registries.check_dimensions()?;
         let entries: Vec<(&str, serde_json::Value)> = registries
             .registries
             .get("minecraft:enchantment")
@@ -110,8 +137,12 @@ impl Game<'_> {
             r.painting_variants = painting_variants;
             let bits = ceil_log2(biomes.len());
             let column = r.chunk_format.layout();
-            r.chunk_format =
-                Arc::new(ChunkFormat::new(&r.dimension, biomes, bits).in_column(column));
+            let noise_biomes = !r.session.server_version().is_pinned_layout();
+            r.chunk_format = Arc::new(
+                ChunkFormat::new(&r.dimension, biomes, bits)
+                    .with_noise_biomes(noise_biomes)
+                    .in_column(column),
+            );
             r.registries = registries;
             r.resolve_clocks();
         }
@@ -185,7 +216,10 @@ impl Game<'_> {
         self.world.day_time = r.clock_time(r.default_clock);
         r.level = spawn.dimension.clone();
         r.level_key = mod_api::__private::dimension_key(&spawn.dimension);
-        r.hashed_seed = spawn.seed;
+        // 26.4's spawn info has no seed (its chunks hold their biomes zoomed); an older server's
+        // adapter keeps the one it sent.
+        let biome_seed = r.session.biome_seed();
+        r.hashed_seed = biome_seed.unwrap_or(0);
         r.game_mode = spawn.game_type;
         r.flat = spawn.flat;
         r.loaded_sent = false;
@@ -202,6 +236,7 @@ impl Game<'_> {
         r.creative_drops = 0;
         self.ambience.moodiness = 0.0;
         r.position_sender = Default::default();
+        r.local_position_base = None;
         r.predictions.clear();
         self.set_mode_id(spawn.game_type);
         // handleLogin / handleRespawn: `MultiPlayerGameMode.setLocalMode(gameType,
@@ -230,7 +265,7 @@ impl Game<'_> {
             streaming.radius = self.streaming.radius;
             self.streaming = streaming;
             let (time, day) = (self.world.game_time, self.world.day_time);
-            self.reset_client_world(spawn.seed);
+            self.reset_client_world(biome_seed.unwrap_or(0));
             // Entity IDs belong to this ClientLevel, not the connection. A
             // same-level respawn keeps it; a replacement invalidates handles.
             self.native_lifecycle_open_started();
@@ -245,6 +280,7 @@ impl Game<'_> {
             self.clear_client_particles();
             if let Some(r) = self.remote.as_mut() {
                 r.entities.clear();
+                r.glowing.clear();
                 r.general_entities.clear();
                 r.entity_mirror.clear();
                 r.passenger_vehicles.clear();
@@ -254,6 +290,7 @@ impl Game<'_> {
                 r.vehicle_step = None;
                 r.head_lerps.clear();
                 r.pending_items.clear();
+                r.discarded.clear();
                 // The entity ids are the old world's; the new dimension's
                 // player entities re-map to their profiles on AddEntity.
                 r.level_players.clear();
@@ -278,14 +315,18 @@ impl Game<'_> {
             }
         }
         self.streaming.relight_resent = relight_resent;
+        if biome_seed.is_none() {
+            self.clear_lod_for_world_entry();
+        }
         let has_sky = self
             .remote
             .as_ref()
             .is_none_or(|r| r.dimension.has_skylight);
         self.streaming.sky_light = has_sky;
         self.streaming.nether_shading = self.nether_lighting();
-        // The seed in SpawnInfo is already the hashed one the client's BiomeManager holds.
-        self.streaming.biome_zoom = horizon_core::biome::BiomeZoom::new(spawn.seed);
+        // An older server's seed is already the hashed one its client's BiomeManager holds; a
+        // 26.4 server's chunks hold a biome per block, which no zoom reads.
+        self.streaming.biome_zoom = horizon_core::biome::BiomeZoom::new(biome_seed.unwrap_or(0));
         let player = self.player.as_ref();
         self.particles
             .detach_tracking_target(TrackingTarget::LocalPlayer, || {
@@ -336,11 +377,33 @@ impl Game<'_> {
             .collect();
         self.forget_remote_columns(&mut gone, true)
     }
+    pub(super) fn set_remote_chunk_cache_radius_body(&mut self, distance: i32) {
+        self.streaming.radius = self.streaming_render_distance(Some(distance));
+        let Some(r) = self.remote.as_mut() else {
+            return;
+        };
+        let old_range = storage_range(r.view_distance);
+        let new_range = storage_range(distance);
+        let center = r.chunk_center;
+        r.view_distance = distance;
+        if old_range != new_range {
+            // ClientChunkCache.updateViewRadius: a new storage of that size.
+            self.drop_remote_chunks_out_of_range(center, distance);
+            let columns: Vec<(i32, i32)> = self.world.chunks.keys().copied().collect();
+            if let Some(r) = self.remote.as_mut() {
+                r.chunk_slots.rebuild(distance, &columns);
+            }
+        }
+    }
     /// Every column goes with the client level. Returns the positions it
     /// freed (`forget_remote_columns`).
     pub(super) fn forget_all_remote_columns_body(&mut self) -> Vec<(i32, i32)> {
         let mut gone = self.world.chunks.keys().copied().collect();
-        self.forget_remote_columns(&mut gone, false)
+        let freed = self.forget_remote_columns(&mut gone, false);
+        if let Some(r) = self.remote.as_mut() {
+            r.chunk_slots.clear();
+        }
+        freed
     }
     /// Forgets the `gone` columns (and empties the set): their chunks (freed on a thread
     /// of their own when there are many), their sections in the renderer and their block
@@ -372,6 +435,8 @@ impl Game<'_> {
         if self.release_when_settled && !freed_at.is_empty() {
             self.release_last_unload = Some(std::time::Instant::now());
         }
+        self.streaming
+            .light_backlog_first(&mut self.world, gone.iter().copied());
         let freed =
             horizon_client::streaming::Streaming::take_remote_columns(&mut self.world, gone);
         self.streaming.forget_columns(&mut self.world, gone);
@@ -387,6 +452,10 @@ impl Game<'_> {
         let gone_chunks: Vec<(i32, i32)> = gone.iter().copied().collect();
         self.world.block_entities.unload_chunks(&gone_chunks);
         if let Some(r) = self.remote.as_mut() {
+            let view_distance = r.view_distance;
+            for &pos in &freed_at {
+                r.chunk_slots.remove(view_distance, pos);
+            }
             r.attachments.retain(|holder, _| match *holder {
                 Holder::Chunk([x, z]) => !gone.contains(&(x, z)),
                 Holder::BlockEntity([x, _, z]) => !gone.contains(&(x >> 4, z >> 4)),

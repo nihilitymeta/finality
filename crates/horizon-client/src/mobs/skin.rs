@@ -65,6 +65,9 @@ pub struct SkinModels {
     /// render type's (spiders', endermen's...) as [`SkinJob::FLAT_MODEL`] draws, and
     /// `entityTranslucent` layers (a horse's markings, a slime's outer cube).
     pub tagged: bool,
+    /// Counts the store's restarts: draws kept from before one point at
+    /// vertices that are gone.
+    generation: u32,
 }
 
 /// A stored item model: its quads' vertices in order, by runs of quads that
@@ -92,7 +95,7 @@ const STORE_LIMIT: u32 = 4 << 20;
 /// keep signed zero and animation precision; collisions only replace an entry.
 /// Slots start pre-filled with the valid identity rotation `[0; 3]`, removing
 /// `Option` tags and avoiding sentinel collisions.
-struct Rotations(Box<[Rotation; 256]>);
+pub(crate) struct Rotations(Box<[Rotation; 256]>);
 
 #[derive(Clone, Copy)]
 struct Rotation {
@@ -165,9 +168,29 @@ impl SkinModels {
         self.stored.clear();
         self.items.clear();
         self.vertices = 0;
+        self.generation += 1;
         frame.new_model.clear();
         frame.base = 0;
         frame.reset = true;
+    }
+
+    /// Stores a fixed mesh (an item frame's model): its first vertex and count, good until
+    /// [`Self::generation`] changes.
+    pub fn append(
+        &mut self,
+        frame: &mut SkinFrame,
+        vertices: impl IntoIterator<Item = SkinVertex>,
+    ) -> (u32, u32) {
+        let (first, before) = (self.vertices, frame.new_model.len());
+        frame.new_model.extend(vertices);
+        let count = (frame.new_model.len() - before) as u32;
+        self.vertices += count;
+        (first, count)
+    }
+
+    /// Changes when the store restarts, which [`Retained`] draws don't outlive.
+    pub fn generation(&self) -> u32 {
+        self.generation
     }
 
     /// Returns the precomputed `Poses` reset table for `model` when it is
@@ -446,12 +469,133 @@ pub struct Paint {
 
 /// Where a frame's posed draws go, and the bounds of the current mob's.
 pub struct Skin<'a> {
-    pub models: &'a mut SkinModels,
+    pub(crate) store: Store<'a>,
+    /// Whether a shared store lacked a model this draw asked for: what was
+    /// drawn is incomplete, and must be drawn again with the store its own.
+    pub missed: bool,
     pub frame: &'a mut SkinFrame,
     /// Camera-relative bounds of what this mob drew here (for culling).
     pub bounds: Option<(glam::Vec3, glam::Vec3)>,
     /// The last walk, for a draw that repeats it.
     last: Option<Walked>,
+}
+
+/// The models a [`Skin`] draws from: its own, which stores what it lacks, or
+/// one shared by the threads posing a frame's mobs, each with its own
+/// rotations ([`super::skin_batch`]).
+pub(crate) enum Store<'a> {
+    Own(&'a mut SkinModels),
+    Shared(&'a SkinModels, &'a mut Rotations),
+}
+
+impl Store<'_> {
+    /// [`SkinModels::item`]; a shared store only finds what was stored.
+    pub(crate) fn item(
+        &mut self,
+        model: &Arc<BakedItemModel>,
+        frame: &mut SkinFrame,
+    ) -> Option<&StoredItem> {
+        match self {
+            Store::Own(models) => models.item(model, frame),
+            Store::Shared(models, _) => models
+                .items
+                .get(&(Arc::as_ptr(model) as usize))
+                .and_then(|(_, stored)| stored.as_ref())
+                .map(|(stored, _)| stored),
+        }
+    }
+}
+
+/// Posed draws kept to push again, their parts relative to where the entity
+/// stands ([`Skin::record`], [`Skin::replay`]). Good while the store's
+/// [`SkinModels::generation`] and everything they were drawn from hold.
+#[derive(Default)]
+pub struct Retained {
+    parts: Vec<SkinPart>,
+    /// `part` and `dst` count from the first of these draws.
+    jobs: Vec<SkinJob>,
+    vertices: u32,
+    bounds: Option<(glam::Vec3, glam::Vec3)>,
+    /// Where [`Retained::copy`] took them: the entity's transform then.
+    base: glam::Mat4,
+}
+
+impl Retained {
+    /// Keeps the draws `frame` got since `mark` ([`SkinFrame::mark`]), posed
+    /// under the entity's transform `base`, to [`Self::push`] them again.
+    pub fn copy(
+        &mut self,
+        frame: &SkinFrame,
+        (jobs, parts, vertices): (usize, usize, u32),
+        bounds: Option<(glam::Vec3, glam::Vec3)>,
+        base: glam::Mat4,
+    ) {
+        self.parts.clear();
+        self.parts.extend_from_slice(&frame.parts[parts..]);
+        self.jobs.clear();
+        self.jobs
+            .extend(frame.jobs[jobs..].iter().map(|job| SkinJob {
+                part: job.part - parts as u32,
+                dst: job.dst - vertices,
+                ..*job
+            }));
+        self.vertices = frame.vertices - vertices;
+        self.bounds = bounds;
+        self.base = base;
+    }
+
+    /// Pushes the kept pose with the entity's transform now `base`: moved and
+    /// turned with it, its limbs as they were. Returns the draws' bounds.
+    pub fn push(
+        &self,
+        frame: &mut SkinFrame,
+        base: glam::Mat4,
+    ) -> Option<(glam::Vec3, glam::Vec3)> {
+        let part = frame.parts.len() as u32;
+        let dst = frame.vertices;
+        frame.jobs.extend(self.jobs.iter().map(|job| SkinJob {
+            part: job.part + part,
+            dst: job.dst + dst,
+            ..*job
+        }));
+        frame.vertices += self.vertices;
+        // Most frames only the place changes: add it, and multiply only for a turn.
+        if glam::Mat3::from_mat4(base) == glam::Mat3::from_mat4(self.base) {
+            let by = (base.w_axis - self.base.w_axis).truncate();
+            frame.parts.extend(self.parts.iter().map(|p| {
+                let mut p = *p;
+                p.matrix[12] += by.x;
+                p.matrix[13] += by.y;
+                p.matrix[14] += by.z;
+                p
+            }));
+            return self.bounds.map(|(lo, hi)| (lo + by, hi + by));
+        }
+        let moved = base * self.base.inverse();
+        // Normals only turn: a change of size (a slime's squish) keeps them unit.
+        let unit = |m: glam::Mat4| {
+            let m = glam::Mat3::from_mat4(m);
+            glam::Mat3::from_cols(
+                m.x_axis.normalize_or_zero(),
+                m.y_axis.normalize_or_zero(),
+                m.z_axis.normalize_or_zero(),
+            )
+        };
+        let turn = unit(base) * unit(self.base).transpose();
+        let turned = glam::Mat3::from_mat4(moved);
+        frame.parts.extend(self.parts.iter().map(|p| SkinPart {
+            matrix: (moved * glam::Mat4::from_cols_array(&p.matrix)).to_cols_array(),
+            normal: (turn * glam::Mat3::from_cols_array(&p.normal)).to_cols_array(),
+        }));
+        self.bounds.map(|(lo, hi)| {
+            let center = moved.transform_point3((lo + hi) * 0.5);
+            let half = (hi - lo) * 0.5;
+            let extent = turned.x_axis.abs() * half.x
+                + turned.y_axis.abs() * half.y
+                + turned.z_axis.abs() * half.z;
+            (center - extent, center + extent)
+        })
+    }
 }
 
 /// One walk of [`Skin::draw`]: what it drew, and the jobs it pushed.
@@ -465,8 +609,22 @@ struct Walked {
 impl<'a> Skin<'a> {
     /// One entity's draws into `frame`.
     pub fn new(models: &'a mut SkinModels, frame: &'a mut SkinFrame) -> Self {
+        Self::with_store(Store::Own(models), frame)
+    }
+
+    /// [`Self::new`] over a store other threads read too.
+    pub(super) fn shared(
+        models: &'a SkinModels,
+        rotations: &'a mut Rotations,
+        frame: &'a mut SkinFrame,
+    ) -> Self {
+        Self::with_store(Store::Shared(models, rotations), frame)
+    }
+
+    fn with_store(store: Store<'a>, frame: &'a mut SkinFrame) -> Self {
         Self {
-            models,
+            store,
+            missed: false,
             frame,
             bounds: None,
             last: None,
@@ -486,9 +644,80 @@ impl<'a> Skin<'a> {
         });
     }
 
+    pub(super) fn models(&self) -> &SkinModels {
+        match &self.store {
+            Store::Own(models) => models,
+            Store::Shared(models, _) => models,
+        }
+    }
+
+    /// Keeps what `draw` posed under matrices relative to the entity's
+    /// position, taking it back out of the frame.
+    pub fn record(&mut self, draw: impl FnOnce(&mut Self)) -> Retained {
+        let mark = self.frame.mark();
+        let bounds = self.bounds.take();
+        draw(self);
+        let (jobs, parts, vertices) = mark;
+        let retained = Retained {
+            parts: self.frame.parts[parts..].to_vec(),
+            jobs: self.frame.jobs[jobs..]
+                .iter()
+                .map(|job| SkinJob {
+                    part: job.part - parts as u32,
+                    dst: job.dst - vertices,
+                    ..*job
+                })
+                .collect(),
+            vertices: self.frame.vertices - vertices,
+            bounds: self.bounds,
+            base: glam::Mat4::IDENTITY,
+        };
+        self.frame.truncate(mark);
+        self.bounds = bounds;
+        self.last = None;
+        retained
+    }
+
+    /// Pushes `retained` again with its entity at `at`.
+    pub fn replay(&mut self, retained: &Retained, at: glam::Vec3) {
+        let part = self.frame.parts.len() as u32;
+        let dst = self.frame.vertices;
+        self.frame.parts.extend(retained.parts.iter().map(|p| {
+            let mut p = *p;
+            p.matrix[12] += at.x;
+            p.matrix[13] += at.y;
+            p.matrix[14] += at.z;
+            p
+        }));
+        self.frame
+            .jobs
+            .extend(retained.jobs.iter().map(|job| SkinJob {
+                part: job.part + part,
+                dst: job.dst + dst,
+                ..*job
+            }));
+        self.frame.vertices += retained.vertices;
+        if let Some((lo, hi)) = retained.bounds {
+            let (lo, hi) = (lo + at, hi + at);
+            self.bounds = Some(match self.bounds {
+                Some((l, h)) => (l.min(lo), h.max(hi)),
+                None => (lo, hi),
+            });
+        }
+    }
+
     /// Whether this model can be posed here (stored on first sight).
     pub fn supports(&mut self, model: &Arc<Part>) -> bool {
-        self.models.entry(model, self.frame).is_some()
+        match &mut self.store {
+            Store::Own(models) => models.entry(model, self.frame).is_some(),
+            Store::Shared(models, _) => match models.stored.get(&(Arc::as_ptr(model) as usize)) {
+                Some((_, stored)) => stored.is_some(),
+                None => {
+                    self.missed = true;
+                    false
+                }
+            },
+        }
     }
 
     /// `render::draw_scrolled` on the GPU: false (nothing done) when the
@@ -520,8 +749,18 @@ impl<'a> Skin<'a> {
             }
             return true;
         }
-        let cache_enabled = !self.models.rotation_cache_disabled;
-        let Some((stored, rotations)) = self.models.entry(model, self.frame) else {
+        let cache_enabled = !self.models().rotation_cache_disabled;
+        let entry = match &mut self.store {
+            Store::Own(models) => models.entry(model, self.frame),
+            Store::Shared(models, rotations) => match models.stored.get(&key) {
+                Some((_, stored)) => stored.as_ref().map(|s| (s, &mut **rotations)),
+                None => {
+                    self.missed = true;
+                    None
+                }
+            },
+        };
+        let Some((stored, rotations)) = entry else {
             return false;
         };
         let jobs = self.frame.jobs.len();
@@ -821,6 +1060,72 @@ mod tests {
     use crate::mobs::{Mob, MobData, MobTypes, render};
 
     #[test]
+    fn a_kept_pose_moves_and_turns_with_its_entity() {
+        let model = Arc::new(Part::parse(
+            "root",
+            &serde_json::json!({
+                "pose": [0, 2, 0, 0.3, 0, 0, 1, 1, 1],
+                "polygons": [[[0, 0, 0, 0, 0], [0, 16, 0, 0, 1],
+                              [0, 16, 16, 1, 1], [0, 0, 16, 1, 0]]],
+                "normals": [[1, 0, 0]]
+            }),
+        ));
+        let paint = Paint {
+            uv: [0.0, 0.0, 1.0, 1.0],
+            scroll: 0.0,
+            color: !0,
+            light: 0,
+            overlay: 0,
+        };
+        let poses = Poses::new(&model);
+        let stands = |x: f32, turn: f32| {
+            glam::Mat4::from_translation(glam::Vec3::new(x, 1.0, -30.0))
+                * glam::Mat4::from_rotation_y(turn)
+                * glam::Mat4::from_scale(glam::Vec3::new(-1.0, -1.0, 1.0))
+        };
+        let mut models = SkinModels::default();
+        let mut posed = |base| {
+            let mut frame = SkinFrame::default();
+            let mut skin = Skin::new(&mut models, &mut frame);
+            assert!(skin.draw(&model, base, &poses, paint));
+            let bounds = skin.bounds;
+            (frame, bounds)
+        };
+        let (then, bounds) = posed(stands(1.0, 0.4));
+        let mut kept = Retained::default();
+        kept.copy(&then, (0, 0, 0), bounds, stands(1.0, 0.4));
+        // Moved, then moved and turned: what posing it there would draw.
+        for base in [stands(3.0, 0.4), stands(3.0, 1.9)] {
+            let (expected, expected_bounds) = posed(base);
+            let mut frame = SkinFrame::default();
+            let got = kept.push(&mut frame, base).unwrap();
+            assert_eq!(frame.vertices, expected.vertices);
+            for (a, b) in frame.parts.iter().zip(&expected.parts) {
+                for (a, b) in a
+                    .matrix
+                    .iter()
+                    .chain(&a.normal)
+                    .zip(b.matrix.iter().chain(&b.normal))
+                {
+                    assert!((a - b).abs() < 1.0e-5, "{a} {b}");
+                }
+            }
+            let (lo, hi) = expected_bounds.unwrap();
+            // A turned box's bounds only grow.
+            assert!((got.0 - lo).max_element() < 1.0e-5 && (hi - got.1).max_element() < 1.0e-5);
+        }
+        // Squashed: the normals keep their length.
+        let squashed = stands(3.0, 0.4) * glam::Mat4::from_scale(glam::Vec3::new(1.3, 0.7, 1.3));
+        let mut frame = SkinFrame::default();
+        kept.push(&mut frame, squashed);
+        for part in &frame.parts {
+            for column in glam::Mat3::from_cols_array(&part.normal).to_cols_array_2d() {
+                assert!((glam::Vec3::from_array(column).length() - 1.0).abs() < 1.0e-5);
+            }
+        }
+    }
+
+    #[test]
     fn rotation_cache_can_be_bypassed_between_frames() {
         let model = Arc::new(Part::parse(
             "root",
@@ -958,6 +1263,56 @@ mod tests {
         }
     }
 
+    /// Draws recorded without a position and pushed again at one are the
+    /// draws posed there.
+    #[test]
+    fn retained_draws_land_where_posed_draws_do() {
+        let mut root = Part::parse(
+            "root",
+            &serde_json::json!({
+                "pose": [0, 0, 0, 0.4, -0.3, 0.2, 1, 1, 1],
+                "polygons": [[[0, 0, 0, 0, 0], [0, 16, 0, 0, 1],
+                              [0, 16, 16, 1, 1], [0, 0, 16, 1, 0]]],
+                "normals": [[1, 0, 0]]
+            }),
+        );
+        root.children.push(root.clone());
+        let model = Arc::new(root);
+        let poses = Poses::new(&model);
+        let paint = Paint {
+            uv: [0.0, 0.0, 1.0, 1.0],
+            scroll: 0.0,
+            color: !0,
+            light: 0x70a0,
+            overlay: 0,
+        };
+        let local = glam::Mat4::from_rotation_y(0.7);
+        let at = glam::Vec3::new(5.25, -3.5, 11.0);
+        let (mut models, mut frame) = (SkinModels::default(), SkinFrame::default());
+        models.begin(&mut frame, 0);
+        let mut skin = Skin::new(&mut models, &mut frame);
+        assert!(skin.draw(
+            &model,
+            glam::Mat4::from_translation(at) * local,
+            &poses,
+            paint
+        ));
+        let bounds = skin.bounds.take().unwrap();
+        let store = skin.frame.new_model.clone();
+        let posed = expand(&store, skin.frame);
+        let retained = skin.record(|skin| assert!(skin.draw(&model, local, &poses, paint)));
+        assert!(skin.bounds.is_none());
+        skin.replay(&retained, at);
+        let replayed = expand(&store, skin.frame);
+        assert_eq!(replayed.len(), 2 * posed.len());
+        for (a, b) in posed.iter().zip(&replayed[posed.len()..]) {
+            assert!(glam::Vec3::from(a.pos).abs_diff_eq(glam::Vec3::from(b.pos), 1e-5));
+            assert_eq!((a.uv, a.color), (b.uv, b.color));
+        }
+        let kept = skin.bounds.unwrap();
+        assert!(bounds.0.abs_diff_eq(kept.0, 1e-5) && bounds.1.abs_diff_eq(kept.1, 1e-5));
+    }
+
     #[test]
     fn restart_clears_models_and_marks_frame_reset() {
         let mut models = SkinModels::default();
@@ -995,7 +1350,7 @@ mod tests {
     #[test]
     fn posed_on_the_gpu_every_mob_draws_what_the_cpu_draws() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client/26.3");
+            .join("../../.local/horizon-client/26.4.1");
         if !root.join("entity-models.json").exists() {
             eprintln!("no prepared resources: skipped");
             return;
@@ -1154,7 +1509,7 @@ mod tests {
     #[test]
     fn only_culled_render_types_ask_for_culled_back_faces() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client/26.3");
+            .join("../../.local/horizon-client/26.4.1");
         if !root.join("entity-models.json").exists() {
             eprintln!("no prepared resources: skipped");
             return;
@@ -1233,7 +1588,7 @@ mod tests {
     #[test]
     fn armor_stand_models_pose_on_the_gpu_as_on_the_cpu() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client/26.3");
+            .join("../../.local/horizon-client/26.4.1");
         if !root.join("entity-models.json").exists() {
             eprintln!("no prepared resources: skipped");
             return;

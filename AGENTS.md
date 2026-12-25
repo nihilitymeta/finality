@@ -52,7 +52,7 @@ cargo test -p horizon-mod-package content::entity_type
 cargo build --profile fast -p horizon-game
 ```
 
-Live dedicated server check (with prepared 26.3 resources):
+Live dedicated server check (with prepared 26.4.1 resources):
 
 ```sh
 ./target/fast/horizon-client --dedicated --nogui --port 25599 --resources <prepared-dir>

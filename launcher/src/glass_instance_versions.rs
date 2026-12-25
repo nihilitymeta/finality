@@ -43,6 +43,15 @@ fn is_eligible(release: &Release, installed: &[String]) -> bool {
     release.asset.is_some() || installed.iter().any(|t| t == &release.tag)
 }
 
+/// The note of a Minecraft version none of whose `builds` is eligible here.
+fn unavailable_note(builds: &[usize], releases: &[Release]) -> String {
+    if !builds.is_empty() && builds.iter().all(|&i| releases[i].withdrawn) {
+        horizon_launcher::refusals::withdrawn()
+    } else {
+        tr("No build for this platform").to_string()
+    }
+}
+
 /// The build an unpinned draft on `channel` effectively targets: the installed build Play runs
 /// today, else the first build Save would download on a fresh install.
 fn unpinned_effective_tag(
@@ -262,13 +271,10 @@ fn fold(
     div()
         .flex()
         .flex_col()
-        .overflow_hidden()
+        .cut_straight()
         .rounded(px(radius::ROW))
-        .border_1()
-        .border_color(if warn {
-            ui::warn().opacity(0.65)
-        } else {
-            white(ui::edge::REST)
+        .when(warn, |d| {
+            d.border_1().border_color(ui::warn().opacity(0.65))
         })
         .bg(if warn {
             ui::danger().opacity(if open { 0.16 } else { 0.10 })
@@ -281,7 +287,11 @@ fn fold(
                 div()
                     .p(px(6.))
                     .bg(gpui::black().opacity(0.25))
-                    .child(list.bg(gpui::transparent_black())),
+                    // Inside the frame's outline, when it has one.
+                    .rounded_b(px(radius::ROW - if warn { 1. } else { 0. }))
+                    .child(crate::pad_nav::viewport_scope(
+                        list.bg(gpui::transparent_black()),
+                    )),
             )
         })
 }
@@ -481,7 +491,7 @@ impl Launcher {
                     glass_versions::build_count_label(eligible_current),
                 )
             } else {
-                tr("No build for this platform").to_string()
+                unavailable_note(&g.current.builds, releases)
             };
             let mut rows = vec![row(
                 format!("instance-minecraft-{}", g.current.minecraft),
@@ -523,7 +533,7 @@ impl Launcher {
                         ),
                         glass_versions::build_count_label(eligible_count),
                     ),
-                    None => tr("No build for this platform").to_string(),
+                    None => unavailable_note(&group.builds, releases),
                 };
                 rows.push(row(
                     format!("instance-minecraft-{}", group.minecraft),
@@ -730,10 +740,39 @@ mod tests {
             date: String::new(),
             time: String::new(),
             asset: has_asset.then(|| ("https://dl.example/x".into(), 1)),
+            withdrawn: false,
             prerelease: !current,
             nightly: nightly.then(|| "nightly".into()),
             minecraft: minecraft.map(str::to_owned),
         }
+    }
+
+    #[test]
+    fn a_minecraft_version_with_only_withdrawn_builds_does_not_blame_the_platform() {
+        let gone = |tag| Release {
+            withdrawn: true,
+            ..release(tag, Some("26.3"), false, true, false)
+        };
+        let releases = [
+            gone("nightly-2026-12-20-c666da0"),
+            gone("nightly-2026-12-13-7ec3f5b"),
+            release(
+                "nightly-2026-12-06-11cd443",
+                Some("26.3"),
+                false,
+                true,
+                false,
+            ),
+        ];
+        assert_eq!(
+            unavailable_note(&[0, 1], &releases),
+            "This version can no longer be downloaded."
+        );
+        // One of them still has a build for another platform.
+        assert_eq!(
+            unavailable_note(&[0, 1, 2], &releases),
+            "No build for this platform"
+        );
     }
 
     #[test]

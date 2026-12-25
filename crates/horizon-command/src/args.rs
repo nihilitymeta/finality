@@ -97,8 +97,10 @@ pub enum ArgType {
     Uuid,
     /// GameProfileArgument.
     GameProfile,
+    /// TimeArgument's bounds (`i32::MIN`/`i32::MAX` where unbounded).
     Time {
         min: i32,
+        max: i32,
     },
     GameMode,
     Message,
@@ -135,7 +137,8 @@ pub enum ArgType {
     NbtPath,
     /// NbtTagArgument: any SNBT value (kept as text).
     NbtTag,
-    /// Vec2Argument: `x z` with `~` relative parts.
+    /// Vec2Argument: `x z` with `~` relative parts; `center` puts whole numbers on the block centre
+    /// (`vec2()`), off for `vec2(false)`.
     Vec2 {
         center: bool,
     },
@@ -267,6 +270,53 @@ pub fn slot_names() -> Vec<String> {
         .map(|(s, _)| s)
         .collect()
 }
+/// The numbered slots a `SlotRanges` name selects. These are the exact names
+/// its codec accepts (`container.N`, `container.*` and so on); any other
+/// name is no range and fails.
+pub fn slot_range_ids(name: &str) -> Option<Vec<i32>> {
+    let fixed = |ids: &[i32]| Some(ids.to_vec());
+    match name {
+        "contents" => fixed(&[0]),
+        "weapon" | "weapon.mainhand" => fixed(&[98]),
+        "weapon.offhand" => fixed(&[99]),
+        "weapon.*" => fixed(&[98, 99]),
+        "armor.head" => fixed(&[103]),
+        "armor.chest" => fixed(&[102]),
+        "armor.legs" => fixed(&[101]),
+        "armor.feet" => fixed(&[100]),
+        "armor.body" => fixed(&[105]),
+        "armor.*" => fixed(&[103, 102, 101, 100, 105]),
+        "saddle" => fixed(&[106]),
+        "horse.chest" | "player.cursor" => fixed(&[499]),
+        _ => {
+            for (prefix, start, len) in [
+                ("container.", 0, 54),
+                ("hotbar.", 0, 9),
+                ("inventory.", 9, 27),
+                ("enderchest.", 200, 27),
+                ("mob.inventory.", 300, 8),
+                ("horse.", 500, 15),
+                ("player.crafting.", 500, 4),
+            ] {
+                let Some(rest) = name.strip_prefix(prefix) else {
+                    continue;
+                };
+                if rest == "*" {
+                    return Some((start..start + len).collect());
+                }
+                let Ok(i) = rest.parse::<i32>() else {
+                    return None;
+                };
+                if i < 0 || i >= len || i.to_string() != rest {
+                    return None;
+                }
+                return Some(vec![start + i]);
+            }
+            None
+        }
+    }
+}
+
 pub fn integer(min: i32) -> ArgType {
     ArgType::Integer { min, max: i32::MAX }
 }
@@ -289,6 +339,8 @@ impl Coord {
 pub enum Coordinates {
     World([Coord; 3]),
     Local([f64; 3]),
+    /// `LocalCoordinates.XZ`: [left, forwards], turned by yaw alone.
+    LocalXZ([f64; 2]),
 }
 impl Coordinates {
     /// WorldCoordinates/LocalCoordinates.getPosition from the source position
@@ -296,6 +348,19 @@ impl Coordinates {
     pub fn position(&self, pos: [f64; 3], rot: [f32; 2]) -> [f64; 3] {
         match self {
             Coordinates::World(c) => [c[0].get(pos[0]), c[1].get(pos[1]), c[2].get(pos[2])],
+            // `LocalCoordinates.XZ.apply`: the (cos, sin) of yaw + 90 degrees in the
+            // XZ plane, left = -(forwards2d x up) = (sin, 0, -cos) of that angle.
+            Coordinates::LocalXZ([left, forwards]) => {
+                use horizon_core::geometry::trig;
+                let d = trig::DEG_TO_RAD;
+                let cx = f64::from(trig::cos(f64::from((rot[0] + 90.0) * d)));
+                let cz = f64::from(trig::sin(f64::from((rot[0] + 90.0) * d)));
+                [
+                    pos[0] + (cx * forwards + cz * left),
+                    pos[1],
+                    pos[2] + (cz * forwards - cx * left),
+                ]
+            }
             Coordinates::Local([left, up, forwards]) => {
                 use horizon_core::geometry::trig;
                 // `LocalCoordinates.apply`: widen the f32 angle for Mth's table,
@@ -347,7 +412,14 @@ impl Coordinates {
                 c[0].get(f64::from(rot[0])) as f32,
                 c[1].get(f64::from(rot[1])) as f32,
             ],
-            Coordinates::Local(_) => rot,
+            Coordinates::Local(_) | Coordinates::LocalXZ(_) => rot,
+        }
+    }
+    /// `Coordinates.isYRelative`, `isXRelative` of a RotationArgument: (yaw, pitch).
+    pub fn relative_rotation(&self) -> [bool; 2] {
+        match self {
+            Coordinates::World(c) => [c[0].relative, c[1].relative],
+            Coordinates::Local(_) | Coordinates::LocalXZ(_) => [true; 2],
         }
     }
 }
@@ -834,6 +906,41 @@ fn parse_local(reader: &mut Reader) -> CmdResult<Coordinates> {
     }
     Ok(Coordinates::Local(v))
 }
+/// `LocalCoordinates.parseXZ` / `readDouble`: two `^` doubles, left then forwards.
+fn parse_local_xz(reader: &mut Reader) -> CmdResult<Coordinates> {
+    let start = reader.cursor;
+    let read_local = |reader: &mut Reader| -> CmdResult<f64> {
+        if !reader.can_read() {
+            return Err(CommandError::tr_at(
+                "argument.pos.missing.double",
+                &[],
+                reader,
+            ));
+        }
+        if reader.peek() != '^' {
+            reader.cursor = start;
+            return Err(CommandError::tr_at("argument.pos.mixed", &[], reader));
+        }
+        reader.skip();
+        Ok(if reader.can_read() && reader.peek() != ' ' {
+            reader.read_double()?
+        } else {
+            0.0
+        })
+    };
+    let left = read_local(reader)?;
+    if !reader.can_read() || reader.peek() != ' ' {
+        reader.cursor = start;
+        return Err(CommandError::tr_at(
+            "argument.pos2d.incomplete",
+            &[],
+            reader,
+        ));
+    }
+    reader.skip();
+    let forwards = read_local(reader)?;
+    Ok(Coordinates::LocalXZ([left, forwards]))
+}
 fn parse_world(reader: &mut Reader, block: bool, center: bool) -> CmdResult<Coordinates> {
     let start = reader.cursor;
     let mut c = [Coord {
@@ -1028,6 +1135,7 @@ fn particle_fields(id: &str) -> &'static [&'static str] {
         "dust_color_transition" => &["from_color", "to_color", "scale"],
         "entity_effect" | "tinted_leaves" | "flash" => &["color"],
         "sculk_charge" => &["roll"],
+        "current_down" => &["radius"],
         "item" => &["item"],
         "vibration" => &["destination", "arrival_in_ticks"],
         "trail" => &["target", "color", "duration"],
@@ -1049,8 +1157,9 @@ pub fn particle_options(
         return Err(not_map(t));
     };
     let checks = particle_value_checks(id);
+    let required = particle_fields(id);
     let mut errors: Vec<String> = Vec::new();
-    for field in particle_fields(id).iter().rev() {
+    for field in required.iter().rev() {
         let Some(value) = get(map, field) else {
             errors.push(no_key(field, t));
             continue;
@@ -1058,6 +1167,14 @@ pub fn particle_options(
         // The option class's own codec: a value it refuses fails the argument
         // before the particle is made.
         if let Some((_, check)) = checks.iter().find(|(name, _)| name == field)
+            && let Err(message) = check(value, reg)
+        {
+            errors.push(message);
+        }
+    }
+    for &(field, check) in checks.iter().rev() {
+        if !required.contains(&field)
+            && let Some(value) = get(map, field)
             && let Err(message) = check(value, reg)
         {
             errors.push(message);
@@ -1093,6 +1210,8 @@ fn particle_value_checks(id: &str) -> &'static [(&'static str, OptionCheck)] {
         ],
         "entity_effect" | "tinted_leaves" | "flash" => &[("color", argb_color_option)],
         "sculk_charge" => &[("roll", float_value_option)],
+        "current_down" => &[("radius", non_negative_float_option)],
+        "bubble_column_up" => &[("pop_chance", probability_option)],
         "item" => &[ITEM],
         "vibration" => &[
             ("destination", vibration_destination_option),
@@ -1176,6 +1295,28 @@ fn float_value_option(t: &Tag, _reg: &Registries) -> Result<(), String> {
         Ok(())
     } else {
         Err("Not a number".into())
+    }
+}
+/// `ExtraCodecs.NON_NEGATIVE_FLOAT`.
+fn non_negative_float_option(t: &Tag, _reg: &Registries) -> Result<(), String> {
+    match float_option(t) {
+        None => Err("Not a number".into()),
+        Some(value) if value >= 0.0 => Ok(()),
+        Some(value) => Err(format!(
+            "Value must be non-negative: {}",
+            horizon_core::java_number::float_to_string(value)
+        )),
+    }
+}
+/// `BubbleColumnUpParticleOptions.popChance` uses `ExtraCodecs.floatRange(0, 1)`.
+fn probability_option(t: &Tag, _reg: &Registries) -> Result<(), String> {
+    match float_option(t) {
+        None => Err("Not a number".into()),
+        Some(value) if (0.0..=1.0).contains(&value) => Ok(()),
+        Some(value) => Err(format!(
+            "Value must be within range [0.0;1.0]: {}",
+            horizon_core::java_number::float_to_string(value)
+        )),
     }
 }
 /// `ExtraCodecs.POSITIVE_INT` (`intRange(1, 2147483647)`).
@@ -1697,7 +1838,7 @@ impl ArgType {
                 }
                 Arg::Str(name.to_owned())
             }
-            ArgType::ResourceSelector(registry) => {
+            ArgType::ResourceSelector(_registry) => {
                 let start = reader.cursor;
                 while reader.can_read() && {
                     let c = reader.peek();
@@ -1711,13 +1852,10 @@ impl ArgType {
                 } else {
                     format!("minecraft:{raw}")
                 };
-                if select_resources(reg.ids(registry), &pattern).is_empty() {
-                    return Err(CommandError::tr_at(
-                        "argument.resource_selector.not_found",
-                        &[&pattern, registry],
-                        reader,
-                    ));
-                }
+                // `ResourceSelectorArgument.parse` (26.4) only reads the
+                // pattern; a selector matching nothing fails when the
+                // command selects from the registry
+                // (`Result.selectFromRegistry`'s ERROR_NO_MATCHES), not here.
                 Arg::Str(pattern)
             }
             ArgType::HexColor => {
@@ -1792,8 +1930,9 @@ impl ArgType {
             ArgType::Id(_) => Arg::Resource(read_id(reader)?),
             // DimensionArgument: checked when the command runs.
             ArgType::Dimension => Arg::Resource(read_id(reader)?),
-            ArgType::Time { min } => {
-                let v = reader.read_float()?;
+            ArgType::Time { min, max } => {
+                // TimeArgument (26.4): readDouble, then Math.round(amount * unit).
+                let v = reader.read_double()?;
                 let unit = reader.read_unquoted_string();
                 let Some(m) = time_unit(unit) else {
                     return Err(CommandError::tr_at(
@@ -1802,15 +1941,22 @@ impl ArgType {
                         reader,
                     ));
                 };
-                let ticks = horizon_core::jmath::round_f32(v * m as f32);
-                if ticks < *min {
+                let ticks = horizon_core::jmath::round(v * f64::from(m));
+                if ticks < i64::from(*min) {
                     return Err(CommandError::tr_at(
                         "argument.time.tick_count_too_low",
                         &[min, &ticks],
                         reader,
                     ));
                 }
-                Arg::Int(ticks)
+                if ticks > i64::from(*max) {
+                    return Err(CommandError::tr_at(
+                        "argument.time.tick_count_too_high",
+                        &[max, &ticks],
+                        reader,
+                    ));
+                }
+                Arg::Int(ticks as i32)
             }
             ArgType::GameMode => {
                 let name = reader.read_unquoted_string();
@@ -1854,7 +2000,7 @@ impl ArgType {
                 let mut axes = String::new();
                 while reader.can_read() && reader.peek() != ' ' {
                     let c = reader.read();
-                    if !matches!(c, 'x' | 'y' | 'z') || axes.contains(c) {
+                    if !matches!(c, 'x'..='z') || axes.contains(c) {
                         return Err(CommandError::tr_at(
                             "arguments.swizzle.invalid",
                             &[],
@@ -1895,15 +2041,7 @@ impl ArgType {
                 // ObjectiveCriteria.byName: statistics resolve to their canonical name.
                 match horizon_client_core::scoreboard::criteria_by_name(id, reg) {
                     Ok(Some(canonical)) => Arg::Str(canonical),
-                    Ok(None) => {
-                        reader.cursor = start;
-                        return Err(CommandError::tr_at(
-                            "argument.criteria.invalid",
-                            &[&id],
-                            reader,
-                        ));
-                    }
-                    Err(_) => {
+                    Ok(None) | Err(_) => {
                         reader.cursor = start;
                         return Err(CommandError::tr_at(
                             "argument.criteria.invalid",
@@ -1956,6 +2094,10 @@ impl ArgType {
             ArgType::FloatRange => Arg::DoubleRange(read_double_bounds(reader)?),
             ArgType::Name(_) => Arg::Str(reader.read_string()?),
             ArgType::Vec2 { .. } | ArgType::ColumnPos => {
+                // `Coordinates.parseXZ`: a leading '^' is a local XZ pair.
+                if reader.can_read() && reader.peek() == '^' {
+                    return Ok(Arg::Coords(parse_local_xz(reader)?));
+                }
                 let one = |reader: &mut Reader| match self {
                     ArgType::ColumnPos => parse_coord_int(reader),
                     // Vec2Argument.vec2() centres integers on the block; vec2(false) does not.
@@ -2212,7 +2354,7 @@ impl ArgType {
             }
             ArgType::Time { .. } => {
                 let mut r = Reader::new(builder.remaining());
-                if r.read_float().is_ok() {
+                if r.read_double().is_ok() {
                     let mut b = builder.offset(builder.start + r.cursor);
                     b.suggest_matching(["d", "s", "t", ""]);
                     builder.out.extend(b.out);

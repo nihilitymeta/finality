@@ -261,10 +261,7 @@ fn an_over_max_stack_written_to_an_ender_slot_is_limited_to_the_container_max() 
             "minecraft:max_stack_size",
             Some(horizon_core::nbt::Tag::Byte(99)),
         );
-        assert!(game.slot_set(
-            &super::commands::items::Slot::Ender(2),
-            Some(wide),
-        ));
+        assert!(game.slot_set(&super::commands::items::Slot::Ender(2), Some(wide),));
         assert_eq!(game.ender_items[2].as_ref().map(|s| s.count), Some(99));
     });
 }
@@ -413,12 +410,82 @@ fn an_unknown_item_leaves_the_rest_of_the_ender_chest_readable() {
     with_guests(|game| {
         let b = game.players().server_players()[1];
         let pearls = api_item(game, r#"{id:"minecraft:ender_pearl",count:16}"#).unwrap();
-        assert_eq!(b.set_ender_chest_slot(game, 1, Some(pearls.clone())), Ok(()));
+        assert_eq!(
+            b.set_ender_chest_slot(game, 1, Some(pearls.clone())),
+            Ok(())
+        );
         let host = game.lan.as_mut().unwrap();
         let index = host.hub.guests.iter().position(|g| g.conn == 13).unwrap();
         host.hub.guests.update(index, |g| {
             g.ender_items[0] = Some(horizon_client::items::ItemStack::new("missing:item", 1));
         });
         assert_eq!(b.ender_chest(game), Some(vec![(1, pearls)]));
+    });
+}
+
+/// An ender chest slot that reads as empty because its stack can't be handed to mods refuses a
+/// stack and keeps its own, until it is emptied.
+#[test]
+#[ignore = "daily"]
+fn an_unknown_item_in_the_ender_chest_is_not_written_over() {
+    with_guests(|game| {
+        let b = game.players().server_players()[1];
+        let pearls = api_item(game, r#"{id:"minecraft:ender_pearl",count:16}"#).unwrap();
+        let unknown = Some(horizon_client::items::ItemStack::new("missing:item", 1));
+        let host = game.lan.as_mut().unwrap();
+        let index = host.hub.guests.iter().position(|g| g.conn == 13).unwrap();
+        host.hub
+            .guests
+            .update(index, |g| g.ender_items[0] = unknown.clone());
+        assert_eq!(
+            b.set_ender_chest_slot(game, 0, Some(pearls.clone())),
+            Err(PlayerDataRefusal::Unreadable)
+        );
+        let g = game.lan.as_ref().unwrap().hub.guest(13).unwrap();
+        assert_eq!(g.ender_items[0], unknown);
+        assert_eq!(b.set_ender_chest_slot(game, 0, None), Ok(()));
+        assert_eq!(
+            b.set_ender_chest_slot(game, 0, Some(pearls.clone())),
+            Ok(())
+        );
+        assert_eq!(b.ender_chest(game), Some(vec![(0, pearls)]));
+    });
+}
+
+/// Player.getSlot and EnderChestBlock.useWithoutItem share the player's inventory.
+#[test]
+#[ignore = "daily"]
+fn commands_see_the_current_contents_of_an_open_ender_chest() {
+    use super::commands::items::Slot;
+    use horizon_client::{containers::BlockEntity, items::ItemStack, motion::PlayerMotion};
+    use horizon_core::geometry::Vec3;
+
+    with_guests(|game| {
+        game.player = Some(PlayerMotion::new(game.motion, Vec3::new(1.5, 64.0, 1.5)).unwrap());
+        game.set_allow_commands(true);
+        let key = (1, 64, 1);
+        game.ender_items = vec![None; 27];
+        game.ender_items[3] = Some(ItemStack::new("minecraft:diamond", 2));
+        game.open_ender_chest(key);
+        let Some(BlockEntity::Chest(open)) = game.world.block_entities.get_mut(&key) else {
+            panic!("expected an open ender chest")
+        };
+        open.swap(3, 4);
+
+        assert!(game.run_command(
+            r#"item modify entity @s enderchest.4 {type:"minecraft:set_count",count:7}"#
+        ));
+        let diamonds = Some(ItemStack::new("minecraft:diamond", 7));
+        assert_eq!(game.slot_get(&Slot::Ender(3)), None);
+        assert_eq!(game.slot_get(&Slot::Ender(4)), diamonds);
+
+        let guest = Slot::Guest(12, Box::new(Slot::Ender(4)));
+        assert_eq!(game.slot_get(&guest), None);
+        let pearls = Some(ItemStack::new("minecraft:ender_pearl", 3));
+        assert!(game.slot_set(&guest, pearls.clone()));
+        assert_eq!(game.slot_get(&guest), pearls);
+        game.close_ender_chest();
+        assert_eq!(game.ender_items[3], None);
+        assert_eq!(game.ender_items[4], diamonds);
     });
 }

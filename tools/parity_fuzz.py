@@ -20,6 +20,7 @@ import re
 import shutil
 import subprocess
 import sys
+from itertools import count
 from pathlib import Path
 
 try:
@@ -83,7 +84,9 @@ def parse_snbt(text):
         if token == '{':
             out = {}
             while tokens[pos] != '}':
-                key = tokens[pos].strip('"\'')
+                key = tokens[pos]
+                if key[0] in ('"', "'") and key[-1] == key[0]:
+                    key = key[1:-1]  # remove the delimiter, not the key's own quote characters
                 assert tokens[pos + 1] == ':', text
                 pos += 2
                 out[key] = value()
@@ -247,9 +250,11 @@ SCENARIO_KEYS = frozenset({'family', 'seed', 'steps', 'player_at'})
 DEFAULT_CORPUS_DIR = ROOT / 'tools' / 'fuzz_corpus'
 
 
-def render(scenario, slot):
+def render(scenario, slot, *, resync_slots=None):
     """The scenario's harness operations in this slot, each command op tagged with its step index."""
     x0, y0, z0 = area(slot)
+    if resync_slots is None:
+        resync_slots = count(slot + 1)
 
     def at(offset):
         return f'{x0 + offset[0]} {y0 + offset[1]} {z0 + offset[2]}'
@@ -260,7 +265,8 @@ def render(scenario, slot):
             op['record'] = False
         return op
 
-    chunk = [[x0 >> 4, z0 >> 4]]
+    chunk_x, chunk_z = x0 >> 4, z0 >> 4
+    chunk = [[chunk_x, chunk_z]]
     seed = scenario['seed']
     ops = [cmd(f'/forceload add {x0} {z0}', -1, False), {'op': 'wait_chunks', 'chunks': chunk},
            cmd(f'/fill {x0} {y0 - 1} {z0} {x0 + 15} {y0 - 1} {z0 + 15} minecraft:stone', -1, False),
@@ -301,16 +307,18 @@ def render(scenario, slot):
         elif kind == 'sync':
             # A second sync at the tick a redstone dispenser fires: the ticks since the scenario's own sync leave
             # the engines' randoms apart, so the fire would draw different values (#16834).
-            ops.append(sync_op(seed, slot))
+            ops.append(sync_op(seed, next(resync_slots)))
         elif kind == 'reload':
             summoned = [uuid_text(uuid_words(slot, s['n'])) for s in scenario['steps'][:i] if s['k'] == 'summon']
             # `allow_chunk_io`: the oracle's ticks have no spare time by default, so `ChunkMap.processUnloads` would
             # leave the chunk in memory, unsaved, with its scheduled ticks still counting.
+            # `ChunkMap.prepareTickingChunk` needs the full 3x3 neighbourhood before the first block tick.
+            ticking_ring = [[chunk_x + dx, chunk_z + dz] for dx in (-1, 0, 1) for dz in (-1, 0, 1)]
             ops += [cmd(f'/forceload remove {x0} {z0}', i, False),
                     {'op': 'tick', 'n': RELOAD_TICKS, 'allow_chunk_io': True},
                     {**cmd(f'/execute unless loaded {x0} {y0} {z0}', i), 'guard': 'chunk'},
                     *({**cmd(f'/execute if entity {uuid}', i), 'guard': 'entity'} for uuid in summoned),
-                    cmd(f'/forceload add {x0} {z0}', i, False), {'op': 'wait_chunks', 'chunks': chunk}]
+                    cmd(f'/forceload add {x0} {z0}', i, False), {'op': 'wait_chunks', 'chunks': ticking_ring}]
         elif kind == 'read_entity':
             path = f' {step["path"]}' if step.get('path') else ''
             ops.append({**cmd(f'/data get entity {uuid_text(uuid_words(slot, step["n"]))}{path}', i), 'read': True})
@@ -381,7 +389,9 @@ class Runner:
         self.batches += 1
         batch = self.work / f'batch-{self.batches:03d}'
         batch.mkdir(parents=True, exist_ok=True)
-        rendered = [render(s, slot) for slot, s in enumerate(scenarios)]
+        # Reserve one range per scenario, then allocate fresh ranges for mid-scenario resyncs.
+        resync_slots = count(len(scenarios))
+        rendered = [render(s, slot, resync_slots=resync_slots) for slot, s in enumerate(scenarios)]
         groups = [[f'fuzz {s["family"]} {s["seed"]}', [{k: v for k, v in op.items() if k not in ('step', 'read', 'guard')}
                                                        for op in ops]] for s, ops in zip(scenarios, rendered)]
         (batch / 'groups.json').write_text(json.dumps(groups), encoding='utf-8')

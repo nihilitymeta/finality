@@ -31,36 +31,72 @@ pub enum PreRemove {
     Beacon,
 }
 
-/// The side effect of removing the block entity of block `name` (a
-/// `minecraft:` identifier).
-pub fn pre_remove(name: &str) -> PreRemove {
-    let n = name.strip_prefix("minecraft:").unwrap_or(name);
+/// The side effect of removing the block entity of the block `state` holds:
+/// vanilla runs that entity's own `preRemoveSideEffects`, so every container's
+/// and block entity's rule asks the block's class (which a content block
+/// answers with its template's), never its name or suffix.
+pub fn pre_remove(
+    behaviours: &super::Behaviours,
+    state: crate::registry::BlockStateId,
+) -> PreRemove {
+    use super::classes::Class;
+    let data = behaviours.data(state);
+    if behaviours.is_shulker_box(state) {
+        return PreRemove::ShulkerBox;
+    }
     let contents = |slots| PreRemove::Contents {
         slots,
         furnace: false,
     };
-    match n {
-        "chest" | "trapped_chest" | "barrel" => contents(27),
-        _ if n.ends_with("copper_chest") => contents(27),
-        _ if n.ends_with("shulker_box") => PreRemove::ShulkerBox,
-        "hopper" => contents(5),
-        "dispenser" | "dropper" | "crafter" => contents(9),
-        "brewing_stand" => contents(5),
-        "chiseled_bookshelf" => contents(6),
-        _ if n.ends_with("_shelf") => contents(3),
-        "decorated_pot" => contents(1),
-        "furnace" | "blast_furnace" | "smoker" => PreRemove::Contents {
+    // `ChestBlockEntity.preRemoveSideEffects` drops its 27 slots: chests,
+    // trapped chests and copper chests alike, by class; a `BarrelBlockEntity`'s
+    // 27 stand in for a barrel's.
+    if behaviours.is_chest_block(state) || data.is(Class::Barrel) {
+        return contents(27);
+    }
+    if data.is(Class::Hopper) || data.is(Class::BrewingStand) {
+        return contents(5);
+    }
+    if data.is(Class::Dispenser) || data.is(Class::Dropper) || data.is(Class::Crafter) {
+        return contents(9);
+    }
+    // `AbstractFurnaceBlockEntity.preRemoveSideEffects` also awards its
+    // recipes' experience.
+    if data.is(Class::AbstractFurnace) {
+        return PreRemove::Contents {
             slots: 3,
             furnace: true,
-        },
-        "campfire" | "soul_campfire" => PreRemove::Campfire,
-        "jukebox" => PreRemove::Jukebox,
-        "lectern" => PreRemove::Lectern,
-        "sculk_shrieker" => PreRemove::SculkShrieker,
-        "creaking_heart" => PreRemove::CreakingHeart,
-        "beacon" => PreRemove::Beacon,
-        _ => PreRemove::Nothing,
+        };
     }
+    // `ChiseledBookShelfBlockEntity` holds six slots, a `ShelfBlockEntity` three.
+    if data.is(Class::ChiseledBookShelf) {
+        return contents(6);
+    }
+    if data.is(Class::Shelf) {
+        return contents(3);
+    }
+    if data.is(Class::DecoratedPot) {
+        return contents(1);
+    }
+    if data.is(Class::Campfire) {
+        return PreRemove::Campfire;
+    }
+    if data.is(Class::Jukebox) {
+        return PreRemove::Jukebox;
+    }
+    if data.is(Class::Lectern) {
+        return PreRemove::Lectern;
+    }
+    if data.is(Class::SculkShrieker) {
+        return PreRemove::SculkShrieker;
+    }
+    if data.is(Class::CreakingHeart) {
+        return PreRemove::CreakingHeart;
+    }
+    if data.is(Class::Beacon) {
+        return PreRemove::Beacon;
+    }
+    PreRemove::Nothing
 }
 
 /// One item entity of a spill: position, stack size and motion.
@@ -118,9 +154,27 @@ pub fn drop_item_stack_at<R: RandomSource>(
     out
 }
 
-/// `JukeboxBlockEntity.popOutTheItem`: `Vec3.atLowerCornerWithOffset(pos, 0.5,
-/// 1.01, 0.5).offsetRandomXZ(level.random, 0.7)`.
-pub fn jukebox_pop_position<R: RandomSource>(random: &mut R, pos: BlockPos) -> [f64; 3] {
+/// `JukeboxBlockEntity.popOutTheItem`: in playlist mode
+/// `Vec3.atBottomCenterOf(pos).add(0.0, 2.2F, 0.0)`, over the container above
+/// and without a random draw; otherwise [`pop_above_position`].
+pub fn jukebox_pop_position<R: RandomSource>(
+    random: &mut R,
+    pos: BlockPos,
+    playlist_mode: bool,
+) -> [f64; 3] {
+    if playlist_mode {
+        return [
+            f64::from(pos.x) + 0.5,
+            f64::from(pos.y) + f64::from(2.2f32),
+            f64::from(pos.z) + 0.5,
+        ];
+    }
+    pop_above_position(random, pos)
+}
+
+/// `Vec3.atLowerCornerWithOffset(pos, 0.5, 1.01, 0.5).offsetRandomXZ(level.random,
+/// 0.7)`.
+pub fn pop_above_position<R: RandomSource>(random: &mut R, pos: BlockPos) -> [f64; 3] {
     let dx = f64::from((random.next_float() - 0.5) * 0.7);
     let dz = f64::from((random.next_float() - 0.5) * 0.7);
     [
@@ -324,6 +378,82 @@ mod spill_tests {
                 assert_eq!(bits, expected, "count={count}, origin={origin:?}");
                 assert_eq!(random.next_int(), next, "count={count}, origin={origin:?}");
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn pre_remove_matches_vanilla_container_and_entity_classes() {
+        let root = std::env::var_os("HORIZON_TEST_RESOURCES")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../.local/horizon-client/26.4.1")
+            });
+        assert!(
+            root.join("block-behaviours.json").exists(),
+            "missing prepared resources at {}",
+            root.display()
+        );
+        let registry = super::super::data::load_registry(&root).expect("load registry");
+        let behaviours = super::super::Behaviours::load(&registry, &root).expect("load behaviours");
+        let state = |name: &str| {
+            registry
+                .default_state(name)
+                .unwrap_or_else(|| panic!("missing state for {name}"))
+        };
+        let contents = |slots| PreRemove::Contents {
+            slots,
+            furnace: false,
+        };
+        for (block, expected) in [
+            ("minecraft:chest", contents(27)),
+            ("minecraft:trapped_chest", contents(27)),
+            ("minecraft:copper_chest", contents(27)),
+            ("minecraft:waxed_oxidized_copper_chest", contents(27)),
+            ("minecraft:barrel", contents(27)),
+            ("minecraft:shulker_box", PreRemove::ShulkerBox),
+            ("minecraft:red_shulker_box", PreRemove::ShulkerBox),
+            ("minecraft:hopper", contents(5)),
+            ("minecraft:brewing_stand", contents(5)),
+            ("minecraft:dispenser", contents(9)),
+            ("minecraft:dropper", contents(9)),
+            ("minecraft:crafter", contents(9)),
+            ("minecraft:chiseled_bookshelf", contents(6)),
+            ("minecraft:oak_shelf", contents(3)),
+            ("minecraft:decorated_pot", contents(1)),
+            (
+                "minecraft:furnace",
+                PreRemove::Contents {
+                    slots: 3,
+                    furnace: true,
+                },
+            ),
+            (
+                "minecraft:blast_furnace",
+                PreRemove::Contents {
+                    slots: 3,
+                    furnace: true,
+                },
+            ),
+            (
+                "minecraft:smoker",
+                PreRemove::Contents {
+                    slots: 3,
+                    furnace: true,
+                },
+            ),
+            ("minecraft:campfire", PreRemove::Campfire),
+            ("minecraft:soul_campfire", PreRemove::Campfire),
+            ("minecraft:jukebox", PreRemove::Jukebox),
+            ("minecraft:lectern", PreRemove::Lectern),
+            ("minecraft:sculk_shrieker", PreRemove::SculkShrieker),
+            ("minecraft:creaking_heart", PreRemove::CreakingHeart),
+            ("minecraft:beacon", PreRemove::Beacon),
+            ("minecraft:bookshelf", PreRemove::Nothing),
+            ("minecraft:stone", PreRemove::Nothing),
+        ] {
+            assert_eq!(pre_remove(&behaviours, state(block)), expected, "{block}");
         }
     }
 }

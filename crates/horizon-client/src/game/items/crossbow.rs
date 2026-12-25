@@ -396,7 +396,9 @@ impl Game<'_> {
             };
             let ammo_count = i32::try_from(ammo.stack.count).unwrap_or(i32::MAX);
             let first_empty = ammo_use < 0 || ammo_use > ammo_count;
-            if !self.creative && let Some(i) = ammo.slot {
+            if !self.creative
+                && let Some(i) = ammo.slot
+            {
                 let cell = self.stack_in_mut(i);
                 if let Some(s) = cell.as_mut() {
                     if ammo_use > 0 && !first_empty {
@@ -605,11 +607,11 @@ mod tests {
     fn multishot_rotates_the_float_view_around_the_table_up_vector() {
         let view = pick_view_vector(37.42, -16.72).map(|v| v as f32);
         let up = pick_view_vector(37.42, -16.72 - 90.0);
-        // 26.3 Entity.calculateViewVector and JOML 1.10.9 Vector3f.rotate.
+        // 26.4 Entity.calculateViewVector and JOML 1.10.9 Vector3f.rotate.
         for (angle, expected) in [
-            (0.0, [-0.5819517_f32, 0.28762293, 0.7605706]),
-            (10.0, [-0.43521142, 0.28325382, 0.85452944]),
-            (-10.0, [-0.7110096, 0.28325382, 0.64350206]),
+            (0.0, [-0.5819517_f32, 0.28771475, 0.7606264]),
+            (10.0, [-0.43519765, 0.28334376, 0.85458726]),
+            (-10.0, [-0.71102345, 0.28334373, 0.6435543]),
         ] {
             assert_eq!(shot_direction(view, up, angle), expected.map(f64::from));
         }
@@ -1163,10 +1165,7 @@ mod tests {
             let (charged, left) = load(game, &[("ammo_test:two", 1)], 4);
             assert_eq!(left, Some(2), "two arrows are used to load");
             assert_eq!(charged.len(), 1, "one stack is loaded");
-            assert_eq!(
-                charged[0].count, 2,
-                "split(2) is the charged stack"
-            );
+            assert_eq!(charged[0].count, 2, "split(2) is the charged stack");
             assert!(
                 charged[0]
                     .data()
@@ -1178,11 +1177,7 @@ mod tests {
                 &[("ammo_test:negative", 1), ("minecraft:multishot", 1)],
                 3,
             );
-            assert_eq!(
-                left,
-                Some(5),
-                "shrink(-2) grows the stack from 3 to 5"
-            );
+            assert_eq!(left, Some(5), "shrink(-2) grows the stack from 3 to 5");
             assert_eq!(
                 charged.len(),
                 2,

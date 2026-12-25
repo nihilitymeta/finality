@@ -10,7 +10,7 @@ fn a_snapshot_restores_the_tables_the_files_give() {
     let root = std::env::var_os("HORIZON_TEST_RESOURCES")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.3")
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.4.1")
         });
     let dir = root.join("worldgen/blocks");
     if !dir.join("block-properties.nbt").exists() || !root.join("facts.json").exists() {
@@ -38,7 +38,7 @@ fn a_snapshot_restores_the_tables_the_files_give() {
     let same_collisions = |a: &CachedCollisionRegistry<'_>, b: &CachedCollisionRegistry<'_>| {
         assert_eq!(a.shapes.len(), b.shapes.len());
         let (empty, block) = (VoxelShape::empty(), VoxelShape::block());
-        for (i, (x, y)) in a.shapes.iter().zip(&b.shapes).enumerate() {
+        for (i, (x, y)) in a.shapes.iter().zip(b.shapes.iter()).enumerate() {
             assert_eq!(x.boxes(), y.boxes(), "shape {i}");
             assert_eq!(x.discrete_bounds(), y.discrete_bounds(), "shape {i}");
             assert_eq!(x.is_cube(), y.is_cube(), "shape {i}");

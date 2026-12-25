@@ -4,7 +4,7 @@
 //! each file's removal. A late Cargo either blocks deletion or starts after it has completed.
 //! Only snapshotted files are selected. Same-user swaps inside caches are not a security boundary.
 pub use crate::native_cache::Error;
-use crate::native_cache::{locked, LockMode, Locked};
+use crate::native_cache::{locked, open_or_create, LockMode, Locked};
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -247,7 +247,7 @@ fn guard(directory: &Dir, relative: &Path) -> Result<Vec<Locked>, Error> {
     ] {
         if needed {
             locks.push(locked(
-                directory.open_with(name, &options)?.into_std(),
+                open_or_create(directory, name, &options)?.into_std(),
                 LockMode::Exclusive,
             )?);
         }
@@ -415,8 +415,17 @@ pub(crate) fn delete_game_unit_in(
 
 /// An exclusive claim on the instance folder `home`, refused as busy while a launch holds it.
 fn claim_instance(home: &Path) -> Result<crate::run_leases::Claim, Error> {
+    claim_instance_in(home, &crate::backend::data_dir())
+}
+
+/// [`claim_instance`] by the leases kept in the launcher's data folder `data`.
+pub(crate) fn claim_instance_in(
+    home: &Path,
+    data: &Path,
+) -> Result<crate::run_leases::Claim, Error> {
+    use horizon_platform::mod_package::locks::Release;
     let directory = Dir::open_ambient_dir(home, cap_std::ambient_authority())?;
-    crate::run_leases::Registry::open()?
+    crate::run_leases::Registry::with_release(data, Release::Unlock)?
         .lock(&directory, LockMode::Exclusive)
         .map_err(|error| error.on(home))
 }

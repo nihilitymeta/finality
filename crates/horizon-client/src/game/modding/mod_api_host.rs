@@ -1,5 +1,6 @@
 use super::Game;
 use super::api_values::{TryIntoApi, TryIntoEngine};
+use horizon_client::health::HitWrite;
 use mod_api::{AttachmentAccess, BlockPos, Direction};
 use {
     horizon_mod_runtime::attachments::{ATTACHMENTS_KEY, attachment_compound},
@@ -395,6 +396,11 @@ impl mod_api::LevelHost for super::native_hooks::SoundView<'_> {
         let name = &facts.get(self.0.world.block(x, y, z)).name;
         super::native_block_entity_refs::save_without_metadata(self.0.world, key, entity, name)
     }
+    fn block_entity_data_at(&self, pos: [i32; 3]) -> Option<mod_api::Compound> {
+        let facts = self.0.facts?;
+        let name = &facts.get(self.0.world.block(pos[0], pos[1], pos[2])).name;
+        super::native_block_entity_refs::block_entity_data_at(self.0.world, name, pos)
+    }
     fn block_state_id(&self, name: &str) -> Option<mod_api::BlockState> {
         super::native_block_states::parse(self.0.block_registries?, self.0.registry, name)?
             .try_into_api()
@@ -546,6 +552,16 @@ impl mod_api::LevelHost for super::GameLevel<'_> {
             support,
         )
     }
+    fn is_solid_render(&self, pos: [i32; 3]) -> Option<bool> {
+        if !(self.world.shape.contains_y(pos[1]) && self.world.loaded(pos[0], pos[2])) {
+            return None;
+        }
+        Some(
+            self.facts
+                .get(self.world.block(pos[0], pos[1], pos[2]))
+                .solid_render,
+        )
+    }
     fn block_entity_data(&self, entity: mod_api::BlockEntityRef) -> Option<mod_api::Compound> {
         use mod_api::__private::game::Fields;
         let fields = entity.fields();
@@ -568,6 +584,13 @@ impl mod_api::LevelHost for super::GameLevel<'_> {
         let entity = self.world.block_entities.get(&key)?;
         let name = &self.facts.get(self.world.block(x, y, z)).name;
         super::native_block_entity_refs::save_without_metadata(self.world, key, entity, name)
+    }
+    fn block_entity_data_at(&self, pos: [i32; 3]) -> Option<mod_api::Compound> {
+        let name = &self
+            .facts
+            .get(self.world.block(pos[0], pos[1], pos[2]))
+            .name;
+        super::native_block_entity_refs::block_entity_data_at(self.world, name, pos)
     }
 
     fn block_state_id(&self, name: &str) -> Option<mod_api::BlockState> {
@@ -919,17 +942,127 @@ impl mod_api::HitHost for super::native_hooks::HitLevel<'_> {
         self.living_party(mod_api::LivingParty::Causing)
             .map(|_| mod_api::LivingView::new(self, mod_api::LivingParty::Causing))
     }
+    fn entity_push(&mut self, entity: mod_api::EntityRef, delta: [f64; 3]) -> bool {
+        self.queue_write(
+            self.names(entity) && delta.iter().all(|v| v.is_finite()),
+            || HitWrite::Push { entity, delta },
+        )
+    }
+    fn entity_set_velocity(&mut self, entity: mod_api::EntityRef, velocity: [f64; 3]) -> bool {
+        self.queue_write(
+            self.names(entity) && velocity.iter().all(|v| v.is_finite()),
+            || HitWrite::SetVelocity { entity, velocity },
+        )
+    }
+    fn entity_set_invulnerable_time(&mut self, entity: mod_api::EntityRef, ticks: i32) -> bool {
+        self.queue_write(self.names(entity), || HitWrite::SetInvulnerableTime {
+            entity,
+            ticks,
+        })
+    }
+    fn living_add_effect(
+        &mut self,
+        living: mod_api::LivingRef,
+        effect: &mod_api::ActiveEffect,
+    ) -> bool {
+        self.queue_write(self.names(living.entity()) && effect.duration >= -1, || {
+            HitWrite::AddEffect {
+                living,
+                effect: effect.clone(),
+            }
+        })
+    }
+    fn living_remove_effect(
+        &mut self,
+        living: mod_api::LivingRef,
+        effect: mod_api::EffectKey,
+    ) -> bool {
+        self.queue_write(self.names(living.entity()), || HitWrite::RemoveEffect {
+            living,
+            effect,
+        })
+    }
+    fn level_play_sound(
+        &mut self,
+        sound: &str,
+        at: [f64; 3],
+        source: mod_api::SoundSource,
+        volume: f32,
+        pitch: f32,
+    ) -> bool {
+        let ok = super::native_hooks::mod_sound_ok(sound, at, source.index(), volume, pitch);
+        self.queue_write(ok, || HitWrite::PlaySound {
+            sound: sound.to_owned(),
+            at,
+            source,
+            volume,
+            pitch,
+        })
+    }
+    fn level_send_particles(
+        &mut self,
+        options: &mod_api::ParticleOptions,
+        state: Option<mod_api::BlockState>,
+        at: [f64; 3],
+        spread: [f64; 3],
+        speed: f64,
+        count: i32,
+    ) -> bool {
+        let Some(items) = self.0.tags() else {
+            return false;
+        };
+        let (Ok(options), Ok(state)) = (options.try_into_engine(items), state.try_into_engine(&()))
+        else {
+            return false;
+        };
+        let registry = self.0.registry();
+        let ok = super::native_hooks::mod_particles_ok(
+            &options,
+            state,
+            |id| registry.state(id).is_some(),
+            at,
+            spread,
+            speed,
+        );
+        self.queue_write(ok, || HitWrite::SendParticles {
+            options: Box::new(options),
+            state,
+            at,
+            spread,
+            speed,
+            count,
+        })
+    }
+}
+
+impl super::native_hooks::HitLevel<'_> {
+    /// Whether `entity` is a handle of the world this hit is in.
+    fn names(&self, entity: mod_api::EntityRef) -> bool {
+        self.0.epoch() == Some(entity.epoch())
+    }
+    fn queue_write(&self, ok: bool, write: impl FnOnce() -> HitWrite) -> bool {
+        if ok {
+            self.0.queue_hit_write(write());
+        }
+        ok
+    }
 }
 
 impl mod_api::LevelRandomHost for super::native_hooks::HitLevel<'_> {
     fn hit_host(&self) -> Option<&dyn mod_api::HitHost> {
         Some(self)
     }
+    fn hit_host_mut(&mut self) -> Option<&mut dyn mod_api::HitHost> {
+        self.0.hit_writable().then_some(self)
+    }
     fn is_client_side(&self) -> bool {
         self.0.client_side()
     }
     fn swept_entity(&self) -> Option<mod_api::SweptEntity> {
         self.1.copied()
+    }
+    fn hit_entity(&self) -> Option<mod_api::HitEntity> {
+        self.0.hit_entity()
     }
     fn attachments(&mut self) -> &mut dyn mod_api::AttachmentStore {
         self
@@ -971,6 +1104,9 @@ where
     fn block_entity_data(&self, entity: mod_api::BlockEntityRef) -> Option<mod_api::Compound> {
         mod_api::LevelHost::block_entity_data(&*self.level, entity)
     }
+    fn block_entity_data_at(&self, pos: [i32; 3]) -> Option<mod_api::Compound> {
+        mod_api::LevelHost::block_entity_data_at(&*self.level, pos)
+    }
     fn block_state_id(&self, name: &str) -> Option<mod_api::BlockState> {
         mod_api::LevelHost::block_state_id(&*self.level, name)
     }
@@ -979,6 +1115,9 @@ where
     }
     fn block_state(&self, pos: [i32; 3]) -> Option<mod_api::BlockState> {
         mod_api::LevelHost::block_state(&*self.level, pos)
+    }
+    fn is_solid_render(&self, pos: [i32; 3]) -> Option<bool> {
+        mod_api::LevelHost::is_solid_render(&*self.level, pos)
     }
     fn state_block(&self, state: mod_api::BlockState) -> Option<&str> {
         mod_api::LevelHost::state_block(&*self.level, state)
@@ -1215,6 +1354,19 @@ where
         self.level.native_level_event(id, pos, data)
     }
 
+    fn explode(
+        &mut self,
+        source: Option<mod_api::EntityRef>,
+        center: [f64; 3],
+        radius: f32,
+        fire: bool,
+        interaction: mod_api::ExplosionInteraction,
+        settings: mod_api::ExplosionSettings,
+    ) -> bool {
+        self.level
+            .native_queued_explosion(source, center, radius, fire, interaction, settings)
+    }
+
     fn update_neighbors(
         &mut self,
         pos: [i32; 3],
@@ -1245,238 +1397,5 @@ super::native_tags::impl_tags!(
 super::native_tags::impl_tags!(super::native_hooks::HitLevel<'_>, level, level.0.tags());
 
 #[cfg(test)]
-mod attachment_membership_tests {
-    use super::*;
-    use crate::game::{commands::Target, native_entity_refs::tests::with_game};
-    use horizon_client::{join_seq::Joined, mobs::Mob};
-    use horizon_core::geometry::Vec3;
-
-    fn old_membership(game: &Game<'_>, id: u32) -> bool {
-        use crate::game::entity::{Entity as _, entity_lists_of, for_each_entity};
-        let mut found = false;
-        for_each_entity!(entity_lists_of!(game), entity => {
-            found |= entity.id() == id && !entity.is_removed();
-        });
-        found || game.entity_ids_off_walk().any(|e| e == id) || game.level_dragon_part(id).is_some()
-    }
-    fn assert_membership(game: &mut Game<'_>, id: u32) {
-        assert_eq!(
-            game.attachment_entity_exists(id),
-            old_membership(game, id),
-            "id {id}"
-        );
-    }
-    #[test]
-    #[ignore = "daily"]
-    fn attachment_off_walk_membership_matches_old_walk() {
-        with_game(|game| {
-            game.reset_entity_residency();
-            macro_rules! summon {
-                ($name:literal, $($field:ident).+) => {{
-                    game.summon_with_nbt(concat!("minecraft:", $name), [0.5, 70.0, 0.5], "{}").unwrap();
-                    game.lan_assign_ids();
-                    let id = game$(.$field)+.last().unwrap().id;
-                    assert_membership(game, id);
-                }};
-            }
-            summon!("pig", mobs);
-            summon!("item_frame", item_frames);
-            summon!("painting", paintings);
-            summon!("marker", others);
-            summon!("leash_knot", others);
-            summon!("area_effect_cloud", breath_clouds);
-            summon!("end_crystal", crystals);
-            summon!("cushion", cushions);
-            game.add_fangs([0.5, 70.0, 0.5], 0.0, 0, 0);
-            let id = game.fangs.list[0].id;
-            assert_membership(game, id);
-            game.add_ominous_item_spawner(
-                horizon_client::items::ItemStack::new("minecraft:stone", 1),
-                [0.5, 70.0, 0.5],
-                60,
-            );
-            let id = game.ominous_spawners[0].id;
-            assert_membership(game, id);
-            let fence = [0, 70, 0];
-            game.tie_knot(fence);
-            let mob = game.mobs[0].id;
-            assert!(game.set_leash(
-                Target::Mob(mob),
-                horizon_client::mobs::leash::Holder::Knot(fence),
-                None
-            ));
-            let id = game.resident_entities.knots[0].id;
-            assert_membership(game, id);
-            // Also cover a player-tied natural knot, besides the explicitly summoned knot.
-            let natural_fence = [3, 70, 3];
-            assert!(game.set_leash(
-                Target::Mob(mob),
-                horizon_client::mobs::leash::Holder::Player,
-                None
-            ));
-            assert!(game.use_knot(natural_fence, false));
-            let id = game.knot_ids[&natural_fence];
-            assert_membership(game, id);
-            let mut player =
-                horizon_client::motion::PlayerMotion::new(game.motion, Vec3::ZERO).unwrap();
-            player.entity_id = 880;
-            game.player = Some(player);
-            game.bind_local_player_residency();
-            let player_id = game.player.as_ref().unwrap().entity_id as u32;
-            assert_membership(game, player_id);
-            assert!(!old_membership(game, player_id));
-            game.install_fishing_hook(crate::game::fishing::Hook::remote(
-                900,
-                Vec3::ZERO,
-                [1, 2, 3, 4],
-            ));
-            assert_membership(game, 900);
-            assert!(
-                game.attachment_slot(mod_api::Holder::Entity(900), AttachmentAccess::Existing)
-                    .is_ok()
-            );
-            game.persist.removals.push(Target::Hook(900));
-            assert_membership(game, 900);
-        });
-    }
-    #[test]
-    #[ignore = "daily"]
-    fn attachment_guest_hook_membership_matches_old_walk() {
-        crate::game::native_guest_turn_tests::with_guests(|game| {
-            for id in [12, 13] {
-                assert_membership(game, id);
-                assert!(
-                    !old_membership(game, id),
-                    "players are not entity attachment holders"
-                );
-            }
-            game.as_guest(12, |game| {
-                game.install_fishing_hook(crate::game::fishing::Hook::remote(
-                    901,
-                    Vec3::ZERO,
-                    [5, 6, 7, 8],
-                ));
-                assert_membership(game, 901);
-                assert!(
-                    game.attachment_slot(mod_api::Holder::Entity(901), AttachmentAccess::Existing)
-                        .is_ok()
-                );
-            })
-            .unwrap();
-            assert_membership(game, 901);
-            assert!(
-                game.attachment_slot(mod_api::Holder::Entity(901), AttachmentAccess::Existing)
-                    .is_ok()
-            );
-        });
-    }
-    #[test]
-    #[ignore = "daily"]
-    fn attachment_membership_matches_old_walk() {
-        with_game(|game| {
-            game.reset_entity_residency();
-            let kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
-            game.mobs.push(Mob::new(410, kind, Vec3::ZERO, 0.0));
-            let check = |game: &Game<'_>| {
-                for id in [0, 410, 999] {
-                    assert_eq!(
-                        game.attachment_entity_exists(id),
-                        old_membership(game, id),
-                        "id {id}"
-                    );
-                }
-            };
-            check(game);
-            game.paintings.push(horizon_client::entities::Painting {
-                attachment_lifetime: Default::default(),
-                join: Default::default(),
-                id: 420,
-                pos: [0, 64, 0],
-                facing: 2,
-                variant: "minecraft:kebab".into(),
-                width: 1,
-                height: 1,
-                check_interval: 0,
-                size_answer: None,
-            });
-            game.persist.removals.push(Target::Painting(420));
-            assert_eq!(
-                game.attachment_entity_exists(420),
-                old_membership(game, 420)
-            );
-            assert!(
-                game.attachment_slot(mod_api::Holder::Entity(420), AttachmentAccess::Existing)
-                    .is_ok()
-            );
-            assert!(
-                game.attachment_slot(mod_api::Holder::Entity(420), AttachmentAccess::Store)
-                    .is_err()
-            );
-            let join = game.mobs[0].join_seq();
-            let taken = game.mobs.extract(join).unwrap();
-            assert!(matches!(
-                game.attachment_slot(mod_api::Holder::Entity(410), AttachmentAccess::Existing),
-                Err(mod_api::AttachmentError::HolderBusy)
-            ));
-            game.mobs.put_back(0, taken);
-            let mut dragon = crate::game::dragon::Dragon::new(Vec3::ZERO, 0.0, 0);
-            dragon.id = 500;
-            game.dragon.replace(dragon);
-            for id in 500..=508 {
-                assert_eq!(game.attachment_entity_exists(id), old_membership(game, id));
-            }
-            game.persist.removals.push(Target::Dragon(500));
-            for id in 500..=508 {
-                assert_eq!(game.attachment_entity_exists(id), old_membership(game, id));
-            }
-            game.persist.removals.push(Target::Mob(410));
-            check(game);
-            game.persist.destroying_vehicles.insert(Target::Mob(410));
-            check(game);
-            game.mobs.update(0, |mob| mob.removed = true);
-            check(game);
-            game.enter_level(crate::game::Dim::Nether).unwrap();
-            check(game);
-            game.enter_level(crate::game::Dim::Overworld).unwrap();
-            let holder = mod_api::Holder::Entity(999);
-            game.entity_initialization.active = Some(holder);
-            assert!(
-                game.attachment_slot(holder, AttachmentAccess::Existing)
-                    .is_ok()
-            );
-            game.entity_initialization.active = None;
-            assert!(
-                game.attachment_slot(holder, AttachmentAccess::Existing)
-                    .is_err()
-            );
-        });
-    }
-    #[test]
-    #[ignore = "manual attachment scaling benchmark; needs HORIZON_TEST_RESOURCES"]
-    fn attachment_entity_read_bench() {
-        with_game(|game| {
-            game.reset_entity_residency();
-            let kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
-            for population in [300, 3000, 10000] {
-                while game.mobs.len() < population {
-                    let id = game.mobs.len() as u32 + 100;
-                    game.mobs.push(Mob::new(id, kind.clone(), Vec3::ZERO, 0.0));
-                }
-                let holder = mod_api::Holder::Entity(100);
-                game.attachment_slot(holder, AttachmentAccess::Existing)
-                    .unwrap();
-                let start = std::time::Instant::now();
-                for _ in 0..100_000 {
-                    std::hint::black_box(
-                        game.attachment_slot(holder, AttachmentAccess::Existing)
-                            .unwrap(),
-                    );
-                }
-                println!(
-                    "attachment entity population={population} ns/read={:.2}",
-                    start.elapsed().as_nanos() as f64 / 100_000.0
-                );
-            }
-        });
-    }
-}
+#[path = "mod_api_host/attachment_membership_tests.rs"]
+mod attachment_membership_tests;

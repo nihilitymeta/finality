@@ -92,6 +92,15 @@ pub(super) struct Surface {
     pub(super) title: String,
 }
 
+/// A splitscreen window's title: the game window's name, then which window and who plays there.
+fn surface_title(base: &str, window: &str, players: &str) -> String {
+    if players.is_empty() {
+        format!("{base}{window}")
+    } else {
+        format!("{base}{window} · {players}")
+    }
+}
+
 /// Window `number`'s name, as Setup says it.
 pub(super) fn window_name(number: u8) -> String {
     horizon_client::lang::tr("horizon.splitscreen.setup.window", &[&number])
@@ -472,11 +481,16 @@ impl<'a> Split<'a> {
             1 if self.surfaces.len() == 1 => String::new(),
             n => format!(" - {}", window_name(n)),
         };
-        if self.players() > 1 && !who.is_empty() {
-            format!("Horizon{name} · {}", who.join(", "))
+        let who = if self.players() > 1 {
+            who.join(", ")
         } else {
-            format!("Horizon{name}")
-        }
+            String::new()
+        };
+        surface_title(
+            &crate::game::native_window_icon::window_title(),
+            &name,
+            &who,
+        )
     }
 
     /// The windows the players' screens need: the game's (hidden while nobody plays on it), one
@@ -733,5 +747,19 @@ mod shown_tests {
             "Window 1 hidden while nobody plays in it"
         );
         assert!(presents(false));
+    }
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::surface_title;
+
+    #[test]
+    fn splitscreen_adds_its_names_to_the_game_windows_name() {
+        assert_eq!(surface_title("Horizon", "", ""), "Horizon");
+        assert_eq!(
+            surface_title("My Pack", " - Window 2", "Alex, Steve"),
+            "My Pack - Window 2 · Alex, Steve"
+        );
     }
 }

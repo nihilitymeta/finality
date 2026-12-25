@@ -29,7 +29,7 @@ HORIZON_CLIENT = [
     # The build script and the native hook tests read the hook targets' sources.
     "crates/horizon-client-render/src", "crates/horizon-world/src", "crates/horizon-items/src",
     "crates/horizon-guest-stack/src/guest_stack_constants.rs", "crates/horizon-mod-wasm/tests/fixture/src",
-    "docs/api/launch-reference.md", "docs/horizon-ctl-commands.md", "docs/modding/examples/src/worldgen.rs",
+    "docs/api/launch-reference.md", "docs/modding/examples/src/worldgen.rs",
     "docs/parity/random-chance-seeded.jsonl", "packaging/executable_link.rs", "packaging/windows/exe.rs",
     "research-lock.json", "tests/fixture_support/item_resource_properties.rs", "tests/fixtures",
     # shader_packs.rs tests load the sample pack.
@@ -45,7 +45,7 @@ MOD_API_GEN = [
     "crates/horizon-mod-api", "crates/horizon-mod-api-macros", "crates/horizon-mod-package/src",
     "crates/horizon-mod-render", "crates/horizon-mod-runtime/src", "crates/horizon-mod-vocab/behaviours",
     "crates/horizon-mod-vocab/src", "crates/horizon-world", "packaging/executable_link.rs",
-    "tools/layering/mod_vocab_state.json",
+    "tools/layering/mod_vocab_state.json", "crates/horizon-mod-surface/compatible-codecs.txt",
 ]
 READERS = {
     "cargo-horizon-mod": [
@@ -64,11 +64,15 @@ READERS = {
         "tests/fixtures/translation_text_rules.json", "tools/lang_unicode_tables.json",
         "tools/lang_unformattable.json",
     ],
+    # client_perf tests read the English language strings for capture-reason localization.
+    "horizon-client-perf": ["crates/horizon-client/assets/horizon/lang/en_us.json"],
     # The world's shaders include the HDR look from its pack, and the look pack's tests load the pack.
     "horizon-client-render": [
         "crates/horizon-client/assets/horizon/lang", "crates/horizon-client/assets/horizon/textures/gui",
         "crates/horizon-shader-api/packs/horizon_hdr",
     ],
+    # The pad cursor's PNG is packed into the glyph atlas.
+    "horizon-controllers": ["crates/horizon-client/assets/horizon/textures/gui/controller/crosshair_inv.png"],
     # The daily Character comparator reads the original public-JDK API helper.
     "horizon-core": ["tools/JavaCharacterTables.java"],
     # The generated-reference test reads the reference; launch reads the research lock.
@@ -81,7 +85,8 @@ READERS = {
     # The shared guest-stack tests read the sources that use its constants, and the jobs they wait on.
     "horizon-guest-stack": ["crates/horizon-client/src", "crates/horizon-threads/src"],
     "horizon-mod-api": MOD_API_GEN,
-    "horizon-mod-api-gen": MOD_API_GEN,
+    # The struct mapping tests read the block state value.
+    "horizon-mod-api-gen": [*MOD_API_GEN, "crates/horizon-gameplay/src/api_values/block_state.rs"],
     "horizon-mod-api-gen-tests": MOD_API_GEN,
     "horizon-mod-package": [
         "Cargo.lock", "docs/modding/src/how-to/native-mods/07-local-developer-builds.md",
@@ -107,6 +112,8 @@ READERS = {
     ],
     "horizon-server-launch": ["docs/hosting.md"],
     "horizon-shader-api": ["docs/api/shaders-reference-0.2.md", "tools/fixtures/shaderpacks"],
+    # The preset-pack catalog test reads the packs under tools/fixtures.
+    "horizon-world": ["tools/fixtures/worldgen_preset_packs"],
     # Commands (tokens, icons, package), not tests: listed so the scan finds nothing unexplained.
     "xtask": [
         "LICENSES/GPL-3.0.txt", "crates/horizon-client/src", "crates/horizon-mod-vocab/src/hooks",
@@ -134,6 +141,7 @@ NOT_READS = {
         "crates/horizon-client/src/lib.rs",
         "crates/horizon-engine-slots/Cargo.toml",
         "crates/horizon-mod-api-gen/internals.txt",
+        "docs/design/mod-api/struct-kinds.md",
     },
     "horizon-world": {"Cargo.lock"},
 }
@@ -141,6 +149,15 @@ NOT_READS = {
 
 def under(path, folder):
     return path == folder or path.startswith(folder + "/")
+
+
+def is_documentation(path):
+    return (path.startswith("docs/") or path.endswith(".md")) and not path.startswith(".github/")
+
+
+def reading_packages(path, table):
+    """The packages declared to read this path, without consulting Cargo metadata."""
+    return {name for name, paths in table.items() if any(under(path, entry) for entry in paths)}
 
 
 class Workspace:
@@ -174,7 +191,7 @@ class Workspace:
 
     def readers(self, path, table=None):
         table = READERS if table is None else table
-        return {name for name, paths in table.items() if name in self.dirs and any(under(path, p) for p in paths)}
+        return self.dirs.keys() & reading_packages(path, table)
 
     def scope(self, paths):
         """The packages to test, or None for the whole workspace."""
@@ -185,8 +202,7 @@ class Workspace:
             owners = self.owners(path)
             chosen |= owners
             # Documentation nobody builds from, unless a test reads it (READERS) or a crate owns it.
-            inert = (path.startswith("docs/") or path.endswith(".md")) and not path.startswith(".github/")
-            if not owners and not inert:
+            if not owners and not is_documentation(path):
                 return None
         todo = list(chosen)
         while todo:

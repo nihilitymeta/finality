@@ -436,6 +436,7 @@ impl Title {
                     ),
                 ]
             }
+            Mode::GraphicsApi(prompt) => self.graphics_api_buttons(w, h, prompt),
             Mode::LowDiskSpace { .. } => {
                 let y = confirm_top(h, self.message_lines.get())
                     + 41.0
@@ -501,6 +502,29 @@ impl Title {
                         103,
                     ),
                 ]
+            }
+            Mode::DatapackFailure { safe_failed, .. } => {
+                let y = (h / 6.0).floor() + 96.0;
+                let left = (w / 2.0).floor() - 155.0;
+                let back = b(
+                    if *safe_failed {
+                        left + 80.0
+                    } else {
+                        left + 160.0
+                    },
+                    y,
+                    150.0,
+                    &lang::get_or("gui.back", "Back"),
+                    true,
+                    107,
+                )
+                .does(crate::widgets::Action::Back);
+                if *safe_failed {
+                    vec![back]
+                } else {
+                    let safe = lang::get_or("datapackFailure.safeMode", "Safe Mode");
+                    vec![b(left, y, 150.0, &safe, true, 106), back]
+                }
             }
             Mode::MissingBiomeRegions { .. } => {
                 let y = confirm_top(h, self.message_lines.get())

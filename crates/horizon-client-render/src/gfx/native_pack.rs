@@ -100,6 +100,8 @@ pub struct NativePack {
     pub jitter: bool,
     /// With kept resources, what lets a rebuild keep them (`carry`).
     kept: Option<super::native_post::kept::Signature>,
+    /// Whether its solid terrain takes the depth pre-pass, where it has one.
+    pub prepass: super::prepass_tune::PrepassTune,
 }
 
 /// What the game reads of the running pack's manifest beside its executor
@@ -218,6 +220,31 @@ fn reads_block_light(stages: &[CheckedStage]) -> bool {
                     .any(|entry| !stage.info.get_entry_point(entry)[global].is_empty())
             })
     })
+}
+
+/// `[reflection] scale`, or the value its `scale_option` picks (`0.5` when absent).
+fn chosen_reflection_scale(
+    r: Option<&horizon_shader_api::manifest::Reflection>,
+    options: &[horizon_shader_api::manifest::PackOption],
+    constants: &[(String, f64)],
+) -> f32 {
+    let Some(r) = r else {
+        return 0.5;
+    };
+    let chosen = r.scale_option.as_ref().and_then(|id| {
+        let option = options.iter().find(|o| o.id == *id)?;
+        let value = constants
+            .iter()
+            .find(|(k, _)| k == id)
+            .map_or_else(|| option.kind.default_constant(), |(_, v)| *v);
+        match option.kind {
+            horizon_shader_api::manifest::OptionKind::Bool { .. } => {
+                Some(if value != 0.0 { 1.0 } else { 0.5 })
+            }
+            _ => option.kind.number(value).map(|v| v as f32),
+        }
+    });
+    chosen.unwrap_or(r.scale.unwrap_or(0.5))
 }
 
 /// `[displacement]`'s cells: the value of its `cells_option`, if any.
@@ -491,8 +518,9 @@ impl NativePack {
     ) -> Result<(Self, Vec<String>), BuildError> {
         check_cancelled(cancel)?;
         let (globals, format) = (terrain.globals, terrain.format);
-        let kept = super::native_post::kept::Signature::of(&report, constants);
-        let textures = super::native_post::pack_textures(device, queue, &report);
+        let kept =
+            super::native_post::kept::Signature::of(&report, constants, terrain.sprite_textures);
+        let textures = super::native_post::pack_textures(device, queue, &report, terrain);
         check_cancelled(cancel)?;
         // `[shadow]`, unless its option is off, at the size its options pick.
         let chosen = report
@@ -534,6 +562,11 @@ impl NativePack {
         if report.stages.iter().any(CheckedStage::traces_lights) && super::rt::query::on(device) {
             frame.ray_lights = Some(super::ray_lights::RayLights::new(device));
         }
+        // The blocks around the camera, for the post, compute and `[[before_world]]` passes whose
+        // files name them: their groups take the grid as they are made, and the game feeds it.
+        if report.stages.iter().any(CheckedStage::reads_blocks) {
+            frame.block_grid = Some(super::block_grid::BlockGrid::new(device));
+        }
         let reach = report.manifest.kept.reach;
         frame.epochs = (kept.as_ref()).map(|_| super::native_post::kept::Epochs::new(reach));
         check_cancelled(cancel)?;
@@ -554,6 +587,19 @@ impl NativePack {
                     );
                 }
                 compute_supported
+            })
+            // The grid's draw takes its count from the pick pass, so without indirect draws there
+            // is nothing to draw it with. The rest of the pack does without it: the terrain near
+            // the camera stays flat. Making its buffers anyway is a validation error, which would
+            // refuse the whole pack.
+            .filter(|_| {
+                if !terrain.indirect {
+                    log::warn!(
+                        "Horizon native shader: skipping [displacement] because indirect draws \
+                         are unsupported on this GPU/backend"
+                    );
+                }
+                terrain.indirect
             })
             .map(|d| {
                 // No more cells than the height maps have texels.
@@ -612,14 +658,24 @@ impl NativePack {
             .find(|s| s.kind == StageKind::Material)
             .is_some_and(|s| s.reads("reflection"))
             && option_on(constants, option);
+        frame.reflection_full = chosen_reflection_scale(
+            report.reflection.as_ref(),
+            &report.manifest.options,
+            constants,
+        ) == 1.0;
         let (opaque, entities) = frame_inputs(&report, constants);
         frame.reads_opaque = opaque;
         let fog = report.material_fog;
         let coverage = report.manifest.material_coverage;
+        let translucent_coverage = report.manifest.material_translucent_coverage;
         let keeps = |key: fn(&horizon_shader_api::Stage) -> Option<bool>| {
             report.sky.as_ref().and_then(key).unwrap_or(true)
         };
-        let vanilla_clouds = keeps(|s| s.clouds);
+        let vanilla_clouds = report
+            .sky
+            .as_ref()
+            .and_then(|s| s.clouds.as_ref())
+            .is_none_or(|c| c.shows(&report.manifest.options, constants));
         let vanilla_sun = keeps(|s| s.sun);
         let vanilla_moon = keeps(|s| s.moon);
         let vanilla_stars = keeps(|s| s.stars);
@@ -691,6 +747,7 @@ impl NativePack {
                 let targets = super::native_material::SurfaceTargets {
                     material: report.manifest.surface_material,
                     albedo: report.manifest.surface_albedo,
+                    translucent: report.manifest.translucent_surface,
                 };
                 NativeMaterial::new(
                     device,
@@ -700,6 +757,7 @@ impl NativePack {
                     constants,
                     fog,
                     coverage,
+                    translucent_coverage,
                     has_vertex,
                     displaced.as_ref(),
                     kept,
@@ -823,6 +881,7 @@ impl NativePack {
             shadow,
             displacement,
             timing: None,
+            prepass: Default::default(),
         };
         Ok((pack, labels))
     }
@@ -871,8 +930,8 @@ impl NativePack {
     }
 
     /// Binds the water mirror the renderer drew this frame, and outside the title screen
-    /// fits the opaque copies, and the surface target (the material's or the entity stage's), to
-    /// its targets.
+    /// fits the opaque copies, the surface target (the material's or the entity stage's) and the
+    /// translucent surface target to its targets.
     pub fn prepare_world_targets(&mut self, world: WorldTargets<'_>) {
         let WorldTargets {
             device,
@@ -906,6 +965,24 @@ impl NativePack {
             [1, 1]
         };
         self.frame.fit_albedo(device, size);
+        let translucent = self
+            .material
+            .as_ref()
+            .is_some_and(|m| m.writes_translucent_surface);
+        let size = if translucent {
+            [depth.width(), depth.height()]
+        } else {
+            [1, 1]
+        };
+        self.frame.fit_translucent_surface(device, size);
+        let hand_size = if self.entity.as_ref().is_some_and(|e| e.scene_hand) {
+            [depth.width(), depth.height()]
+        } else {
+            [1, 1]
+        };
+        if self.frame.fit_hand_targets(device, hand_size) {
+            self.post.refresh_hand_mask(&self.frame);
+        }
     }
 
     /// The rain and snow through the pack's weather stage, in the world pass after translucent
@@ -937,8 +1014,12 @@ impl NativePack {
             display,
             window,
             scene,
+            motion,
+            taa,
         } = post;
+        self.post.set_motion(motion);
         let scene = scene.and_then(|(scene, camera)| scene.traced(camera));
+        self.post.set_taa(taa);
         self.post.run_chain(
             device,
             encoder,
@@ -947,6 +1028,7 @@ impl NativePack {
                 depth,
                 &self.frame.surface_view,
                 &self.frame.albedo_view,
+                &self.frame.translucent_surface_view,
             ),
             size,
             display,
@@ -954,6 +1036,11 @@ impl NativePack {
             self.timing.as_mut(),
             scene.as_ref(),
         );
+    }
+
+    /// After `run_post`, where TAA resolves its picture: the views it reads and writes onto.
+    pub fn taa_source(&self) -> Option<(wgpu::TextureView, wgpu::TextureView)> {
+        self.post.taa_source()
     }
 
     /// The post stage's output after `run_post`: its tonemap onto the screen.
@@ -972,10 +1059,13 @@ impl NativePack {
     /// from the pack's install on (`replace_executor`).
     pub fn capabilities(&self) -> Capabilities {
         let engine_resolve = !self.post.chain() && !self.frame.linear;
+        // `[frame] antialiasing = "engine"`: TAA resolves the chain's picture instead of the world.
+        let chain_resolve = self.post.resolves_chain();
         Capabilities {
             shadow: self.shadow.is_some(),
             entity_shadow: self.shadow.as_ref().is_some_and(|s| s.entities),
             reflection: self.frame.reflects,
+            reflection_full: self.frame.reflects && self.frame.reflection_full,
             // GPU culling doesn't list the sections `[displacement]`'s grid takes quads from.
             displacement: self.displacement.is_some(),
             material: self.material.is_some(),
@@ -993,9 +1083,11 @@ impl NativePack {
             ray_looks: self.traces_looks(),
             looks: self.looks,
             engine_resolve,
-            engine_upscale: engine_resolve && self.post.upscalable(),
+            engine_upscale: engine_resolve && self.post.upscalable() || chain_resolve,
             // Where the renderer resolves the world, its TAA jitters it already.
             jitter: self.jitter && !engine_resolve,
+            motion: self.post.reads_motion(),
+            chain_resolve,
         }
     }
 
@@ -1058,10 +1150,10 @@ fn turned<'a>(turn: Mat4, bodies: &'a [Vertex], scratch: &'a mut Vec<Vertex>) ->
 #[cfg(test)]
 pub(in crate::gfx) mod tests {
     use super::{
-        Capabilities, NativePack, TerrainShape, chosen_shadow, frame_inputs, reads_block_light,
-        sky_turn, turned,
+        Capabilities, NativePack, TerrainShape, chosen_reflection_scale, chosen_shadow,
+        frame_inputs, reads_block_light, sky_turn, turned,
     };
-    use horizon_shader_api::manifest::{OptionKind, PackOption, Shadow};
+    use horizon_shader_api::manifest::{OptionKind, PackOption, Reflection, Shadow};
 
     /// The world before translucent terrain is copied only for a pack whose material, or the
     /// functions it calls, or its `displacement`, reads `opaque_depth` or `opaque_color` (#16124).
@@ -1543,16 +1635,7 @@ reads = ["hits"]
     #[test]
     fn a_pack_tells_the_renderer_what_it_draws_in_its_place() {
         let _gpu = crate::gfx::test_gpu::lock();
-        let Some(adapter) = crate::gfx::test_gpu::adapter() else {
-            return;
-        };
-        let Some((device, queue)) = crate::gfx::test_gpu::request_device(
-            &adapter,
-            &wgpu::DeviceDescriptor {
-                required_limits: adapter.limits(),
-                ..Default::default()
-            },
-        ) else {
+        let Some((_adapter, device, queue)) = full_device() else {
             return;
         };
         let (globals, empty) = terrain_layouts(&device);
@@ -1644,16 +1727,7 @@ reads = ["hits"]
     fn a_pack_sky_without_minecraft_s_moon_leaves_it_out_of_the_celestial_pass() {
         use crate::mesher::{LOW, VERY_BRIGHT, Vertex};
         let _gpu = crate::gfx::test_gpu::lock();
-        let Some(adapter) = crate::gfx::test_gpu::adapter() else {
-            return;
-        };
-        let Some((device, queue)) = crate::gfx::test_gpu::request_device(
-            &adapter,
-            &wgpu::DeviceDescriptor {
-                required_limits: adapter.limits(),
-                ..Default::default()
-            },
-        ) else {
+        let Some((_adapter, device, queue)) = full_device() else {
             return;
         };
         let (globals, empty) = terrain_layouts(&device);
@@ -1681,6 +1755,48 @@ reads = ["hits"]
         };
         assert_eq!(drawn("moon = false\n"), (true, 0..6));
         assert_eq!(drawn(""), (false, 0..12));
+    }
+
+    /// `[sky] clouds = "<option>"` and `{ option = "<option>", values = [...] }` drive
+    /// `Capabilities::hides_clouds` from the active option constants.
+    #[test]
+    fn a_pack_sky_can_toggle_minecrafts_clouds_with_an_option() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((_adapter, device, queue)) = full_device() else {
+            return;
+        };
+        let (globals, empty) = terrain_layouts(&device);
+        let hides = |stages: &str, constants: &[(String, f64)]| {
+            let shape = terrain_shape(&globals, &empty);
+            let built = NativePack::new(
+                &device,
+                &queue,
+                &shape,
+                pack(stages),
+                constants,
+                Default::default(),
+            );
+            built
+                .expect("the pack builds")
+                .0
+                .capabilities()
+                .hides_clouds
+        };
+        let bool_pack = "clouds = \"vanilla_clouds\"\n\
+                         [[options]]\nid = \"vanilla_clouds\"\nname = \"Vanilla\"\n\
+                         type = \"bool\"\ndefault = false\n";
+        assert!(hides(bool_pack, &[]));
+        assert!(hides(bool_pack, &[("vanilla_clouds".into(), 0.0)]));
+        assert!(!hides(bool_pack, &[("vanilla_clouds".into(), 1.0)]));
+
+        let choice_pack = "clouds = { option = \"clouds\", values = [1] }\n\
+                           [[options]]\nid = \"clouds\"\nname = \"Clouds\"\n\
+                           type = \"choice\"\nvalues = [\"Off\", \"Vanilla\", \"Volumetric\"]\n\
+                           default = \"Volumetric\"\n";
+        assert!(hides(choice_pack, &[]));
+        assert!(hides(choice_pack, &[("clouds".into(), 0.0)]));
+        assert!(!hides(choice_pack, &[("clouds".into(), 1.0)]));
+        assert!(hides(choice_pack, &[("clouds".into(), 2.0)]));
     }
 
     /// An entity stage that reads the shared atlas's LabPBR maps builds, the material stage
@@ -1842,6 +1958,14 @@ reads = ["hits"]
 
     /// A pack with a sky stage and the manifest's `stages` after it.
     fn pack(stages: &str) -> horizon_shader_api::Report {
+        pack_with(
+            stages,
+            "fn material(input: MaterialInput) -> Surface { return Surface(input.albedo); }\n",
+        )
+    }
+
+    /// `pack` with `material`'s own file in place of the one that returns the albedo.
+    fn pack_with(stages: &str, material: &str) -> horizon_shader_api::Report {
         use horizon_shader_api::{MANIFEST, Pack, check};
         let manifest = format!(
             "schema = 1\nid = \"t\"\nname = \"T\"\nversion = \"1\"\napi = \"0.2\"\n\
@@ -1856,7 +1980,7 @@ reads = ["hits"]
         ];
         // `[displacement]` takes its function from the material's file.
         let material = format!(
-            "fn material(input: MaterialInput) -> Surface {{ return Surface(input.albedo); }}\n{}",
+            "{material}{}",
             if stages.contains("[displacement]") {
                 "fn displacement(input: DisplacementInput) -> f32 { return 0.0; }\n"
             } else {
@@ -1943,6 +2067,7 @@ reads = ["hits"]
             msaa: false,
             sprite_tags: &[],
             sprite_materials: &[],
+            sprite_textures: &[],
             entities: empty,
             retained_entities: empty,
             weather_groups: [empty, empty],
@@ -1950,7 +2075,22 @@ reads = ["hits"]
             entity_maps: [None, None],
             looks: None,
             mesh: None,
+            indirect: true,
         }
+    }
+
+    fn full_device() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
+        let adapter = crate::gfx::test_gpu::adapter()?;
+        // The adapter's own limits, as the game asks for: a sky and terrain take more sampled
+        // textures than the defaults' 16.
+        let (device, queue) = crate::gfx::test_gpu::request_device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
+                required_limits: adapter.limits(),
+                ..Default::default()
+            },
+        )?;
+        Some((adapter, device, queue))
     }
 
     fn limited_device() -> Option<(wgpu::Device, wgpu::Queue)> {
@@ -2155,18 +2295,7 @@ reads = ["hits"]
     fn a_pack_taking_the_looks_builds_and_draws_its_terrain_with_them() {
         use wgpu::util::DeviceExt;
         let _gpu = crate::gfx::test_gpu::lock();
-        let Some(adapter) = crate::gfx::test_gpu::adapter() else {
-            return;
-        };
-        // The adapter's own limits, as the game asks for: a sky and terrain take more sampled
-        // textures than the defaults' 16.
-        let Some((device, queue)) = crate::gfx::test_gpu::request_device(
-            &adapter,
-            &wgpu::DeviceDescriptor {
-                required_limits: adapter.limits(),
-                ..Default::default()
-            },
-        ) else {
+        let Some((adapter, device, queue)) = full_device() else {
             return;
         };
         let flags = adapter.get_downlevel_capabilities().flags;
@@ -2222,16 +2351,37 @@ reads = ["hits"]
             looks: Some(&looks),
             entities: &entities,
             retained_entities: &retained,
+            indirect: flags.contains(wgpu::DownlevelFlags::INDIRECT_EXECUTION),
             ..terrain_shape(&globals, &empty)
         };
-        let report = pack("[material]\nfile = \"material.wgsl\"\n[shadow]\n[displacement]\n");
+        let manifest = "[material]\nfile = \"material.wgsl\"\n[shadow]\n[displacement]\n";
+        // Without indirect draws the pack loads too, its near terrain flat.
+        let flat = TerrainShape {
+            indirect: false,
+            ..shape
+        };
+        let (flat, _) = NativePack::new(
+            &device,
+            &queue,
+            &flat,
+            pack(manifest),
+            &[],
+            Default::default(),
+        )
+        .unwrap();
+        assert!(flat.terrain_layers().unwrap().displaced.is_none());
+        assert!(flat.shadow.as_ref().unwrap().displaced.is_none());
+        let report = pack(manifest);
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let (pack, _) =
             NativePack::new(&device, &queue, &shape, report, &[], Default::default()).unwrap();
         assert!(pack.looks);
         let layers = pack.terrain_layers().unwrap();
         let shadow = pack.shadow.as_ref().unwrap();
-        assert!(layers.displaced.is_some() && shadow.displaced.is_some());
+        assert_eq!(layers.displaced.is_some(), shape.indirect);
+        assert_eq!(shadow.displaced.is_some(), shape.indirect);
+        // Without `[material] translucent_surface` the translucent draws have the colour alone.
+        assert!(layers.translucent_surface.is_none());
         // The terrain's group 0 (`terrain_layouts`) of blank resources.
         let array = texture(rgba, 2, sampled).create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
@@ -2361,13 +2511,14 @@ reads = ["hits"]
         }
     }
 
-    /// The material stage's own `MaterialInput` of a quad with a look, drawn and read back,
-    /// against the ray scene's oracle of it (`rt::scene::looks_tests::material`, which its GPU test
-    /// holds a hit to): a pack that shows three of the fields draws what a pack showing the
-    /// oracle's values as constants draws, through the same wrapper and frame. The corners
-    /// have different ambient occlusion values, so the expected values vary by sample point.
+    /// `[material] translucent_surface`: of three translucent quads over one another, the
+    /// nearest one that doesn't `discard` is the one the translucent surface target stores, with
+    /// its own `set_surface` values and its own depth, whichever order they are drawn in, in the
+    /// unpacked layout and the packed one (`surface_material`). The quads are at depth 0.3, 0.6
+    /// and 0.8 (reversed depth, so 0.8 is nearest); the material gives the nearest one no
+    /// opacity, so it is cut, and writes its own depth as the smoothness.
     #[test]
-    fn the_material_s_looks_are_the_ray_oracle_s() {
+    fn the_translucent_surface_keeps_the_frontmost_fragment_in_any_draw_order() {
         use wgpu::util::DeviceExt;
         let _gpu = crate::gfx::test_gpu::lock();
         let Some(adapter) = crate::gfx::test_gpu::adapter() else {
@@ -2380,6 +2531,201 @@ reads = ["hits"]
                 ..Default::default()
             },
         ) else {
+            return;
+        };
+        if !adapter
+            .get_downlevel_capabilities()
+            .flags
+            .contains(wgpu::DownlevelFlags::INDEPENDENT_BLEND)
+        {
+            crate::gfx::test_gpu::skip_or_fail(format_args!("no independent blend"));
+            return;
+        }
+        let (globals, empty) = terrain_layouts(&device);
+        let shape = terrain_shape(&globals, &empty);
+        let texture = |format, layers, usage| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: 4,
+                    height: 4,
+                    depth_or_array_layers: layers,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            })
+        };
+        let sampled = wgpu::TextureUsages::TEXTURE_BINDING;
+        let rgba = wgpu::TextureFormat::Rgba8Unorm;
+        let array = texture(rgba, 2, sampled).create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        let plain = texture(rgba, 1, sampled).create_view(&Default::default());
+        let sampler = device.create_sampler(&Default::default());
+        // The terrain's globals: `view_proj` the identity, so a vertex is its own clip position.
+        let mut globals_bytes = vec![0u8; 16384];
+        let identity = glam::Mat4::IDENTITY.to_cols_array();
+        globals_bytes[..64].copy_from_slice(bytemuck::cast_slice(&identity));
+        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: &globals_bytes,
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let resource = |binding: u32| match binding {
+            0 => uniform.as_entire_binding(),
+            2 | 4 => wgpu::BindingResource::Sampler(&sampler),
+            3 | 12 => wgpu::BindingResource::TextureView(&plain),
+            _ => wgpu::BindingResource::TextureView(&array),
+        };
+        let entries: Vec<_> = (0..=12)
+            .map(|binding| wgpu::BindGroupEntry {
+                binding,
+                resource: resource(binding),
+            })
+            .collect();
+        let terrain = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &globals,
+            entries: &entries,
+        });
+        // One triangle over the whole target at `z`, instanced once at the origin.
+        let quad = |z: f32| {
+            let corner = |x: f32, y: f32| {
+                crate::mesher::TerrainVertex::new([x, y, z], [0.0; 2], 0, u32::MAX, 0xf0f0)
+            };
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents: bytemuck::cast_slice(&[
+                    corner(-1.0, -1.0),
+                    corner(3.0, -1.0),
+                    corner(-1.0, 3.0),
+                ]),
+                usage: wgpu::BufferUsages::VERTEX,
+            })
+        };
+        let quads = [0.3, 0.6, 0.8].map(quad);
+        let origins = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::cast_slice(&[0.0f32, 0.0, 0.0, 1.0]),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        let color = texture(rgba, 1, attachment).create_view(&Default::default());
+        let depth = texture(wgpu::TextureFormat::Depth32Float, 1, attachment)
+            .create_view(&Default::default());
+        // (the key's other settings, the smoothness the 0.6 quad stores)
+        for (packed, smoothness) in [("", 0.6f32.to_bits()), ("surface_material = true\n", 153)] {
+            let report = pack_with(
+                &format!(
+                    "[material]\nfile = \"material.wgsl\"\ncoverage = \"pack\"\n\
+                     translucent_surface = true\n{packed}"
+                ),
+                "fn material(input: MaterialInput) -> Surface {\n    \
+                 set_surface(vec3<f32>(0.0, 1.0, 0.0), input.position.z, 0.0);\n    \
+                 return Surface(vec4<f32>(1.0, 0.0, 0.0, select(0.5, 0.0, input.position.z > 0.7)));\n}\n",
+            );
+            let (mut pack, _) =
+                NativePack::new(&device, &queue, &shape, report, &[], Default::default()).unwrap();
+            pack.frame.fit_translucent_surface(&device, [4, 4]);
+            let layers = pack.terrain_layers().unwrap();
+            let target = layers
+                .translucent_surface
+                .expect("the key brings the target");
+            for order in [[0, 1, 2], [2, 1, 0], [1, 0, 2]] {
+                let mut encoder = device.create_command_encoder(&Default::default());
+                {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        color_attachments: &[
+                            Some(wgpu::RenderPassColorAttachment {
+                                view: &color,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: Default::default(),
+                            }),
+                            Some(wgpu::RenderPassColorAttachment {
+                                view: target,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: Default::default(),
+                            }),
+                        ],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &depth,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(0.0),
+                                store: wgpu::StoreOp::Store,
+                            }),
+                            stencil_ops: None,
+                        }),
+                        ..Default::default()
+                    });
+                    pass.set_pipeline(layers.translucent);
+                    pass.set_bind_group(0, &terrain, &[]);
+                    layers.bind(&mut pass);
+                    pass.set_vertex_buffer(1, origins.slice(..));
+                    for quad in order {
+                        pass.set_vertex_buffer(0, quads[quad].slice(..));
+                        pass.draw(0..3, 0..1);
+                    }
+                }
+                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: None,
+                    size: 256 * 4,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                encoder.copy_texture_to_buffer(
+                    target.texture().as_image_copy(),
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &buffer,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(256),
+                            rows_per_image: None,
+                        },
+                    },
+                    wgpu::Extent3d {
+                        width: 4,
+                        height: 4,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                queue.submit([encoder.finish()]);
+                (buffer.slice(..)).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+                device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                let bytes = buffer.slice(..).get_mapped_range().unwrap();
+                // The texel at (2, 2): row 2, column 2.
+                let texel: &[u32] = bytemuck::cast_slice(&bytes[2 * 256 + 2 * 16..][..16]);
+                let (y, w) = (texel[1], f32::from_bits(texel[3]));
+                let what = format!("{order:?}, {packed:?}: {texel:?}");
+                if packed.is_empty() {
+                    assert_eq!(y, smoothness, "{what}");
+                } else {
+                    assert_eq!(y & 0xff, smoothness, "{what}");
+                }
+                // The depth is the 0.6 quad's, a little under it as the terrain's vertex stage
+                // draws tiles.
+                assert!((w - 0.6).abs() < 0.01, "{what}");
+            }
+        }
+    }
+
+    /// The material stage's own `MaterialInput` of a quad with a look, drawn and read back,
+    /// against the ray scene's oracle of it (`rt::scene::looks_tests::material`, which its GPU test
+    /// holds a hit to): a pack that shows three of the fields draws what a pack showing the
+    /// oracle's values as constants draws, through the same wrapper and frame. The corners
+    /// have different ambient occlusion values, so the expected values vary by sample point.
+    #[test]
+    fn the_material_s_looks_are_the_ray_oracle_s() {
+        use wgpu::util::DeviceExt;
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((adapter, device, queue)) = full_device() else {
             return;
         };
         if !(adapter.get_downlevel_capabilities().flags)
@@ -2679,6 +3025,7 @@ reads = ["hits"]
             msaa: false,
             sprite_tags: &[],
             sprite_materials: &[],
+            sprite_textures: &[],
             entities: &entities,
             retained_entities: &retained,
             weather_groups: [&empty, &empty],
@@ -2686,6 +3033,7 @@ reads = ["hits"]
             entity_maps: [None, None],
             looks: None,
             mesh: None,
+            indirect: true,
         };
         let build = |entity: &str| {
             let manifest = "schema = 1\nid = \"t\"\nname = \"T\"\nversion = \"1\"\napi = \"0.2\"\n\
@@ -2775,6 +3123,87 @@ reads = ["hits"]
             chosen_shadow(&Shadow::default(), &options, &values(0.0, 1.0, 200.0))
                 .map(|s| (s.resolution, s.distance)),
             Some((2048, 128.0))
+        );
+    }
+
+    #[test]
+    fn the_water_mirror_scale_follows_its_manifest_and_option() {
+        let options = [
+            option("hi_mirror", OptionKind::Bool { default: false }),
+            option("hi_default", OptionKind::Bool { default: true }),
+            option(
+                "mirror_res",
+                OptionKind::Choice {
+                    values: vec!["0.5".into(), "1".into()],
+                    default: 1,
+                },
+            ),
+        ];
+        // Absent `[reflection]` and empty `[reflection]` default to 0.5.
+        assert_eq!(chosen_reflection_scale(None, &options, &[]), 0.5);
+        let empty = Reflection {
+            option: None,
+            scale: None,
+            scale_option: None,
+        };
+        assert_eq!(chosen_reflection_scale(Some(&empty), &options, &[]), 0.5);
+
+        // Explicit static scale.
+        let full = Reflection {
+            option: None,
+            scale: Some(1.0),
+            scale_option: None,
+        };
+        assert_eq!(chosen_reflection_scale(Some(&full), &options, &[]), 1.0);
+        let half = Reflection {
+            option: None,
+            scale: Some(0.5),
+            scale_option: None,
+        };
+        assert_eq!(chosen_reflection_scale(Some(&half), &options, &[]), 0.5);
+
+        // Bool scale_option uses option default when omitted and overrides static `scale`.
+        let by_bool = Reflection {
+            option: None,
+            scale: Some(1.0),
+            scale_option: Some("hi_mirror".into()),
+        };
+        assert_eq!(chosen_reflection_scale(Some(&by_bool), &options, &[]), 0.5);
+        assert_eq!(
+            chosen_reflection_scale(Some(&by_bool), &options, &[("hi_mirror".into(), 1.0)]),
+            1.0
+        );
+        assert_eq!(
+            chosen_reflection_scale(Some(&by_bool), &options, &[("hi_mirror".into(), 0.0)]),
+            0.5
+        );
+        let by_bool_on = Reflection {
+            option: None,
+            scale: None,
+            scale_option: Some("hi_default".into()),
+        };
+        assert_eq!(
+            chosen_reflection_scale(Some(&by_bool_on), &options, &[]),
+            1.0
+        );
+
+        // Choice scale_option uses default index when omitted and maps index to scale.
+        let by_choice = Reflection {
+            option: None,
+            scale: Some(0.5),
+            scale_option: Some("mirror_res".into()),
+        };
+        assert_eq!(
+            chosen_reflection_scale(Some(&by_choice), &options, &[]),
+            1.0
+        );
+        assert_eq!(
+            chosen_reflection_scale(Some(&by_choice), &options, &[("mirror_res".into(), 0.0)]),
+            0.5
+        );
+        assert_eq!(
+            chosen_reflection_scale(Some(&by_choice), &options, &[("mirror_res".into(), 1.0)]),
+            1.0
         );
     }
 }

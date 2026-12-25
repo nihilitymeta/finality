@@ -379,13 +379,9 @@ fn thrown_frame(game: &mut Game<'_>, kinds: &[&str]) -> Vec<Vertex> {
 fn dropped_frame(game: &mut Game<'_>) -> Vec<Vertex> {
     let mut out = Vec::new();
     let mut layers = Vec::new();
-    let mut cache = game
-        .pack
-        .item_renderer
-        .static_cache_for(horizon_assets::item_model::DisplayContext::Ground);
     let mut draw = game.dropped_item_geometry(CAMERA, 0.5, &mut layers);
     for item in &game.dropped {
-        draw(item, &mut out, &mut cache);
+        draw(item, &mut out);
     }
     out
 }
@@ -540,7 +536,13 @@ fn primed_tnt_and_experience_orbs_draw_their_registered_renderers() {
                 5,
             ));
             let mut orb_out = Vec::new();
-            let live = game.orbs.iter().map(|o| (o, FEET, 1.0));
+            let live = game.orbs.iter().map(|o| crate::game::orb_draw::OrbFrame {
+                orb: o,
+                at: FEET,
+                previous: FEET,
+                position: FEET,
+                partial: 1.0,
+            });
             game.orb_geometry(CAMERA, live, None, &mut orb_out);
             assert_eq!(
                 orb_out.len(),

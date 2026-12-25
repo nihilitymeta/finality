@@ -107,7 +107,7 @@ is covered by the entity NBT round-trip test.
 
 ## Populated sensory benchmark
 
-Using the [prepared 26.3 environment](navigation.md), run:
+Using the [prepared 26.4.1 environment](navigation.md), run:
 
 ```sh
 cargo test --locked --profile fast -p horizon-client --lib finality_perception_load -- --ignored --nocapture

@@ -50,6 +50,8 @@ fn config_value_str(config: &Value, full_key: &str) -> Option<String> {
 #[derive(Default)]
 pub(super) struct SettingsSync {
     pub(super) details_seq: u64,
+    /// The newest `Details` read asked for each server, whichever is open now.
+    details_asked: HashMap<PathBuf, u64>,
     pub(super) details_applied_seq: u64,
     pub(super) applying_batch: Option<ApplyBatch>,
     pub(super) apply_seq: u64,
@@ -57,6 +59,8 @@ pub(super) struct SettingsSync {
     pub(super) failed_settings: BTreeMap<String, FailedSetting>,
     pub(super) problem_from_settings: bool,
     pub(super) poll_seq: u64,
+    /// Only the outstanding rule query may change the displayed switch.
+    pvp_poll: Option<u64>,
     pub(super) restart_needed_seq: u64,
 }
 
@@ -162,7 +166,21 @@ impl Servers {
     pub(super) fn begin_details_load(&mut self) -> Option<(PathBuf, u64)> {
         let dir = self.open.clone()?;
         self.sync.details_seq += 1;
+        self.sync
+            .details_asked
+            .insert(dir.clone(), self.sync.details_seq);
         Some((dir, self.sync.details_seq))
+    }
+
+    /// Whether a `Details` read of `dir` was overtaken: a newer one of that server was asked for
+    /// since (or its settings were saved, while it is open), so what this one read may be from
+    /// before a restart or a save.
+    pub(crate) fn details_overtaken(&self, dir: &Path, seq: u64) -> bool {
+        self.sync
+            .details_asked
+            .get(dir)
+            .is_some_and(|asked| seq < *asked)
+            || self.open.as_deref() == Some(dir) && seq < self.sync.details_seq
     }
 
     pub(super) fn begin_poll(&mut self) -> u64 {
@@ -260,6 +278,19 @@ impl Servers {
         true
     }
 
+    pub(super) fn set_pvp(&mut self, on: Option<bool>) {
+        self.sync.pvp_poll = None;
+        self.pvp = on;
+    }
+
+    pub(super) fn on_pvp(&mut self, dir: &Path, seq: u64, on: Option<bool>) -> bool {
+        if self.open.as_deref() != Some(dir) || self.sync.pvp_poll != Some(seq) {
+            return false;
+        }
+        self.set_pvp(on);
+        true
+    }
+
     pub(super) fn on_polled(
         &mut self,
         dir: PathBuf,
@@ -269,24 +300,14 @@ impl Servers {
     ) -> (bool, bool) {
         self.polling = false;
         let mut changed = false;
-        let prev = self.statuses.get(&dir).cloned();
-        let became_running = prev.as_ref().map(|st| st.phase.as_str()) != Some("running")
-            && status.phase == "running";
-        if became_running {
-            self.pvp = None;
-            changed = true;
+        let prev = self.statuses.get(&dir);
+        let current = self.open.as_ref() == Some(&dir);
+        let running = current && status.phase == "running";
+        let started = running && status.started_since(prev);
+        let restarted = started && prev.is_some() && seq > self.sync.restart_needed_seq;
+        if current && (!running || started) {
+            self.set_pvp(None);
         }
-        let restarted = self.open.as_deref() == Some(dir.as_path())
-            && seq > self.sync.restart_needed_seq
-            && status.phase == "running"
-            && prev.as_ref().is_some_and(|old| {
-                old.phase != "running"
-                    || old
-                        .uptime
-                        .zip(status.uptime)
-                        .is_some_and(|(before, after)| after < before)
-                    || status.crashes > old.crashes
-            });
         if restarted && !self.restart_needed.is_empty() {
             self.restart_needed.clear();
             changed = true;
@@ -307,7 +328,10 @@ impl Servers {
             }
             self.log_next = next;
         }
-        let read_pvp = status.phase == "running" && self.pvp.is_none();
+        let read_pvp = running && self.pvp.is_none() && self.sync.pvp_poll.is_none();
+        if read_pvp {
+            self.sync.pvp_poll = Some(seq);
+        }
         if self.statuses.get(&dir) != Some(&status) {
             self.statuses.insert(dir, status);
             changed = true;
@@ -338,6 +362,59 @@ mod tests {
             uptime: Some(uptime),
             ..Status::default()
         }
+    }
+
+    #[test]
+    fn a_details_read_is_overtaken_by_a_newer_one_of_its_server_whichever_is_open() {
+        let (a, b) = (PathBuf::from("a"), PathBuf::from("b"));
+        let mut servers = Servers::new();
+        servers.open = Some(a.clone());
+        let (_, before_restart) = servers.begin_details_load().unwrap();
+        let (_, after_restart) = servers.begin_details_load().unwrap();
+        servers.open = Some(b.clone());
+        servers.reset_settings_state();
+        let (_, of_b) = servers.begin_details_load().unwrap();
+        assert!(servers.details_overtaken(&a, before_restart));
+        assert!(!servers.details_overtaken(&a, after_restart));
+        assert!(!servers.details_overtaken(&b, of_b));
+    }
+
+    #[test]
+    fn late_pvp_and_status_replies_do_not_change_another_servers_rule() {
+        let previous = PathBuf::from("previous");
+        let current = PathBuf::from("current");
+        let mut s = Servers::new();
+        s.open = Some(current.clone());
+
+        assert!(!s.on_pvp(&previous, 1, Some(true)));
+        assert!(s.pvp.is_none());
+        assert!(s.on_polled(current.clone(), 1, running_status(10), None).1);
+        assert!(!s.on_pvp(&previous, 1, Some(true)));
+        assert!(s.on_pvp(&current, 1, Some(false)));
+
+        assert!(!s.on_polled(previous.clone(), 2, running_status(20), None).1);
+        assert!(!s.on_pvp(&previous, 1, None));
+        assert!(!s.on_pvp(&previous, 1, Some(true)));
+        assert_eq!(s.pvp, Some(false));
+    }
+
+    #[test]
+    fn pvp_reads_wait_for_a_reply_and_cannot_overwrite_a_toggle() {
+        let dir = PathBuf::from("server");
+        let mut s = Servers::new();
+        s.open = Some(dir.clone());
+
+        assert!(s.on_polled(dir.clone(), 1, running_status(10), None).1);
+        assert!(!s.on_polled(dir.clone(), 2, running_status(11), None).1);
+        assert!(s.on_pvp(&dir, 1, None));
+        assert!(s.on_polled(dir.clone(), 3, running_status(12), None).1);
+        assert!(!s.on_pvp(&dir, 1, Some(false)));
+        assert!(s.on_pvp(&dir, 3, Some(true)));
+
+        assert!(s.on_polled(dir.clone(), 4, running_status(1), None).1);
+        s.set_pvp(Some(false));
+        assert!(!s.on_pvp(&dir, 4, Some(true)));
+        assert_eq!(s.pvp, Some(false));
     }
 
     #[test]

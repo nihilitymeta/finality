@@ -176,11 +176,12 @@ fn with_empty_level<R>(f: impl FnOnce(&ParticleLevel) -> R) -> R {
     .unwrap();
     let collision = BlockCollisionRegistry::new(std::sync::Arc::new(cached)).unwrap();
     let facts = BlockFacts {
-        states: vec![],
+        states: Default::default(),
         air: BlockStateId(0),
         woods: HashMap::new(),
         sign_texts: HashMap::new(),
         experience: Default::default(),
+        contacts: Default::default(),
     };
     let world = World::new(BlockStateId(0), 0);
     f(&ParticleLevel {

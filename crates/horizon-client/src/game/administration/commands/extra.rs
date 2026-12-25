@@ -19,19 +19,32 @@ use horizon_protocol::packets::{
     play::{self, Clientbound as C, DialogHolder},
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::Write,
     time::{Duration, Instant},
 };
 
 /// A `/fetchprofile` lookup in flight: what it resolves, the message ids it
 /// answers with (`commands.fetchprofile.<kind>.success|failure`), the
-/// argument they show, and the source to answer.
+/// argument they show, and who asked.
 pub(in crate::game) struct ProfileFetch {
     key: NameOrId,
     kind: &'static str,
     argument: Text,
+    asker: Asker,
+}
+
+/// Who asked for something a later tick answers, when no command runs that would carry the lines.
+struct Asker {
     source: Option<super::execute::Source>,
+    /// The player who typed it, if one did: here or, when a region gave the command to this game, there.
+    conn: Option<u32>,
+    /// It was typed on the dedicated server's console: the lines go to its
+    /// log, not to a player's chat.
+    console: bool,
+    /// It came over RCON (`RconConsoleSource`): its buffer is cleared per
+    /// command, so later lines are lost, as vanilla loses them.
+    rcon: bool,
 }
 
 /// A running `/perf` recording (`ActiveMetricsRecorder`): it ends by
@@ -41,24 +54,16 @@ pub(in crate::game) struct ProfileFetch {
 pub(in crate::game) struct PerfRecording {
     started: Instant,
     ticks: u64,
-    source: super::execute::Source,
-    /// The recording was started from the dedicated server's console:
-    /// its lines go to the console log, wherever they are told at the
-    /// tick's end, not to a player's chat.
-    console: bool,
-    /// Started over RCON (`RconConsoleSource`): its buffer is cleared
-    /// per command, so the tick-end lines are lost, as vanilla loses
-    /// them — the recording and its report still happen.
-    rcon: bool,
+    /// Who its lines go to: `PerfCommand`'s captured consumers. The recording and its report happen
+    /// whoever hears of them.
+    asker: Asker,
     kill: bool,
 }
 
 /// A `/perf start` waiting for its tick (`willStartRecordingMetrics`):
-/// the source that asked, and whether it was the console or RCON.
+/// who asked for it.
 pub(in crate::game) struct PerfStart {
-    source: super::execute::Source,
-    console: bool,
-    rcon: bool,
+    asker: Asker,
 }
 
 /// `PerfCommand.saveResults`' two failures: allocating the report name
@@ -163,7 +168,7 @@ pub(in crate::game) struct CommandExtras {
     /// `debugCommandProfilerDelayStart`: the profiler starts with the next tick.
     pub profiler_delay: bool,
     /// `/fetchprofile name|id` lookups still running.
-    pub profile_fetches: Vec<ProfileFetch>,
+    pub profile_fetches: VecDeque<ProfileFetch>,
     /// The `/jfr start` recording: when it started and the tick count then.
     pub jfr: Option<(Instant, u64, String)>,
     /// `/perf start` (`MinecraftServer.willStartRecordingMetrics`): the
@@ -187,13 +192,17 @@ pub(in crate::game) struct CommandExtras {
     /// The `CommandResultCallback` results of the outermost source, when a
     /// harness records them.
     pub results: Option<Vec<(bool, i32)>>,
+    /// Puts the acting player's own `/msg` and `/teammsg` lines into `chat_capture` instead of sending them. Only
+    /// the command harness sets this, to record what vanilla's oracle records; a real player must get them as chat
+    /// packets, or they lose their chat type (a pack's decoration, "Only Show Secure Chat", the chat visibility).
+    pub record_own_chat: bool,
     /// How many of `adv.announced` a command's own `broadcastChanges` had
     /// made: the harness records those with the command, and leaves what
     /// `run_command`'s check after it earns for the next tick, as vanilla
     /// does for a command that calls no `broadcastChanges` (`/loot give`).
     pub broadcast_announced: usize,
     /// The running `/pregen` task.
-    pub pregen: Option<super::pregen::PregenTask>,
+    pub pregen: Option<super::pregen::PregenState>,
 }
 
 fn num(n: impl std::fmt::Display) -> Text {
@@ -301,18 +310,19 @@ impl Game<'_> {
             self.cmds.perf = Some(PerfRecording {
                 started: Instant::now(),
                 ticks: self.ticks,
-                source: start.source,
-                console: start.console,
-                rcon: start.rcon,
+                asker: start.asker,
                 kill: false,
             });
         }
         // `ActiveMetricsRecorder.endTick`: the recording ends here, at
         // the tick's end — its ten seconds (`PROFILING_MAX_DURATION_SECONDS`)
         // run out, or `/perf stop` set the kill switch (`end()`).
-        if self.cmds.perf.as_ref().is_some_and(|rec| {
-            rec.kill || rec.started.elapsed() >= Duration::from_secs(10)
-        }) {
+        if self
+            .cmds
+            .perf
+            .as_ref()
+            .is_some_and(|rec| rec.kill || rec.started.elapsed() >= Duration::from_secs(10))
+        {
             self.finish_perf_recording();
         }
         self.tick_profile_fetches();
@@ -799,10 +809,8 @@ impl Game<'_> {
         // reaches a guest. For a named target this is only a fallback: when
         // the selector already found a real player of that name, a fake
         // sharing the name is a different identity and is not kicked too.
-        let named_hit = selector
-            .as_ref()
-            .is_some_and(|s| s.player_name.is_some())
-            && !targets.is_empty();
+        let named_hit =
+            selector.as_ref().is_some_and(|s| s.player_name.is_some()) && !targets.is_empty();
         if let (Some(s), false) = (&selector, named_hit) {
             targets.extend(
                 self.lan
@@ -893,11 +901,11 @@ impl Game<'_> {
                 Some(Arg::Str(s)) => s.clone(),
                 _ => String::new(),
             };
-            self.cmds.profile_fetches.push(ProfileFetch {
+            self.cmds.profile_fetches.push_back(ProfileFetch {
                 key: NameOrId::Name(name.clone()),
                 kind: "name",
                 argument: Text::literal(name),
-                source: self.command_source,
+                asker: self.asker(self.command_source),
             });
             return Ok(1);
         }
@@ -908,11 +916,11 @@ impl Game<'_> {
             }
             .unwrap_or_default();
             // `Component.translationArg(id)`: the UUID's string form.
-            self.cmds.profile_fetches.push(ProfileFetch {
+            self.cmds.profile_fetches.push_back(ProfileFetch {
                 key: NameOrId::Id(id),
                 kind: "id",
                 argument: Text::literal(horizon_protocol::crypto::uuid_string(id)),
-                source: self.command_source,
+                asker: self.asker(self.command_source),
             });
             return Ok(1);
         }
@@ -1003,25 +1011,24 @@ impl Game<'_> {
             .any(|f| matches!(resolver.state_for_game(&f.key), Resolve::Pending))
     }
     fn tick_profile_fetches(&mut self) {
-        let fetches = std::mem::take(&mut self.cmds.profile_fetches);
-        for fetch in fetches {
+        // Check each lookup once per tick. Unfinished lookups go back into the same allocation.
+        for _ in 0..self.cmds.profile_fetches.len() {
+            let fetch = self.cmds.profile_fetches.pop_front().unwrap();
             let state = self.skin_profiles.borrow_mut().state_for_game(&fetch.key);
             match state {
-                Resolve::Pending => self.cmds.profile_fetches.push(fetch),
+                Resolve::Pending => self.cmds.profile_fetches.push_back(fetch),
                 Resolve::Done(result) => {
-                    let outer = std::mem::replace(&mut self.command_source, fetch.source);
-                    match result {
-                        Some(profile) => self.report_resolved_profile(
+                    self.answer_later(fetch.asker, |game| match result {
+                        Some(profile) => game.report_resolved_profile(
                             &format!("commands.fetchprofile.{}.success", fetch.kind),
                             fetch.argument,
                             encode_profile(&profile),
                         ),
-                        None => self.command_failure(Text::translate(
+                        None => game.command_failure(Text::translate(
                             &format!("commands.fetchprofile.{}.failure", fetch.kind),
                             &[fetch.argument],
                         )),
-                    }
-                    self.command_source = outer;
+                    });
                 }
             }
         }
@@ -1233,9 +1240,7 @@ impl Game<'_> {
                 }
             };
             self.cmds.perf_delay = Some(PerfStart {
-                source,
-                console: self.console_broadcast.is_some(),
-                rcon: self.rcon_source,
+                asker: self.asker(Some(source)),
             });
             self.feedback(Text::translate("commands.perf.started", &[]));
             return Ok(0);
@@ -1262,82 +1267,104 @@ impl Game<'_> {
         };
         let seconds = rec.started.elapsed().as_nanos() as f64 / 1.0e9;
         let ticks = self.ticks.saturating_sub(rec.ticks) as f64;
-        let outer_source = self.command_source.replace(rec.source);
-        let outer_capture = self.chat_capture.take();
-        self.chat_capture = Some(Vec::new());
-        // A console source accepts success whatever `send_command_feedback`
-        // says (`console_line_telling` marks it for the command's run);
-        // at the tick's end the mark has to be set again to gather its lines.
-        let outer_console = rec
-            .console
-            .then(|| self.console_broadcast.replace(true))
-            .flatten();
-        self.feedback(Text::translate(
-            "commands.perf.stopped",
-            &[
-                Text::literal(horizon_core::java_number::format_fixed(seconds, 2)),
-                num(ticks as i64),
-                Text::literal(horizon_core::java_number::format_fixed(
-                    ticks / seconds,
-                    2,
+        self.answer_later(rec.asker, |game| {
+            game.feedback(Text::translate(
+                "commands.perf.stopped",
+                &[
+                    Text::literal(horizon_core::java_number::format_fixed(seconds, 2)),
+                    num(ticks as i64),
+                    Text::literal(horizon_core::java_number::format_fixed(ticks / seconds, 2)),
+                ],
+            ));
+            match game.save_perf_report(seconds, ticks) {
+                Ok(name) => game.feedback(Text::translate(
+                    "commands.perf.reportSaved",
+                    &[Text::literal(name)],
                 )),
-            ],
-        ));
-        match self.save_perf_report(seconds, ticks) {
-            Ok(name) => self.feedback(Text::translate(
-                "commands.perf.reportSaved",
-                &[Text::literal(name)],
-            )),
-            Err(PerfReportError::NameAllocation) => {
-                self.command_failure(Text::translate("commands.perf.reportFailed", &[]))
+                Err(PerfReportError::NameAllocation) => {
+                    game.command_failure(Text::translate("commands.perf.reportFailed", &[]))
+                }
+                Err(PerfReportError::Write(e)) => {
+                    log::error!("Horizon: could not save the perf report: {e}");
+                }
             }
-            Err(PerfReportError::Write(e)) => {
-                log::error!("Horizon: could not save the perf report: {e}");
-            }
-        }
-        let lines = self.chat_capture.take().unwrap_or_default();
-        self.chat_capture = outer_capture;
-        self.command_source = outer_source;
-        if rec.console {
-            self.console_broadcast = outer_console;
-        }
-        self.deliver_perf_lines(&rec, lines);
+        });
     }
 
-    /// The tick-end finish lines on the starting source's channel: see
-    /// [`finish_perf_recording`](Self::finish_perf_recording).
-    fn deliver_perf_lines(&mut self, rec: &PerfRecording, lines: Vec<Text>) {
+    /// Takes over what `from`, a region's game about to be recycled, still owes an answer for: its profile
+    /// lookups and its performance recording.
+    pub(in crate::game) fn take_pending_answers(&mut self, from: &mut Game<'_>) {
+        (self.cmds.profile_fetches).append(&mut from.cmds.profile_fetches);
+        if self.cmds.perf.is_none() && self.cmds.perf_delay.is_none() {
+            self.cmds.perf = from.cmds.perf.take();
+            self.cmds.perf_delay = from.cmds.perf_delay.take();
+        } else {
+            // One recording a game: the other one ends here, and its asker hears of it.
+            from.finish_perf_recording();
+        }
+    }
+
+    /// Who runs the command in place, from `source`, for an answer in a later tick ([`Self::answer_later`]).
+    fn asker(&self, source: Option<super::execute::Source>) -> Asker {
+        let conn = match source.and_then(|s| s.entity) {
+            Some(Target::Guest(conn)) => Some(conn),
+            _ => {
+                (self.regions.remote_source.as_ref()).map_or(self.lan_acting, |remote| remote.conn)
+            }
+        };
+        Asker {
+            source,
+            conn,
+            console: self.console_broadcast.is_some(),
+            rcon: self.rcon_source,
+        }
+    }
+
+    /// Delivers what `say` tells at a tick's end to whoever asked for it: the lines are gathered under the asking
+    /// source, and go to the console's log, to the player's connection wherever on the server they are by now, or
+    /// to this game's own chat (an outer capture first).
+    fn answer_later(&mut self, asker: Asker, say: impl FnOnce(&mut Self)) {
         use horizon_protocol::packets::play::{Clientbound as C, SystemChat};
 
-        if rec.rcon {
-            // `RconConsoleSource` clears its buffer per command: the
-            // tick-end lines were told to it after its command ended,
-            // and are lost — the finish and its report still happened.
+        let outer_source = std::mem::replace(&mut self.command_source, asker.source);
+        let outer_capture = self.chat_capture.replace(Vec::new());
+        // A console source accepts success whatever `send_command_feedback`
+        // says (`console_line_telling` marks it for the command's run);
+        // now the mark has to be set again to gather its lines.
+        let outer_console = self.console_broadcast;
+        if asker.console {
+            self.console_broadcast = Some(true);
+        }
+        say(self);
+        let lines = std::mem::replace(&mut self.chat_capture, outer_capture).unwrap_or_default();
+        self.command_source = outer_source;
+        self.console_broadcast = outer_console;
+        if asker.rcon {
             return;
         }
-        if rec.console {
+        if asker.console {
             // `console_run_line` logs a console command's captured lines
-            // the same way; at the tick's end no command owns the capture.
+            // the same way; now no command owns the capture.
             for line in &lines {
-                crate::game::dedicated::log(
-                    "INFO",
-                    &format!("System chat: {}", line.plain()),
-                );
+                crate::game::dedicated::log("INFO", &format!("System chat: {}", line.plain()));
             }
             return;
         }
-        if let Some(Target::Guest(conn)) = rec.source.entity
-            && self.lan_acting != Some(conn)
+        if let Some(conn) = asker.conn.filter(|&conn| self.lan_acting != Some(conn))
             && let Some(host) = &self.lan
         {
+            // A region may hold them.
+            let away = (host.hub.lan.shared)
+                .roster_far(|c| host.hub.guest(c).is_some(), |e| e.conn == conn);
             for line in &lines {
-                host.hub.send_to(
-                    conn,
-                    &C::SystemChat(SystemChat {
-                        content: horizon_client::lan::data::component_nbt(&line.component()),
-                        overlay: false,
-                    }),
-                );
+                let packet = C::SystemChat(SystemChat {
+                    content: horizon_client::lan::data::component_nbt(&line.component()),
+                    overlay: false,
+                });
+                match &away {
+                    Some(player) => player.sender.send(packet.encode()),
+                    None => host.hub.send_to(conn, &packet),
+                }
             }
             return;
         }
@@ -1366,11 +1393,7 @@ impl Game<'_> {
             .join("debug")
             .join("profiling");
         std::fs::create_dir_all(&dir).map_err(|_| PerfReportError::NameAllocation)?;
-        let base = format!(
-            "{}-{}-{VERSION_ID}",
-            filename_date_time(),
-            self.level.name
-        );
+        let base = format!("{}-{}-{VERSION_ID}", filename_date_time(), self.level.name);
         let name = crate::title::world_folder::available_file_name(&base, ".zip", |f| {
             dir.join(f).exists()
         })
@@ -1390,17 +1413,21 @@ impl Game<'_> {
             let options = zip::write::SimpleFileOptions::default();
             zip.start_file("system.txt", options)
                 .map_err(|e| e.to_string())?;
-            zip.write_all(system.as_bytes()).map_err(|e| e.to_string())?;
+            zip.write_all(system.as_bytes())
+                .map_err(|e| e.to_string())?;
             zip.start_file("metrics.json", options)
                 .map_err(|e| e.to_string())?;
-            zip.write_all(timing.as_bytes()).map_err(|e| e.to_string())?;
+            zip.write_all(timing.as_bytes())
+                .map_err(|e| e.to_string())?;
             Ok(())
         };
         let mut zip = zip::ZipWriter::new(
-            std::fs::File::create(dir.join(&name)).map_err(|e| PerfReportError::Write(e.to_string()))?,
+            std::fs::File::create(dir.join(&name))
+                .map_err(|e| PerfReportError::Write(e.to_string()))?,
         );
         write(&mut zip).map_err(PerfReportError::Write)?;
-        zip.finish().map_err(|e| PerfReportError::Write(e.to_string()))?;
+        zip.finish()
+            .map_err(|e| PerfReportError::Write(e.to_string()))?;
         Ok(name)
     }
 

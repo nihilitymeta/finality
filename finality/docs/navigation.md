@@ -6,7 +6,7 @@ The engine still uses its existing A* search when a script submits a movement co
 
 ## Reproduce the tests with rootless Podman
 
-From the repository root, use a private cache outside the checkout. For the last two tests put a **copy** of the prepared Horizon 26.3 resource directory at `$cache/prepared` (the directory containing `block-behaviours.json`). No launcher profile or account files are needed.
+From the repository root, use a private cache outside the checkout. For the last two tests put a **copy** of the prepared Horizon 26.4.1 resource directory at `$cache/prepared` (the directory containing `block-behaviours.json`). No launcher profile or account files are needed.
 
 ```bash
 cache="$HOME/.cache/finality-nav"

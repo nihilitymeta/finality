@@ -483,6 +483,9 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let landed = self.state(pos);
         if self.block_of(landed) == new_block {
             self.level.ensure_block_entity(pos, landed);
+            if self.companion == Some(pos) {
+                self.level.ensure_companion_block_entity(pos, landed);
+            }
         }
         Some(old)
     }
@@ -554,12 +557,14 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         }
         destroyed
     }
-    /// `Block.spawnDestroyParticles`: fire spawns none, straw beds their own.
+    /// `Block.spawnDestroyParticles`: straw beds their own (2014), others the
+    /// generic break particles (2001). 26.4 dropped `BaseFireBlock`'s empty
+    /// override, so fire and soul fire take the generic ones too.
     pub(crate) fn destroy_particles(&mut self, pos: BlockPos, state: BlockStateId) {
         let data = self.b.data(state);
         if data.is(Class::StrawBed) {
             self.level_event(2014, pos, state.0 as i32);
-        } else if !(data.is(Class::BaseFire) || data.is(Class::Fire) || data.is(Class::SoulFire)) {
+        } else {
             self.level_event(2001, pos, state.0 as i32);
         }
     }
