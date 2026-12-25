@@ -75,6 +75,9 @@ pub fn require_capability(tag: &str) -> Result<(), String> {
             });
         return Err(startup_failure(&reason));
     }
+    if let Some(why) = crate::finality_build::mismatch(&output.stdout, &crate::backend::game_version(tag)) {
+        return Err(why);
+    }
     if supports_restriction(&output.stdout) {
         Ok(())
     } else {

@@ -4,7 +4,7 @@ use std::io::Read;
 use std::path::PathBuf;
 
 /// The repository whose releases hold Finality builds.
-pub const REPO: &str = "whos-carmen/finality";
+pub const REPO: &str = "nihilitymeta/finality";
 
 /// The release file this platform imports.
 #[cfg(windows)]
@@ -91,9 +91,111 @@ pub fn download_latest() -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// The Minecraft version the game program `bytes` plays, as it says itself (`--launch-api`); None when it does not
+/// start or answer. Only for a program the player trusts: this runs it.
+pub fn minecraft_of(bytes: &[u8]) -> Option<String> {
+    let dir = tempfile::tempdir().ok()?;
+    let program = dir.path().join(crate::backend::CLIENT);
+    std::fs::write(&program, bytes).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).ok()?;
+    }
+    let output = std::process::Command::new(&program)
+        .arg("--launch-api")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    minecraft_in(&output.stdout)
+}
+
+/// The Minecraft version a `--launch-api` reply names.
+pub fn minecraft_in(reply: &[u8]) -> Option<String> {
+    let reply: serde_json::Value = serde_json::from_slice(reply).ok()?;
+    reply["minecraft"].as_str().map(str::to_owned)
+}
+
+/// Those of `installed` whose game files (`game_version`) are for the Minecraft version `program` plays: the game
+/// refuses to start on another version's. All of them when the program does not say.
+pub fn fitting(
+    installed: Vec<String>,
+    program: Option<&str>,
+    game_version: impl Fn(&str) -> String,
+) -> Vec<String> {
+    let Some(program) = program else {
+        return installed;
+    };
+    installed
+        .into_iter()
+        .filter(|tag| game_version(tag) == program)
+        .collect()
+}
+
+/// What to tell a player whose build has no installed version with game files for its Minecraft version.
+pub fn no_base_for(file: &str, minecraft: &str) -> String {
+    format!(
+        "{file} plays Minecraft {minecraft}, and no installed version has its game files. Install a Horizon release \
+         or Nightly for Minecraft {minecraft} on the Versions page, or get a newer Finality build."
+    )
+}
+
+/// Why imported build `tag` can't start, if its program (`reply`: its `--launch-api` answer) plays another Minecraft
+/// version than the game files it was imported on.
+pub fn mismatch(reply: &[u8], game_files: &str) -> Option<String> {
+    let minecraft = minecraft_in(reply)?;
+    (minecraft != game_files).then(|| {
+        format!(
+            "This build plays Minecraft {minecraft}, but it was imported on game files of Minecraft {game_files}. \
+             Remove it on the Versions page and import it again on a version for Minecraft {minecraft}, or get a \
+             newer Finality build."
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_build_is_only_imported_on_its_own_minecraft_version() {
+        let installed = || vec!["v26.3".to_owned(), "nightly".to_owned()];
+        let version = |tag: &str| if tag == "nightly" { "26.4.1" } else { "26.3" }.to_owned();
+        assert_eq!(fitting(installed(), Some("26.4.1"), version), ["nightly"]);
+        assert_eq!(fitting(installed(), Some("26.3"), version), ["v26.3"]);
+        assert!(fitting(installed(), Some("26.5"), version).is_empty());
+        // A program too old to say keeps the choice it always had.
+        assert_eq!(fitting(installed(), None, version), installed());
+    }
+
+    #[test]
+    fn a_build_on_other_game_files_says_so() {
+        let reply = br#"{"launch_api":"0.1.1","minecraft":"26.3"}"#;
+        assert_eq!(mismatch(reply, "26.3"), None);
+        let why = mismatch(reply, "26.4.1").unwrap();
+        assert!(why.contains("26.3") && why.contains("26.4.1"), "{why}");
+        assert_eq!(mismatch(b"not json", "26.4.1"), None);
+        assert_eq!(mismatch(b"{}", "26.4.1"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_is_asked_for_its_minecraft_version() {
+        let program = b"#!/bin/sh\n[ \"$1\" = --launch-api ] && echo '{\"minecraft\":\"26.4.1\"}'\n";
+        assert_eq!(minecraft_of(program).as_deref(), Some("26.4.1"));
+        assert_eq!(minecraft_of(b"#!/bin/sh\nexit 1\n"), None);
+        assert_eq!(minecraft_of(b"no program"), None);
+    }
+
+    /// The API follows a moved repository, but names its new address in every download.
+    #[test]
+    fn releases_of_the_repository_as_it_is_called_now_are_taken() {
+        let url = "https://github.com/nihilitymeta/finality/releases/download/finality-2026-12-21-2/a.zip";
+        let json = serde_json::json!([{ "tag_name": "finality-2026-12-21-2", "published_at": "2026-12-22T00:31:34Z",
+            "assets": [{ "name": "a.zip", "browser_download_url": url }] }]);
+        let (_, found) = newest_release_with(json.to_string().as_bytes(), "a.zip").unwrap();
+        assert_eq!(found, url);
+    }
 
     #[test]
     fn the_newest_release_with_this_platforms_file_is_chosen() {

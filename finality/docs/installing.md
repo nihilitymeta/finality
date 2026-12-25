@@ -4,6 +4,9 @@ Finality's launcher and game are unsigned builds from this repository's GitHub r
 (`finality-windows.yml`, `finality-linux.yml`). The launcher still downloads **upstream Horizon's signed Nightly**
 as a *base*; the Finality game is imported over that base. Nothing here changes what upstream's server serves.
 
+Both must be for the same Minecraft version: a game does not start on another version's files. The launcher asks the
+build which version it plays, imports it on an installed base for that version, and says so if there is none.
+
 ## Windows 11 x64
 
 1. Download `horizon-launcher-setup.exe` (or `horizon-launcher-windows-x64.zip`) and `horizon-finality-windows-x64.zip`
