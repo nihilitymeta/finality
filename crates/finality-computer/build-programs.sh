@@ -17,6 +17,7 @@ fetch() { # name url sha256
     [ -d "$1" ] && return
     curl -fsSL "$2/$1.tar.gz" -o download.tar.gz
     echo "$3  download.tar.gz" | sha256sum -c - >/dev/null
+    rm -rf "$1.part"
     mkdir "$1.part" && tar xzf download.tar.gz -C "$1.part" && mv "$1.part"/* "$1" && rmdir "$1.part" && rm download.tar.gz
 }
 fetch wasi-sdk-35.0-x86_64-linux https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-35 \
@@ -38,19 +39,24 @@ finish() {
         -o "$WORK/out/$1.wasm"
     ls -l "$WORK/out/$1.wasm"
 }
+# Sources get their own name once they are complete, so that running this again after a failure starts over.
 source_at() { # directory url ref commit
     if [ ! -d "$1" ]; then
-        git init -q "$1"
-        git -C "$1" fetch -q --depth 1 "$2" "$3"
-        git -C "$1" checkout -q FETCH_HEAD
+        rm -rf "$1.part"
+        git init -q "$1.part"
+        git -C "$1.part" fetch -q --depth 1 "$2" "$3"
+        git -C "$1.part" checkout -q FETCH_HEAD
+        mv "$1.part" "$1"
     fi
     [ "$(git -C "$1" rev-parse HEAD)" = "$4" ] || { echo "$WORK/$1 is not at $4: remove it and run this again" >&2; exit 1; }
 }
 
 if [ ! -d dash ]; then
-    git clone -q https://git.kernel.org/pub/scm/utils/dash/dash.git
+    rm -rf dash.part
+    git clone -q https://git.kernel.org/pub/scm/utils/dash/dash.git dash.part
     # The native build generates the parser tables and init.c, which are portable.
-    (cd dash && git checkout -q "$DASH_COMMIT" && ./autogen.sh && ./configure && make) >/dev/null 2>&1
+    (cd dash.part && git checkout -q "$DASH_COMMIT" && ./autogen.sh && ./configure && make) >/dev/null 2>&1
+    mv dash.part dash
 fi
 sed -E '/HAVE_(FACCESSAT|F_DUPFD|GETPWNAM|GETRLIMIT|KILLPG|MEMFD_CREATE|SIGSETMASK|SYSCONF|TEE|ALIAS_ATTRIBUTE|WAIT3)/d; /USE_(TEE|MEMFD_CREATE)/d' dash/config.h > config.h
 printf '#define JOBS 0\n#define HAVE_WAIT3 1\n#define HAVE_FACCESSAT 1\n#define HAVE_KILLPG 1\n#define HAVE_F_DUPFD_CLOEXEC 1\n#define USE_TEE 0\n#define USE_MEMFD_CREATE 0\n' >> config.h

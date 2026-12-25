@@ -103,9 +103,10 @@ The data stays in `<world>/finality-volumes`, but no block or item refers to it 
 A server command for permission level 4 (single player: with commands allowed).
 
 - `/recover` or `/recover list [page]` lists the disks that seem lost, latest saved first, with the names
-  at their top. Disks in use and empty ones are left out.
+  at their top. Disks in use are left out, and empty ones only counted.
 - `/recover delete <id>` says what is on a lost disk, and `/recover delete <id> confirm` deletes it for good. If an
-  item with that disk still exists, a computer placed from it has no disk.
+  item with that disk still exists, a computer placed from it starts with an empty one.
+- `/recover delete empty` counts the empty disks that no computer uses, and `/recover delete empty confirm` deletes them.
 - `/recover <id>` gives you a computer with that disk; the start of the ID is enough. Use
   `/execute as <player> run recover <id>` to give it to someone else.
 
@@ -114,8 +115,9 @@ Otherwise you get a copy and the original stays as it is and listed: nobody can 
 burned or lies in a chest, and a place whose chunk is not loaded cannot be checked. A disk in use is refused.
 Deleting also refuses a disk whose place is not loaded: go there first.
 
-Nothing is deleted on its own, and copies count towards the 4096 disks of a world. Empty lost disks are not listed
-but count too.
+No disk that holds something is deleted on its own, and copies count towards the 4096 disks of a world. A computer that is
+broken with nothing on its disk, and not locked, leaves none: its item is like a new one. Empty disks whose computer
+vanished some other way count until `/recover delete empty`.
 
 ### Backups and files on the server
 
@@ -208,6 +210,9 @@ Every use of a disk names the placement it is for, so a computer that has lost i
 write to it. Dimensions are known by name and have a number in the ledger that is never given to another.
 
 ## Limits
+
+A screen that makes the terminal fail (some wide characters at its edge do) is emptied. After three times the computer shows
+`?` for all that is not plain ASCII until it is turned on again: each failure is a panic in the server's log.
 
 | What | Limit |
 | --- | --- |

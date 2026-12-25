@@ -306,6 +306,34 @@ impl World {
         here.map(|(id, m)| (*id, m.owner))
     }
 
+    /// Give a new computer the disk its item carries, or an empty one if it carries none or that was deleted.
+    fn bind(&self, placer: Option<u128>, at: OwnerKey, carried: Option<(VolumeId, TransferTicket)>) -> Result<VolumeId, String> {
+        use finality_vfs::volume::Error;
+        let mut taken = self.store.take_place_by(placer, at, carried);
+        if let (Err(Error::Conflict), Some((id, _))) = (&taken, carried)
+            && self.store.owners().is_ok_and(|disks| disks.iter().all(|(known, _)| *known != id))
+        {
+            taken = self.store.take_place_by(placer, at, None);
+        }
+        let taken = taken.map_err(|e| match e {
+            Error::Conflict => "its disk is in use elsewhere".to_owned(),
+            Error::Full => "this world has no room for another disk: /recover delete empty".to_owned(),
+            e => e.to_string(),
+        });
+        taken.map(|(id, ..)| id)
+    }
+
+    /// Delete the disk of the computer that stood at `at` if nothing was ever kept on it, so that it does not take one
+    /// of the world's places for disks for good. Its item is then like a new one.
+    fn drop_empty(&self, at: OwnerKey) -> bool {
+        let Ok(Some((id, _))) = self.store.owner_at(at) else {
+            return false;
+        };
+        let empty = self.store.glance(id).is_ok_and(|(_, holds)| !holds);
+        let locked = self.store.access(id).is_ok_and(|access| access.locked);
+        empty && !locked && self.store.delete(id, Some(at)).is_ok()
+    }
+
     /// Bring the screens up to date.
     fn receive(&mut self) {
         let Some(shells) = &mut self.shells else {
@@ -403,7 +431,10 @@ impl World {
         {
             shells.resize(m.number, rows, cols);
         }
-        session.inputs = INPUTS_PER_TICK;
+        // Opening it again gives no new allowance.
+        let before = self.sessions.get(uuid);
+        session.inputs = before.map_or(INPUTS_PER_TICK, |before| before.inputs);
+        session.lock_from = before.map_or(0, |before| before.lock_from);
         let (block, window) = (session.block.clone(), session.window.clone());
         let before = self.sessions.insert(uuid.into(), session);
         self.closing.retain(|(u, b)| u != uuid || *b != block);
@@ -707,6 +738,9 @@ fn release(dimension: &str, pos: [i32; 3], item: ItemKey) -> Option<ItemStack> {
         if let Some((id, _)) = world.at(at) {
             world.power_off(id);
         }
+        if world.drop_empty(at) {
+            return Some(stack);
+        }
         world.store.detach_at(at)
     };
     match detached {
@@ -794,20 +828,14 @@ impl ItemPart for Computer {
             if let Some((orphan, _)) = orphan {
                 log::warn!("[computer] orphaned volume {orphan}: its block vanished");
             }
-            let taken = world.store.take_place_by(placer, at, carried?);
-            let (id, ..) = taken.map_err(|e| match e {
-                finality_vfs::volume::Error::Conflict => {
-                    "its disk is in use elsewhere, or was deleted".to_owned()
-                }
-                e => e.to_string(),
-            })?;
-            Ok::<_, String>(id)
+            world.bind(placer, at, carried?)
         })();
         let Err(e) = placed else { return };
         log::warn!("[computer] {:?} stays without a disk: {e}", event.pos);
-        // The item is used up, but not its disk: hand it back. Copies do no harm.
+        // The item is used up, but not its disk: hand it back, for the block, which would drop another one.
         if matches!(carried, Ok(Some(_)))
             && let Some(level) = host.level(host.dimension())
+            && level.remove_block(host, event.pos, false)
         {
             let mut stack = ItemStack::of(self.0.item);
             if let Some(components) = event.stack.components() {
@@ -980,6 +1008,61 @@ mod tests {
         assert!(world.power_on(id, owner).is_ok(), "still on");
         world.power_off(id);
         assert!(world.power_on(id, owner).is_err());
+    }
+
+    /// Placing and breaking computers must not use up the world's disks.
+    #[test]
+    fn an_empty_computer_leaves_no_disk_behind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let world = new_world(tmp.path());
+        let at = overworld(HERE);
+        let disks = || world.store.owners().unwrap().len();
+        world.bind(Some(1), at, None).unwrap();
+        assert!(world.drop_empty(at) && disks() == 0);
+        assert!(!world.drop_empty(at), "nothing is there");
+
+        // One that holds something goes into the item, and so does one its placer locked.
+        let id = world.bind(Some(1), at, None).unwrap();
+        let (_, owner) = world.store.owner_at(at).unwrap().unwrap();
+        world.store.set_locked(id, owner, true).unwrap();
+        assert!(!world.drop_empty(at));
+        world.store.set_locked(id, owner, false).unwrap();
+        let mut disk = finality_vfs::Filesystem::new();
+        disk.write("/note", b"hi").unwrap();
+        world.store.save_owned(id, owner, &finality_vfs::Filesystem::new(), &disk).unwrap();
+        assert!(!world.drop_empty(at));
+
+        // An item whose disk was deleted gives a new computer, one whose disk is elsewhere none.
+        let (_, ticket) = world.store.detach_at(at).unwrap().unwrap();
+        assert_eq!(world.bind(None, at, Some((id, ticket))), Ok(id));
+        let there = overworld([9, 9, 9]);
+        assert!(world.bind(None, there, Some((id, ticket))).unwrap_err().contains("in use elsewhere"));
+        world.store.delete(id, Some(at)).unwrap();
+        let new = world.bind(None, there, Some((id, ticket))).unwrap();
+        assert!(new != id && disks() == 1);
+    }
+
+    #[test]
+    fn opening_it_again_gives_no_new_allowance() {
+        if !finality_computer::available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let mut world = new_world(tmp.path());
+        let at = overworld(HERE);
+        let ann = session("00000000000000000000000000000000".parse().unwrap(), "Ann").player;
+        let id = world.bind(Some(ann), at, None).unwrap();
+        let (_, owner) = world.store.owner_at(at).unwrap().unwrap();
+        let mut changes = 0;
+        for n in 0..50 {
+            world.enter("ann", session(id, "Ann"), owner).unwrap();
+            world.sessions.get_mut("ann").unwrap().inputs -= 1;
+            changes += i32::from(world.set_locked("ann", "test", n % 2 == 0));
+        }
+        assert!(changes <= 26, "{changes} of 50 in one tick");
+        let session = &world.sessions["ann"];
+        assert_eq!((session.inputs, session.lock_from), (INPUTS_PER_TICK - 50, LOCK_TICKS));
+        world.power_off(id);
     }
 
     #[test]
