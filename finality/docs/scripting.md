@@ -35,6 +35,7 @@ It stays **headless** (no `egui`, `wgpu`, or `winit` dependency). For the UI/dev
 | `src/state.rs` | `EntityAiState` (`Wire`) and `AI_STATE_ATTACHMENT` (`finality_lua:state`) with native nested NBT <-> JSON <-> Luau conversion |
 | `src/scripts.rs` | Script discovery/loading from mod folders and `.hmod` archives |
 | `src/scheduler.rs` | Persistent `game_time`, `horizon.after(ticks, fn)`, end-of-tick `PendingAction` queue |
+| `src/computer.rs`, `src/computer/recovery.rs` | `horizon.computer`: computer blocks, their disks as world volumes, and `/recover` |
 | `src/commands.rs` | `CommandSpec` parser/matcher bridging mod command syntax to `mod_api::Command` |
 | `tests/smoke.rs` | Unit/smoke tests (`cargo test -p finality-lua`) |
 
@@ -201,3 +202,7 @@ Example: [`finality/examples/custom_ui/`](../examples/custom_ui/README.md).
 - **`entity_interact` argument order:** listeners receive `(dimension, mob, player, held)`.
 - **`horizon.ticks()`:** alias for `horizon.game_time()` backed by persistent world game time. It is already up to date in goals, `on_tick` and `player_tick`, so it goes up by one between ticks.
 - **Player tables** (`mob.nearest_player`, `horizon.players()`, events, commands) have `position` (a vector) and the same position as `x`, `y` and `z`.
+
+## Computers
+
+`horizon.computer(block, options)` turns a mod's block into a working computer: see [`computers.md`](computers.md).

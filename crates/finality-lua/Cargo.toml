@@ -8,6 +8,9 @@ publish = false
 description = "Sandboxed Luau scripting runtime for Finality (mod-bundled scripts, mob AI goals, events, commands, native NBT state)"
 
 [dependencies]
+cap-std = "3.4.6"
+finality-computer = { path = "../finality-computer" }
+finality-vfs = { path = "../finality-vfs" }
 finality-nav = { path = "../finality-nav" }
 uuid = { version = "1", features = ["v4"] }
 horizon-core = { path = "../horizon-core" }

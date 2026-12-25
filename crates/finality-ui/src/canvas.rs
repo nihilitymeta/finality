@@ -140,7 +140,7 @@ pub enum DrawOp {
 
 #[derive(Default)]
 pub struct CanvasState {
-    draw: Vec<DrawOp>,
+    draw: Option<Vec<DrawOp>>,
     reported_size: Option<Vec2>,
     pointer: Option<Pos2>,
     held: [bool; 3],
@@ -157,7 +157,11 @@ impl CanvasState {
             );
             draw.truncate(MAX_DRAW_OPS);
         }
-        self.draw = draw;
+        self.draw = Some(draw);
+    }
+
+    fn drawing<'a>(&'a self, spec: &'a CanvasSpec) -> &'a [DrawOp] {
+        self.draw.as_deref().unwrap_or(&spec.draw)
     }
 
     /// Reports the size again, for an owner that just (re)attached.
@@ -339,6 +343,7 @@ pub fn show(
                     },
                 );
             });
+            let held = ui.input(|i| i.modifiers);
             for event in &events {
                 match event {
                     Event::Text(text) => emit("text", json!({ "text": text })),
@@ -347,16 +352,15 @@ pub fn show(
                         emit("key", key_event(*key, *pressed, *repeat, *modifiers));
                     }
                     // The window layer turns Ctrl+C and Ctrl+X into these.
-                    Event::Copy => emit("key", key_event(Key::C, true, false, Modifiers::CTRL)),
-                    Event::Cut => emit("key", key_event(Key::X, true, false, Modifiers::CTRL)),
+                    Event::Copy => emit("key", key_event(Key::C, true, false, held | Modifiers::CTRL)),
+                    Event::Cut => emit("key", key_event(Key::X, true, false, held | Modifiers::CTRL)),
                     _ => {}
                 }
             }
         }
     }
 
-    let draw = if state.draw.is_empty() { &spec.draw } else { &state.draw };
-    paint(ui, rect, draw, assets);
+    paint(ui, rect, state.drawing(spec), assets);
     moved
 }
 
@@ -441,5 +445,28 @@ fn paint(ui: &Ui, rect: Rect, draw: &[DrawOp], assets: &mut UiAssets) {
             DrawOp::Clip { x, y, w, h } => painter = base.with_clip_rect(area(*x, *y, *w, *h)),
             DrawOp::Unclip => painter = base.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_replacement_clears_initial_canvas_drawing() {
+        let spec: CanvasSpec = serde_json::from_value(json!({
+            "id": "screen",
+            "draw": [{ "op": "circle", "x": 1, "y": 2, "r": 3 }]
+        })).unwrap();
+        let mut state = CanvasState::default();
+        assert_eq!(state.drawing(&spec).len(), 1);
+
+        state.set_draw("computer", vec![]);
+        assert!(state.drawing(&spec).is_empty());
+
+        state.set_draw("computer", spec.draw.clone());
+        assert_eq!(state.drawing(&spec).len(), 1);
+        state.set_draw("computer", vec![]);
+        assert!(state.drawing(&spec).is_empty());
     }
 }

@@ -93,6 +93,21 @@ impl PartialEq for FluidResource {
 }
 impl Eq for FluidResource {}
 
+/// Hashes the fluid identity and nonempty component patch, ignoring amount. An absent patch
+/// and an empty patch hash identically, just as they compare equal. Identities are process-local;
+/// do not persist hash values.
+impl std::hash::Hash for FluidResource {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.fluid.hash(state);
+        self.0
+            .components
+            .as_deref()
+            .filter(|c| !c.as_nbt().is_empty())
+            .map(|c| c.as_nbt())
+            .hash(state);
+    }
+}
+
 impl fmt::Debug for FluidResource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("FluidResource").field(&self.0.fluid).finish()
@@ -426,5 +441,41 @@ impl ResourceHandler<FluidResource> for GameBucket {
             }
             _ => 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod resource_hash_tests {
+    use super::*;
+    use std::collections::{HashMap, hash_map::DefaultHasher};
+    use std::hash::{Hash, Hasher};
+
+    fn hash(value: &FluidResource) -> u64 {
+        let mut h = DefaultHasher::new();
+        value.hash(&mut h);
+        h.finish()
+    }
+
+    #[test]
+    fn fluid_resource_is_a_component_aware_amount_independent_map_key() {
+        let mut stack = FluidStack::new(crate::FluidKey(1), 1000);
+        let plain = FluidResource::of(&stack);
+        stack.amount = 5;
+        stack.components = Some(Box::new(Components::default()));
+        let empty = FluidResource::of(&stack);
+        assert_eq!(plain, empty);
+        assert_eq!(hash(&plain), hash(&empty));
+        let mut map = HashMap::new();
+        map.insert(plain.clone(), 42);
+        assert_eq!(map.get(&empty), Some(&42));
+
+        let mut patch = crate::Compound::default();
+        patch.insert("minecraft:test".into(), crate::Tag::Int(7));
+        stack.components = Some(Box::new(Components::from(patch)));
+        let decorated = FluidResource::of(&stack);
+        assert_ne!(plain, decorated);
+        assert_eq!(map.get(&decorated), None);
+        stack.fluid = FluidIdentity::Unresolved(crate::UnresolvedFluid(1));
+        assert_ne!(decorated, FluidResource::of(&stack));
     }
 }

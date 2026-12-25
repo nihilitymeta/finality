@@ -375,7 +375,22 @@ export type PanelApi = {
     on_action: (panel_id: string, cb: (action: PanelAction) -> ()) -> (),
 }
 
+-- A computer's screen in character cells, counted from 0.
+export type ComputerScreen = {
+    rows: { { { at: number, width: number, text: string, color: string?, background: string? } } },
+    cursor: { row: number, column: number }?,
+}
+export type ComputerOptions = {
+    window: UiWindow, -- its canvas needs `keyboard = true`; keys go to the computer, not to scripts
+    cell: { number }, -- width and height of a character
+    inset: { number }, -- space around the characters: left, top, right, bottom
+}
+
 export type HorizonApi = {
+    -- Makes a block of this mod a computer. Call it while the game starts. Events, filtered by the
+    -- block: computer_use(player, screen, block), computer_screen(player, screen, block) and
+    -- computer_close(player, nil, block). See finality/docs/computers.md.
+    computer: (block: string, options: ComputerOptions) -> (),
     on: (event_name: string, cb: (...any) -> (), filter: string?) -> (),
     game_time: () -> number,
     ticks: () -> number,

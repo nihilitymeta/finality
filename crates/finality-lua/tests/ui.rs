@@ -212,3 +212,50 @@ fn an_empty_table_in_a_panel_is_an_empty_list() {
     assert_eq!(panel["elements"][1]["children"], json!([]));
     assert_eq!(panel["style"], json!({}));
 }
+
+#[test]
+fn the_computer_example_shows_and_closes_its_window() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../finality/examples/computer");
+    let rt = LuauRuntime::new(vec![ScriptPackage { mod_id: "finality_example_computer".into(), path }]).unwrap();
+    let id = "finality_example_computer:computer";
+    join(&rt, "ann");
+    sent(&rt, "ann");
+    let raise = |name: &str, block: &str, screen: Value| {
+        let lua = rt.lua();
+        let player = lua.create_table_from([("uuid", "ann"), ("name", "ann")]).unwrap();
+        let screen = mlua::LuaSerdeExt::to_value(lua, &screen).unwrap();
+        rt.dispatch_event(name, Some(block), (player, screen, block));
+    };
+    raise("computer_use", "other:computer", json!({ "rows": [] }));
+    assert!(sent(&rt, "ann").is_empty());
+    raise("computer_use", id, json!({ "rows": [[{ "at": 0, "width": 2, "text": "$ " }]] }));
+    event(&rt, "ann", id, "canvas_resize", json!({ "width": 656, "height": 426 }));
+    assert!(of(&sent(&rt, "ann"), "set_canvas").last().unwrap().to_string().contains("$ "));
+    // Its keys belong to the computer.
+    event(&rt, "ann", id, "canvas_key", json!({ "key": "a", "pressed": true }));
+    raise("computer_close", id, Value::Null);
+    assert_eq!(of(&sent(&rt, "ann"), "set_open").last().unwrap()["open"], false);
+    assert_eq!(rt.bridge().lock().unwrap().last_error, None);
+}
+
+#[test]
+fn a_computer_must_be_a_block_of_the_mod_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = r#"
+        local win = horizon.ui.window({ id = "demo:w", open = false })
+        local fine = { window = win, cell = { 8, 16 }, inset = { 0, 0, 0, 0 } }
+        horizon.computer("demo:pc", fine)
+        -- Reading the options may call back.
+        horizon.computer("demo:pd", setmetatable({}, { __index = function(_, k) horizon.ticks() return fine[k] end }))
+        for block, options in {
+            ["minecraft:stone"] = fine, ["other:pc"] = fine, ["pc"] = fine, ["demo:"] = fine,
+            ["demo:a"] = {}, ["demo:b"] = { window = win, cell = { 0, 0 / 0 }, inset = { 0, 0, 0, 0 } },
+            ["demo:c"] = { window = win, cell = { 8, 16 }, inset = { 0 } },
+        } do
+            assert(not pcall(horizon.computer, block, options), block)
+        end
+    "#;
+    write(dir.path(), "scripts/init.luau", script);
+    let rt = LuauRuntime::new(vec![ScriptPackage { mod_id: "demo".into(), path: dir.path().into() }]).unwrap();
+    assert_eq!(rt.bridge().lock().unwrap().last_error, None);
+}

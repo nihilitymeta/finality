@@ -7,7 +7,7 @@ as a *base*; the Finality game is imported over that base. Nothing here changes 
 ## Windows 11 x64
 
 1. Download `horizon-launcher-setup.exe` (or `horizon-launcher-windows-x64.zip`) and `horizon-finality-windows-x64.zip`
-   from the [releases](https://github.com/whos-carmen/finality/releases). Take the newest of each: most releases only
+   from the [releases](https://github.com/nihilitymeta/finality/releases). Take the newest of each: most releases only
    hold the game, since the launcher is published only when it changed. The launcher is unsigned: SmartScreen shows a warning, choose *More info → Run anyway*.
 2. Open the launcher. On first start it installs upstream's latest Nightly (Versions page). Wait for it to finish.
 3. Import the game: on the **Versions** page press **Get Finality** (downloads the newest release from GitHub and asks

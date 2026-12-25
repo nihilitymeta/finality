@@ -65,7 +65,7 @@ Colours are `"#rgb"`, `"#rrggbb"`, `"#rrggbbaa"` or `[r, g, b]` / `[r, g, b, a]`
 - `toggle` — `{ id }` (sent by `horizon.panel.toggle`)
 - `remove` — `{ id }` (sent by `horizon.panel.remove`)
 - `set_rect` — `{ id, pos?, size? }`; `focus` — `{ id }`; `set_minimized` — `{ id, minimized }`
-- `set_canvas` — `{ id, canvas, draw }`: replaces what a canvas shows
+- `set_canvas` — `{ id, canvas, draw }`: replaces what a canvas shows, including with an empty draw list
 - `sync` — `{ id }`: reports canvas sizes and the window rectangle again
 - `reload_assets` — reads mod fonts and images again on next use
 - `clear` — removes every panel; sent when a player joins and applied when they leave

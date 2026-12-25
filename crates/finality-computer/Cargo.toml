@@ -1,0 +1,20 @@
+[package]
+name = "finality-computer"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "In-game computers: a shell and its programs as sandboxed WebAssembly processes over a virtual disk"
+
+[dependencies]
+finality-vfs = { path = "../finality-vfs" }
+getrandom = "0.4"
+unicode-width = "0.2"
+# Without `std` it cuts endless escape sequences short instead of keeping them.
+vt100 = { version = "0.18", default-features = false }
+# Same major version and backend as horizon-mod-wasm.
+wasmtime = { version = "50", default-features = false, features = ["anyhow", "async", "cranelift", "runtime", "std", "parallel-compilation"] }
+
+[lints]
+workspace = true

@@ -36,7 +36,11 @@ env:
   # The C runtime linked in: no Visual C++ redistributable needed.
   RUSTFLAGS: -C target-feature=+crt-static
 jobs:
+  programs:
+    uses: ./.github/workflows/finality-programs.yml
+
   game:
+    needs: programs
     name: game (windows x64)
     runs-on: windows-latest
     timeout-minutes: 120
@@ -55,7 +59,19 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: finality-game-windows
+      - name: The programs of in-game computers
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: computer-programs
+          path: .local/computer/out
+      - name: Computers, their disks and scripts work on Windows
+        env:
+          FINALITY_REQUIRE_PROGRAMS: '1'
+        run: cargo test --release --locked -p finality-vfs -p finality-computer -p finality-lua
       - name: Build the game (horizon-official links horizon-game, which holds Finality), ctl, prepare and server
+        env:
+          # Fail rather than ship computers without programs.
+          FINALITY_REQUIRE_PROGRAMS: '1'
         run: cargo build --release --locked -p horizon-official --bin horizon-official -p horizon-ctl --bin horizon-ctl -p horizon-prepare --bin horizon-prepare -p horizon-server --bin horizon-server
       - name: The launcher and players know the game as horizon-client
         run: cp -f target/release/horizon-official.exe target/release/horizon-client.exe
@@ -156,6 +172,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: files
+          pattern: finality-*
           merge-multiple: true
       - name: The newest released launcher (this run built none)
         if: needs.launcher.result == 'skipped'
@@ -223,6 +240,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: files
+          pattern: finality-*
           merge-multiple: true
       - name: Checksums
         working-directory: files

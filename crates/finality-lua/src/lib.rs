@@ -15,6 +15,7 @@ pub mod scripts;
 mod sight;
 mod social;
 pub mod state;
+mod computer;
 mod ui_net;
 pub mod ui_players;
 pub mod world_api;
@@ -299,6 +300,34 @@ fn complete_target(targets: &[(String, Vec<String>)], prefix: &str) -> Vec<(usiz
 #[derive(Default)]
 pub struct FinalityLua;
 
+/// A short notice above the hotbar.
+fn tell(host: &mut dyn ServerHost, player: u128, text: String) {
+    if let Some(player) = host.player(player) {
+        let _ = player.action_bar(host, mod_api::Text::literal(text));
+    }
+}
+
+/// Tell scripts that a player uses a computer, or that its screen changed. Filtered by block.
+fn computer_event(host: &mut dyn ServerHost, event: &str, uuid: &str, block: &str, screen: &serde_json::Value) {
+    let (Ok(rt), Ok(id)) = (runtime(), uuid::Uuid::parse_str(uuid)) else {
+        return;
+    };
+    let Some(player) = host.player(id.as_u128()) else {
+        return;
+    };
+    let snap = world_api::snapshot_player(host, player);
+    let actions = {
+        let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+        let screen = state::json_to_lua_value(rt.lua(), screen);
+        match (runtime::player_to_lua(rt.lua(), &snap), screen) {
+            (Ok(player), Ok(screen)) => rt.dispatch_event(event, Some(block), (player, screen, block)),
+            _ => Vec::new(),
+        }
+    };
+    flush_actions(host, actions);
+    ui_net::flush(host, &rt);
+}
+
 #[mod_api::horizon_mod]
 impl Hooks for FinalityLua {
     fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
@@ -311,7 +340,13 @@ impl Hooks for FinalityLua {
                 return;
             }
         };
-        let kinds = rt.lock().unwrap_or_else(|e| e.into_inner()).entity_kinds();
+        let (kinds, computers) = {
+            let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+            let b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
+            let computers: Vec<_> = b.registry.computers.keys().cloned().collect();
+            (b.registry.entity_kinds(), computers)
+        };
+        computer::register(r, computers);
         for kind in kinds {
             let part = LuauEntityPart {
                 runtime: rt.clone(),
@@ -328,6 +363,24 @@ impl Hooks for FinalityLua {
                 );
             }
         }
+    }
+
+    fn block_drops(
+        &self,
+        level: &dyn mod_api::LevelHost,
+        event: &mut mod_api::BlockDropsEvent<'_>,
+    ) -> mod_api::Flow {
+        computer::drops(level, event);
+        mod_api::Flow::Continue
+    }
+
+    /// Without this the client would show the item in hand as placed.
+    fn use_item_on_block(
+        &self,
+        host: mod_api::HostSide<'_>,
+        event: &mut mod_api::UseItemOnBlockEvent<'_>,
+    ) -> mod_api::Flow {
+        computer::predict_use(host, event)
     }
 
     fn server_tick(&self, host: &mut dyn ServerHost, event: &mut ServerTickEvent<'_>) {
@@ -351,6 +404,17 @@ impl Hooks for FinalityLua {
             players.extend(local.iter().cloned());
             populations.push((*level, local, world_api::collect_all_entities(host, *level)));
         }
+        let updates = {
+            let windows = {
+                let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+                let b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
+                let windows = b.registry.computers.values().map(|c| &c.window);
+                let viewers = windows.map(|w| (w, b.ui.viewers(w)));
+                let pairs = viewers.flat_map(|(w, v)| v.into_iter().map(move |(uuid, _)| (uuid, w.clone())));
+                pairs.collect()
+            };
+            computer::poll(&players, &windows)
+        };
 
         let mut commands_changed = false;
         let actions = {
@@ -376,6 +440,9 @@ impl Hooks for FinalityLua {
                             log::warn!("[finality_lua] hot-reload: {err}");
                         }
                         commands_changed = report.commands_changed;
+                        if !report.reloaded.is_empty() {
+                            computer::show_again();
+                        }
                     }
                     Err(err) => log::warn!("[finality_lua] hot-reload skipped: {err}"),
                 }
@@ -387,6 +454,13 @@ impl Hooks for FinalityLua {
         }
         flush_actions(host, actions);
         flush_dirty_states(host, &rt);
+        for (uuid, block, update) in updates {
+            let (event, screen) = match update {
+                computer::Update::Screen(screen) => ("computer_screen", screen),
+                computer::Update::Close => ("computer_close", serde_json::Value::Null),
+            };
+            computer_event(host, event, &uuid, &block, &screen);
+        }
         ui_net::flush(host, &rt);
     }
 
@@ -412,9 +486,14 @@ impl Hooks for FinalityLua {
             return;
         };
         let snap = world_api::snapshot_player(host, player);
+        computer::leave(&snap.uuid);
         let actions = {
             let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
-            rt.bridge().lock().unwrap_or_else(|e| e.into_inner()).ui.leave(&snap.uuid);
+            {
+                let bridge = rt.bridge();
+                let mut b = bridge.lock().unwrap_or_else(|e| e.into_inner());
+                b.ui.leave(&snap.uuid);
+            }
             match runtime::player_to_lua(rt.lua(), &snap) {
                 Ok(player) => rt.dispatch_event("player_leave", None, player),
                 Err(_) => Vec::new(),
@@ -445,7 +524,12 @@ impl Hooks for FinalityLua {
         mod_api::Flow::Continue
     }
 
+    fn server_started(&self, host: &mut dyn ServerHost, _: &mut mod_api::ServerStartedEvent) {
+        computer::start(host);
+    }
+
     fn server_stopped(&self, _: &mut dyn ServerHost, _: &mut mod_api::ServerStoppedEvent) {
+        computer::stop();
         if let Ok(rt) = runtime() {
             let rt = rt.lock().unwrap();
             let mut b = rt.bridge().lock().unwrap();
@@ -469,6 +553,7 @@ impl Hooks for FinalityLua {
 
     fn register_commands(&self, _host: &mut dyn ServerHost, event: &mut RegisterCommandsEvent<'_>) {
         event.commands.push(Command::op("scripts reload [what:finality_lua:reload_target]", 2));
+        event.commands.extend(computer::recovery::commands());
         if let Ok(rt) = runtime() {
             let specs = rt.lock().unwrap_or_else(|e| e.into_inner()).command_specs();
             for spec in specs {
@@ -482,6 +567,9 @@ impl Hooks for FinalityLua {
         host: &mut dyn ServerHost,
         event: &mut RunModCommandEvent<'_>,
     ) -> mod_api::Flow {
+        if computer::recovery::run(host, event.command) {
+            return mod_api::Flow::Cancel;
+        }
         if event.command.literals == ["scripts", "reload"] {
             let what = event.command.arguments.iter().find_map(|arg| match &arg.value {
                 mod_api::CommandArgumentValue::Custom { value, .. } => Some(value.as_str()),
@@ -493,6 +581,7 @@ impl Hooks for FinalityLua {
                 ..Default::default()
             });
             if !report.reloaded.is_empty() {
+                computer::show_again();
                 let text = format!("Reloaded scripts: {}", report.reloaded.join(", "));
                 let _ = host.commands().feedback(Text::literal(text));
             }

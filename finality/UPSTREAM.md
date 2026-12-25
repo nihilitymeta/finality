@@ -1,6 +1,6 @@
 # Upstream Sync Tracking (`horizon-rust/horizon`)
 
-Finality is a standalone private repo sharing Git history with `horizon-rust/horizon`.
+Finality is a standalone public repo sharing Git history with `horizon-rust/horizon`.
 
 - **Current upstream base commit:** `7da7e25` (Minecraft 26.3)
 - **Original upstream `AGENTS.md`:** archived at [`UPSTREAM_AGENTS.md`](UPSTREAM_AGENTS.md)
@@ -10,24 +10,25 @@ Finality is a standalone private repo sharing Git history with `horizon-rust/hor
 
 Policy: **no workflow runs unless the owner asks for one.** Every workflow in `.github/workflows/` is **disabled in the repository's Actions settings** (state `disabled_manually`). The files are unmodified upstream copies, so syncs do not conflict; disabling is a repo setting and survives a sync.
 
-- Upstream's scheduled and push-triggered automation (release launcher, Mojang republish, parity runs, runner watch, issue/PR housekeeping) failed or idled on this private repo and only produced failure emails.
-- **Newly added upstream workflows start enabled.** After each sync, disable any new workflow file: `gh api -X PUT repos/whos-carmen/finality/actions/workflows/<id>/disable` (ids from `gh api repos/whos-carmen/finality/actions/workflows`).
+- Upstream's scheduled and push-triggered automation (release launcher, Mojang republish, parity runs, runner watch, issue/PR housekeeping) failed or idled here and only produced failure emails.
+- **Newly added upstream workflows start enabled.** After each sync, disable any new workflow file: `gh api -X PUT repos/nihilitymeta/finality/actions/workflows/<id>/disable` (ids from `gh api repos/nihilitymeta/finality/actions/workflows`).
 - **To do a run when asked:** enable that one workflow (`.../enable`), run it (`gh workflow run` or the Actions tab; a disabled workflow cannot be dispatched), then disable it again.
-- **Finality's own workflows are the exception:** `finality-*.yml` (`finality-windows.yml`, `finality-linux.yml`) are owned by this repo, stay enabled, and run only by hand (`workflow_dispatch`); see [`docs/installing.md`](docs/installing.md).
+- **Finality's own workflows are the exception:** `finality-*.yml` (`finality-windows.yml`, `finality-linux.yml`) are owned by this repo, stay enabled, and run only by hand (`workflow_dispatch`; both call `finality-programs.yml`); see [`docs/installing.md`](docs/installing.md).
 - **Dependabot Updates** is a dynamic workflow driven by `.github/dependabot.yml` (monthly, `github-actions` ecosystem). It cannot be disabled through the workflows API; turn it off in the repo's Settings, Advanced Security, Dependabot version updates.
 
 ## Modified upstream files
 
-Keep this table up to date whenever a Finality change edits a file outside `crates/finality-lua/`, `crates/finality-ui/`, `crates/finality-nav/`, or `finality/`.
+Keep this table up to date whenever a Finality change edits a file outside `crates/finality-lua/`, `crates/finality-ui/`, `crates/finality-nav/`, `crates/finality-vfs/`, `crates/finality-computer/`, or `finality/`.
 
 | File | Why it is modified |
 | --- | --- |
-| `Cargo.toml` | Adds `finality-lua`, `finality-ui`, and `finality-nav` as workspace members |
-| `Cargo.lock` | Lockfile entries for `finality-nav`, `finality-lua` (`mlua`, `luau0-src`, `zip`, `flate2`) and `finality-ui` (`egui`, `egui-winit`, etc.) |
+| `Cargo.toml` | Adds `finality-computer`, `finality-lua`, `finality-ui`, `finality-nav`, and `finality-vfs` as workspace members |
+| `Cargo.lock` | Lockfile entries for `finality-computer`, `finality-vfs`, `finality-nav`, `finality-lua` (`mlua`, `luau0-src`, `zip`, `flate2`) and `finality-ui` (`egui`, `egui-winit`, etc.) |
 | `crates/horizon-client-lib/Cargo.toml` | Adds `finality-nav` for bounded reachability |
 | `crates/horizon-client/src/mobs/path.rs` | Shares native neighbor evaluation between A* and reachability; includes 26.3 terrain test |
 | `crates/horizon-client/src/mobs/nav.rs` | Constructs a read-only finder using the current mob's movement profile |
 | `crates/horizon-client/src/game/modding/native_goal_ticks/mod.rs` | Forwards area reads, bounded cover probes and authoritative rotation pose to goals |
+| `crates/horizon-mod-vocab/src/block/fluid_capability.rs`, `crates/horizon-mod-vocab/src/block/unresolved_fluid.rs` | Hashable fluid resources and identities for generic logistics maps |
 | `crates/horizon-mod-vocab/src/entity/goals.rs` | Adds Finality goal-backend reads for reachability, cover and authoritative rotation pose |
 | `crates/horizon-mod-host/Cargo.toml` | Adds `finality-lua` dependency |
 | `crates/horizon-mod-host/src/lib.rs` | Re-exports `set_inspect_entity_handler`, `set_panel_op_handler`, `dispatch_panel_action_json`, and `read_package_asset` to bridge scripts to the UI without coupling the crates |

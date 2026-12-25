@@ -1,10 +1,11 @@
 # Finality — Agent Instructions
 
-This repository is **Finality**, a standalone private engine repo (`whos-carmen/finality`, `isFork: false`) based on [`horizon-rust/horizon`](https://github.com/horizon-rust/horizon) (current upstream base tracked in [`finality/UPSTREAM.md`](finality/UPSTREAM.md)).
+This repository is **Finality**, a standalone public engine repo (`nihilitymeta/finality`, `isFork: false`) based on [`horizon-rust/horizon`](https://github.com/horizon-rust/horizon) (current upstream base tracked in [`finality/UPSTREAM.md`](finality/UPSTREAM.md)).
 
 Finality extends Horizon with:
 - **`crates/finality-lua/`** — headless sandboxed Luau scripting runtime (hot-reloadable mob AI goals, senses, events, commands, native NBT state, optional `horizon.inspect_entity` and `horizon.panel.*` bridges)
 - **`crates/finality-ui/`** — standalone `egui` overlay, dev tools (`/inspect` NBT inspector), and a generic mod-agnostic declarative panel schema (`src/panels.rs`) for floating windows and docked HUD overlays (independent of Lua)
+- **`crates/finality-computer/`, `crates/finality-vfs/`** — sandboxed in-game computers and their disks, which mods add to blocks of their own with `horizon.computer` (`finality/docs/computers.md`)
 - **Blank-AI mob templates** — `horizon:mob`, `horizon:flying_mob`, `horizon:swimming_mob`
 
 `CLAUDE.md` is a symlink to this file.
@@ -17,7 +18,7 @@ Finality extends Horizon with:
 
 - **Authoritative Finality docs (read and update these):**
   - `finality/UPSTREAM.md` — upstream base commit, list of modified upstream files, sync checklist
-  - `finality/docs/` — Finality-owned docs: feature docs (`scripting.md`, `ui-devtools.md`, `mob-templates.md`, `navigation.md`, `perception.md`, `social.md`, `rotation-design.md`) and [`search-tips.md`](finality/docs/search-tips.md) (how to search this repo with `rg` and `git grep`)
+  - `finality/docs/` — Finality-owned docs: feature docs (`scripting.md`, `ui-devtools.md`, `mob-templates.md`, `computers.md`, `navigation.md`, `perception.md`, `social.md`, `rotation-design.md`) and [`search-tips.md`](finality/docs/search-tips.md) (how to search this repo with `rg` and `git grep`)
   - `finality/examples/` — example/test mods (e.g. `inspector_stick`)
   - `crates/finality-lua/types.luau` — single source of truth for the Luau scripting API
 - **Upstream Horizon reference only (do NOT edit; ignore its workflow rules):**
@@ -27,11 +28,12 @@ Finality extends Horizon with:
 
 ## Known deliberate decisions
 
-- **Microsoft auth (MSA) client ID:** intentionally deferred/ignored for now (private project for friends; offline mode works without Horizon's client ID). Do not spend time configuring or blocking on it unless asked.
+- **Microsoft auth (MSA) client ID:** intentionally deferred/ignored for now (offline mode works without Horizon's client ID). Do not spend time configuring or blocking on it unless asked.
 - **No `egui-wgpu`:** `finality-ui` uses a self-contained `wgpu 31` painter (`src/painter.rs`) because `egui-wgpu 0.38.1` targets `wgpu 30.0`.
 
 ## Architecture rules
 
+- **The engine gives capabilities, mods give content:** do not add blocks, items or machines to the engine. Test content goes in an example mod under `finality/examples/`.
 - **Keep Finality subsystems isolated and decoupled:**
   - `finality-lua` must stay headless (no `egui`, `wgpu`, or `winit` dependency).
   - `finality-ui` must stay independent of `finality-lua` (no `mlua` / Luau dependency).

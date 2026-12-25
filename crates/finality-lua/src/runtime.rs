@@ -60,6 +60,8 @@ pub struct AiRegistry {
     pub panel_listeners: HashMap<String, Vec<(String, RegistryKey)>>,
     /// Windows declared through `horizon.ui` and the unit whose scripts hold their handle.
     pub ui_windows: HashMap<String, String>,
+    /// Blocks declared through `horizon.computer`.
+    pub(crate) computers: BTreeMap<String, crate::computer::Definition>,
 }
 
 impl AiRegistry {
@@ -85,7 +87,6 @@ impl Default for CallContext {
         }
     }
 }
-
 /// Shared state bridged between Rust host calls and Luau closures.
 #[derive(Default)]
 pub struct SharedBridge {
@@ -463,6 +464,20 @@ impl LuauRuntime {
     fn build_horizon_table(&self) -> mlua::Result<Table> {
         let lua = &self.lua;
         let h = lua.create_table()?;
+
+        // horizon.computer(block, { window, cell, inset })
+        let b_computer = self.bridge.clone();
+        h.set(
+            "computer",
+            lua.create_function(move |_, (block, options): (String, Table)| {
+                // Not locked while reading: the table may run code of its own.
+                let unit = b_computer.lock().unwrap().call_context.mod_id.clone();
+                let def = crate::computer::Definition::read(&unit, &block, &options)
+                    .map_err(mlua::Error::runtime)?;
+                b_computer.lock().unwrap().registry.computers.insert(block, def);
+                Ok(())
+            })?,
+        )?;
 
         // horizon.on(event_name, callback [, filter])
         let b_on = self.bridge.clone();
@@ -945,6 +960,19 @@ impl LuauRuntime {
                 b.ui.closed_by_player(&player.uuid, panel_id);
             }
             b.call_context.feedback.clear();
+        }
+        // Keys go to the computer as they are; the window only draws and moves.
+        let layout = {
+            let b = self.bridge.lock().unwrap();
+            let mut computers = b.registry.computers.values();
+            computers.find(|c| c.window == panel_id).map(|c| c.layout)
+        };
+        if let Some(layout) = layout {
+            let value = action.get("value").unwrap_or(&serde_json::Value::Null);
+            crate::computer::act(player, panel_id, &layout, kind, value);
+            if matches!(kind, "canvas_key" | "canvas_text" | "canvas_paste" | "canvas_scroll") {
+                return;
+            }
         }
         let arg = crate::state::json_to_lua_value(&self.lua, &action);
         if let (Ok(Value::Table(arg)), Ok(player)) = (arg, player_to_lua(&self.lua, player)) {
