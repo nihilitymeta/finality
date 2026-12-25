@@ -8,14 +8,20 @@ use crate::reload::{ScriptSet, mod_of, unit_of, validate_set};
 use crate::scripts::{LoadedScript, ScriptBundle, ScriptPackage, load_bundle};
 use crate::state::EntityAiState;
 use crate::ui_players::UiPlayers;
+use crate::watchdog::Watchdog;
 use crate::world_api::{EmptyWorldView, NearbyEntitySnapshot, PlayerSnapshot, WorldView};
 use mlua::{FromLua, Function, Lua, RegistryKey, Table, Value, Vector};
-use mod_api::GoalFlags;
+use mod_api::{GoalFlags, Host, LevelRef};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
+/// Log lines kept for tests and diagnostics; the log file has them all.
+const MAX_LOGS: usize = 256;
+
 /// One goal registered by `E:goals({ { priority, goal_def }, ... })`.
 pub struct RegisteredGoal {
+    /// The unit (see `reload.rs`) that registered it.
+    pub unit: String,
     pub priority: i32,
     pub name: String,
     pub flags: GoalFlags,
@@ -25,17 +31,19 @@ pub struct RegisteredGoal {
 /// All registrations attached to a single entity type via `M:entity(kind)`.
 #[derive(Default)]
 pub struct EntityScriptDef {
-    pub mod_id: String,
     /// Every unit (see `reload.rs`) that registered something for this type.
     pub scripted_by: BTreeSet<String>,
     pub kind: String,
     pub goals: Vec<RegisteredGoal>,
-    pub on_spawned: Option<RegistryKey>,
-    pub on_tick: Option<RegistryKey>,
-    pub on_hurt: Option<RegistryKey>,
-    pub on_interact: Option<RegistryKey>,
-    pub on_death: Option<RegistryKey>,
+    pub on_spawned: Callbacks,
+    pub on_tick: Callbacks,
+    pub on_hurt: Callbacks,
+    pub on_interact: Callbacks,
+    pub on_death: Callbacks,
 }
+
+/// The functions registered for one event of an entity type, one for each unit that did.
+pub type Callbacks = Vec<(String, RegistryKey)>;
 
 /// One registered `M:command(...)` entry paired with its Luau handler.
 pub struct RegisteredCommand {
@@ -100,11 +108,15 @@ pub struct SharedBridge {
     pub required_by: BTreeMap<String, BTreeSet<String>>,
     /// Units whose scripts raised an error while loading, and the error.
     pub failed: BTreeMap<String, String>,
+    /// Units stopped because a callback of theirs never ended. Nothing of theirs runs until they are reloaded.
+    pub stopped: BTreeSet<String>,
+    /// Warnings already logged about what scripts do every tick.
+    pub(crate) warned: HashSet<String>,
     pub last_error: Option<String>,
     /// Per-entity live cache (UUID or entity id -> `EntityAiState`) for headless tests
     /// and fallback lookups outside `EntityPartState` edit scopes.
     pub entity_states: HashMap<u32, EntityAiState>,
-    /// Latest log lines emitted via `horizon.log(...)` (useful for tests & diagnostics).
+    /// Latest log lines emitted via `horizon.log(...)`, at most `MAX_LOGS` (useful for tests & diagnostics).
     pub logs: Vec<String>,
     pub(crate) social: crate::social::SocialWorld,
     /// Panels and windows of the players on this server.
@@ -118,6 +130,9 @@ pub struct SharedBridge {
 /// The sandboxed Luau runtime owning the VM, loaded packages, and registry generation.
 pub struct LuauRuntime {
     lua: Lua,
+    watchdog: Arc<Watchdog>,
+    /// Where scripts find the world while the game runs them (`live_world.rs`).
+    live: Table,
     bridge: Arc<Mutex<SharedBridge>>,
     pub(crate) packages: Vec<ScriptPackage>,
     pub(crate) modules: ModuleCache,
@@ -146,8 +161,10 @@ impl LuauRuntime {
     /// Creates a new sandboxed Luau runtime for the given mod script packages.
     pub fn new(packages: Vec<ScriptPackage>) -> Result<Self, String> {
         let lua = Lua::new();
+        let watchdog = Watchdog::install(&lua);
+        let live = lua.create_table().map_err(|e| e.to_string())?;
 
-        let bundle = load_bundle(&packages)?;
+        let bundle = load_bundle(&packages);
         let order = bundle.package_order.clone();
         let seen = bundle.clone();
         let bridge = Arc::new(Mutex::new(SharedBridge { bundle, ..Default::default() }));
@@ -157,7 +174,7 @@ impl LuauRuntime {
             globals: lua.globals(),
         };
 
-        let runtime = Self { lua, bridge, packages, modules, seen };
+        let runtime = Self { lua, watchdog, live, bridge, packages, modules, seen };
         runtime.install_globals()?;
         runtime.lua.sandbox(true).map_err(|e| format!("luau sandbox: {e}"))?;
         for mod_id in order {
@@ -171,6 +188,46 @@ impl LuauRuntime {
 
     pub fn lua(&self) -> &Lua {
         &self.lua
+    }
+
+    /// How long one call into scripts may take before they are stopped.
+    pub fn set_time_limit(&self, limit: std::time::Duration) {
+        self.watchdog.set_limit(limit);
+    }
+
+    pub(crate) fn live(&self) -> &Table {
+        &self.live
+    }
+
+    /// Runs `call`, whose scripts may read `host`'s world with `horizon.block` and its kin, in `level` unless they
+    /// name another dimension.
+    pub fn with_world<R>(&self, host: &dyn Host, level: Option<LevelRef>, call: impl FnOnce() -> R) -> R {
+        let mut call = Some(call);
+        let mut result = None;
+        let scope = self.lua.scope(|scope| {
+            crate::live_world::install(scope, &self.live, host, level)?;
+            result = call.take().map(|call| call());
+            Ok(())
+        });
+        crate::live_world::clear(&self.live);
+        if let Err(err) = scope {
+            log::warn!("[finality_lua] {err}");
+        }
+        result.or_else(|| call.take().map(|call| call())).expect("called once")
+    }
+
+    /// Warns about something a script does again and again, once until scripts are reloaded.
+    pub(crate) fn warn_once(&self, message: String) {
+        if self.bridge.lock().unwrap().warned.insert(message.clone()) {
+            log::warn!("[finality_lua] {message}");
+        }
+    }
+
+    /// The functions registered for an event of entity type `kind`, and whose they are.
+    pub(crate) fn callbacks(&self, kind: &str, event: impl Fn(&EntityScriptDef) -> &Callbacks) -> Vec<(String, Function)> {
+        let b = self.bridge.lock().unwrap();
+        let registered = b.registry.entities.get(kind).map(event).into_iter().flatten();
+        registered.filter_map(|(unit, key)| Some((unit.clone(), self.lua.registry_value(key).ok()?))).collect()
     }
 
     pub fn bridge(&self) -> &Arc<Mutex<SharedBridge>> {
@@ -292,18 +349,24 @@ impl LuauRuntime {
                         e_tbl.set(
                             "goals",
                             lua.create_function(move |lua, (_self, list): (Table, Table)| {
-                                let mut goals = Vec::new();
+                                let mut goals: Vec<RegisteredGoal> = Vec::new();
+                                let unit = b_g.lock().unwrap().call_context.mod_id.clone();
                                 for pair in list.sequence_values::<Table>() {
                                     let entry = pair?;
                                     let priority: i32 = entry.get(1)?;
                                     let def: Table = entry.get(2)?;
-                                    let name: String =
+                                    let mut name: String =
                                         def.get::<Option<String>>("name")?.unwrap_or_else(|| {
                                             format!("luau_goal_{priority}")
                                         });
+                                    // Goals are found by name again after a reload.
+                                    if goals.iter().any(|goal| goal.name == name) {
+                                        name = format!("{name}#{}", goals.len() + 1);
+                                    }
                                     let flags = parse_goal_flags(def.get::<Option<Table>>("flags")?);
                                     let definition = lua.create_registry_value(def)?;
                                     goals.push(RegisteredGoal {
+                                        unit: unit.clone(),
                                         priority,
                                         name,
                                         flags,
@@ -312,10 +375,10 @@ impl LuauRuntime {
                                 }
                                 let mut b = b_g.lock().unwrap();
                                 let ent = b.entity_def(&k_g);
-                                for old in ent.goals.drain(..) {
+                                for old in ent.goals.extract_if(.., |goal| goal.unit == unit) {
                                     let _ = lua.remove_registry_value(old.definition);
                                 }
-                                ent.goals = goals;
+                                ent.goals.extend(goals);
                                 Ok(())
                             })?,
                         )?;
@@ -331,10 +394,12 @@ impl LuauRuntime {
                                         move |lua, (_self, cb): (Table, Function)| {
                                             let key = lua.create_registry_value(cb)?;
                                             let mut b = b_cb.lock().unwrap();
-                                            let ent = b.entity_def(&k_cb);
-                                            if let Some(old) = ent.$field.replace(key) {
+                                            let unit = b.call_context.mod_id.clone();
+                                            let callbacks = &mut b.entity_def(&k_cb).$field;
+                                            for (_, old) in callbacks.extract_if(.., |(of, _)| *of == unit) {
                                                 let _ = lua.remove_registry_value(old);
                                             }
+                                            callbacks.push((unit, key));
                                             Ok(())
                                         },
                                     )?,
@@ -546,28 +611,10 @@ impl LuauRuntime {
             })?,
         )?;
 
-        // horizon.block(x, y, z) -> string?
-        let b_block = self.bridge.clone();
-        h.set(
-            "block",
-            lua.create_function(move |_, (x, y, z): (i32, i32, i32)| {
-                Ok(b_block.lock().unwrap().call_context.world.block_id(x, y, z))
-            })?,
-        )?;
-
-        // horizon.surface_height(x, z) -> number?
-        let b_surf = self.bridge.clone();
-        h.set(
-            "surface_height",
-            lua.create_function(move |_, (x, z): (i32, i32)| {
-                Ok(b_surf
-                    .lock()
-                    .unwrap()
-                    .call_context
-                    .world
-                    .surface_height(x, z))
-            })?,
-        )?;
+        // horizon.block, surface_height, raycast, raycast_blocks, has_line_of_sight
+        for name in crate::live_world::FUNCTIONS {
+            h.set(name, crate::live_world::function(lua, self.live.clone(), self.bridge.clone(), name)?)?;
+        }
 
         // horizon.players() -> { PlayerInfo } (positions as native Luau `vector`)
         let b_players = self.bridge.clone();
@@ -580,55 +627,6 @@ impl LuauRuntime {
                     out.set(i + 1, player_to_lua(lua, p)?)?;
                 }
                 Ok(out)
-            })?,
-        )?;
-
-        // horizon.raycast(player_key, range) -> hit?
-        let b_ray = self.bridge.clone();
-        h.set(
-            "raycast",
-            lua.create_function(move |lua, (player_key, range): (String, f64)| {
-                let hit = b_ray
-                    .lock()
-                    .unwrap()
-                    .call_context
-                    .world
-                    .player_raycast(&player_key, range);
-                match hit {
-                    Some(hit) => Ok(Value::Table(hit_to_lua(lua, &hit)?)),
-                    None => Ok(Value::Nil),
-                }
-            })?,
-        )?;
-
-        // horizon.raycast_blocks(from, to) -> hit? (native Amanatides-Woo DDA)
-        let b_rblk = self.bridge.clone();
-        h.set(
-            "raycast_blocks",
-            lua.create_function(move |lua, (from, to): (Value, Value)| {
-                let from = value_to_vec3(&from)?;
-                let to = value_to_vec3(&to)?;
-                let b = b_rblk.lock().unwrap();
-                let hit =
-                    crate::world_api::raycast_blocks(from, to, |x, y, z| b.call_context.world.is_opaque(x, y, z));
-                match hit {
-                    Some(hit) => Ok(Value::Table(hit_to_lua(lua, &hit)?)),
-                    None => Ok(Value::Nil),
-                }
-            })?,
-        )?;
-
-        // horizon.has_line_of_sight(from, to) -> boolean
-        let b_los = self.bridge.clone();
-        h.set(
-            "has_line_of_sight",
-            lua.create_function(move |_, (from, to): (Value, Value)| {
-                let from = value_to_vec3(&from)?;
-                let to = value_to_vec3(&to)?;
-                let b = b_los.lock().unwrap();
-                Ok(crate::world_api::has_line_of_sight(from, to, |x, y, z| {
-                    b.call_context.world.is_opaque(x, y, z)
-                }))
             })?,
         )?;
 
@@ -790,12 +788,21 @@ impl LuauRuntime {
             "log",
             lua.create_function(move |_, text: String| {
                 log::info!("[finality_lua] {text}");
-                b_log.lock().unwrap().logs.push(text);
+                let logs = &mut b_log.lock().unwrap().logs;
+                if logs.len() >= MAX_LOGS {
+                    logs.drain(..MAX_LOGS / 2);
+                }
+                logs.push(text);
                 Ok(())
             })?,
         )?;
 
         Ok(h)
+    }
+
+    /// Runs the scripts of a set again, outside its mod's `init`.
+    pub(crate) fn run_set(&self, set: &ScriptSet) {
+        self.watchdog.watch(&self.lua, || self.modules.run_set(&self.lua, &self.bridge, set));
     }
 
     /// Runs a mod's `scripts/init.luau`, if it has one.
@@ -804,7 +811,7 @@ impl LuauRuntime {
         let Some(script) = script else {
             return Ok(());
         };
-        self.modules.run(&self.lua, &self.bridge, &script).map(drop).map_err(|err| {
+        self.watchdog.watch(&self.lua, || self.modules.run(&self.lua, &self.bridge, &script)).0.map(drop).map_err(|err| {
             let msg = format!("{mod_id}:{} failed to load: {err}", script.archive_path);
             let mut b = self.bridge.lock().unwrap();
             b.last_error = Some(msg.clone());
@@ -845,10 +852,17 @@ impl LuauRuntime {
     ) -> Option<Value> {
         let prev = {
             let mut b = self.bridge.lock().unwrap();
+            if b.stopped.contains(mod_id) {
+                return None;
+            }
             std::mem::replace(&mut b.call_context.mod_id, mod_id.to_owned())
         };
-        let result = func.call::<Value>(args);
+        let (result, stopped) = self.watchdog.watch(&self.lua, || func.call::<Value>(args));
         self.bridge.lock().unwrap().call_context.mod_id = prev;
+        if stopped {
+            log::error!("[finality_lua] {mod_id}:{context} was stopped. Nothing of {mod_id} runs until `/scripts reload {}`", mod_id.replace('/', " "));
+            self.bridge.lock().unwrap().stopped.insert(mod_id.to_owned());
+        }
         match result {
             Ok(v) => Some(v),
             Err(err) => {
@@ -1113,7 +1127,6 @@ impl SharedBridge {
     fn entity_def(&mut self, kind: &str) -> &mut EntityScriptDef {
         let unit = &self.call_context.mod_id;
         let def = self.registry.entities.entry(kind.to_owned()).or_insert_with(|| EntityScriptDef {
-            mod_id: unit.clone(),
             kind: kind.to_owned(),
             ..Default::default()
         });
@@ -1146,6 +1159,9 @@ impl ModuleCache {
 
     /// Runs a script as part of its unit.
     fn run(&self, lua: &Lua, bridge: &Mutex<SharedBridge>, script: &LoadedScript) -> mlua::Result<Value> {
+        if let Some(err) = &script.unreadable {
+            return Err(mlua::Error::runtime(err));
+        }
         let chunk = lua
             .load(&script.source)
             .set_name(script.chunk_name())

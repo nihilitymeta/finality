@@ -285,7 +285,7 @@ end
         .eval::<Function>()
         .unwrap();
     let state = make.call::<Table>(()).unwrap();
-    let saved = lua_table_to_state(&state).encode_nbt().unwrap();
+    let saved = lua_table_to_state(&state).unwrap().encode_nbt().unwrap();
     let restored = EntityAiState::decode_nbt(&saved).unwrap();
     let loaded = state_to_lua_table(rt.lua(), &restored).unwrap();
     let verify = rt
@@ -425,7 +425,7 @@ end
     let state = make.call::<Table>(()).unwrap();
 
     // Reload: only what the animal itself remembers is saved; signals are not.
-    let saved = lua_table_to_state(&state).encode_nbt().unwrap();
+    let saved = lua_table_to_state(&state).unwrap().encode_nbt().unwrap();
     let restored = EntityAiState::decode_nbt(&saved).unwrap();
     let loaded = state_to_lua_table(rt.lua(), &restored).unwrap();
     let verify = rt
@@ -592,8 +592,7 @@ fn loads_scripts_from_hmod_zip_archive() {
     let bundle = load_bundle(&[ScriptPackage {
         mod_id: "packed_mod".to_owned(),
         path: zip_path.clone(),
-    }])
-    .unwrap();
+    }]);
     assert!(bundle.modules.values().any(|s| s.module_name == "init"));
 
     let rt = LuauRuntime::new(vec![ScriptPackage {
@@ -870,4 +869,144 @@ fn a_command_runs_the_usage_that_was_typed() {
     assert!(run(set, &[("name", "den"), ("who", "ann")], 1).is_empty());
     assert!(run(["home", "wipe"], &[("name", "den")], 2).is_empty());
     assert_eq!(run(["home", "wipe"], &[("name", "den")], 3), ["wiped"]);
+}
+
+fn runtime_of(mods: &[(&str, &[(&str, &[u8])])]) -> (tempfile::TempDir, LuauRuntime) {
+    let dir = tempfile::tempdir().unwrap();
+    let packages = mods.iter().map(|(mod_id, scripts)| {
+        for (name, source) in *scripts {
+            let path = dir.path().join(mod_id).join("scripts").join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, source).unwrap();
+        }
+        ScriptPackage { mod_id: (*mod_id).into(), path: dir.path().join(mod_id) }
+    });
+    let rt = LuauRuntime::new(packages.collect()).unwrap();
+    (dir, rt)
+}
+
+fn logs(rt: &LuauRuntime) -> Vec<String> {
+    std::mem::take(&mut rt.bridge().lock().unwrap().logs)
+}
+
+#[test]
+fn a_script_that_cannot_be_read_stops_only_what_needs_it() {
+    let latin1: &[u8] = b"-- caf\xe9\nreturn 1";
+    let (_dir, rt) = runtime_of(&[
+        ("bad", &[("init.luau", latin1)]),
+        ("half", &[("init.luau", b"horizon.log('half runs') horizon.log(tostring(pcall(require, 'old')))"), ("old.lua", latin1)]),
+        ("good", &[("init.luau", b"horizon.log('good runs')")]),
+    ]);
+    let b = rt.bridge().lock().unwrap();
+    assert_eq!(b.logs, ["half runs", "false", "good runs"]);
+    assert_eq!(b.failed.keys().collect::<Vec<_>>(), ["bad"]);
+    assert!(b.failed["bad"].contains("scripts/init.luau") && b.failed["bad"].contains("UTF-8"), "{}", b.failed["bad"]);
+}
+
+#[test]
+fn a_broken_archive_stops_only_its_mod() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("broken.hmod"), b"not a zip").unwrap();
+    fs::create_dir_all(dir.path().join("good/scripts")).unwrap();
+    fs::write(dir.path().join("good/scripts/init.luau"), "horizon.log('good runs')").unwrap();
+    let package = |mod_id: &str, file: &str| ScriptPackage { mod_id: mod_id.into(), path: dir.path().join(file) };
+    let rt = LuauRuntime::new(vec![package("broken", "broken.hmod"), package("good", "good")]).unwrap();
+    assert_eq!(logs(&rt), ["good runs"]);
+    assert!(rt.bridge().lock().unwrap().failed.contains_key("broken"));
+}
+
+/// Two mods may script the same type of mob: each has its own goals and callbacks, and runs as itself.
+#[test]
+fn two_mods_script_the_same_mob() {
+    let script = |name: &str| {
+        format!(
+            r#"local goal = require("@modkit").Goal
+            local cow = require("@modkit").mod("{name}"):entity("minecraft:cow")
+            cow:goals({{ {{ 1, goal({{ name = "old" }}) }} }})
+            cow:goals({{ {{ 1, goal({{ name = "walk" }}) }}, {{ 5, goal({{}}) }}, {{ 5, goal({{}}) }} }})
+            cow:on_tick(function() error("replaced") end)
+            cow:on_tick(function() end)"#
+        )
+    };
+    let (a, b) = (script("a"), script("b"));
+    let (_dir, mut rt) = runtime_of(&[("a", &[("init.luau", a.as_bytes())]), ("b", &[("init.luau", b.as_bytes())])]);
+    let registered = |rt: &LuauRuntime| {
+        let b = rt.bridge().lock().unwrap();
+        let cow = &b.registry.entities["minecraft:cow"];
+        let goals: Vec<_> = cow.goals.iter().map(|goal| format!("{}:{}", goal.unit, goal.name)).collect();
+        let on_tick: Vec<_> = cow.on_tick.iter().map(|(unit, _)| unit.clone()).collect();
+        (goals.join(" "), on_tick)
+    };
+    let expected = (
+        "a:walk a:luau_goal_5 a:luau_goal_5#3 b:walk b:luau_goal_5 b:luau_goal_5#3".to_owned(),
+        vec!["a".to_owned(), "b".to_owned()],
+    );
+    assert_eq!(registered(&rt), expected);
+    rt.reload(Some("a"), None).unwrap();
+    assert_eq!(registered(&rt), expected);
+}
+
+#[test]
+fn a_script_without_end_is_stopped_until_it_is_reloaded() {
+    let script = br#"
+        horizon.on("hang", function() while true do pcall(function() while true do end end) end end)
+        horizon.on("ping", function() horizon.log("stuck answers") end)
+    "#;
+    let other = br#"horizon.on("ping", function() horizon.log("other answers") end)"#;
+    let (_dir, mut rt) = runtime_of(&[("stuck", &[("init.luau", script)]), ("other", &[("init.luau", other)])]);
+    rt.set_time_limit(std::time::Duration::from_millis(50));
+    let start = std::time::Instant::now();
+    rt.dispatch_event("hang", None, ());
+    assert!(start.elapsed() < std::time::Duration::from_secs(1), "{:?}", start.elapsed());
+    let error = rt.bridge().lock().unwrap().last_error.clone().unwrap();
+    assert!(error.contains("stopped after running for 50ms"), "{error}");
+    rt.dispatch_event("ping", None, ());
+    assert_eq!(logs(&rt), ["other answers"]);
+    rt.reload(Some("stuck"), None).unwrap();
+    rt.dispatch_event("ping", None, ());
+    let mut answers = logs(&rt);
+    answers.sort();
+    assert_eq!(answers, ["other answers", "stuck answers"]);
+}
+
+#[test]
+fn a_script_that_never_finishes_loading_does_not_stop_the_game() {
+    // As a test would wait five seconds: the limit of a call is the same, only the default is not changed here.
+    let (_dir, rt) = runtime_of(&[
+        ("endless", &[("init.luau", b"while true do end")]),
+        ("good", &[("init.luau", b"horizon.log('good runs')")]),
+    ]);
+    assert_eq!(logs(&rt), ["good runs"]);
+    assert!(rt.bridge().lock().unwrap().failed["endless"].contains("without an end"));
+}
+
+#[test]
+fn memory_and_logs_have_a_limit() {
+    let script = br#"
+        horizon.on("eat", function()
+            local all = {}
+            while true do pcall(function() table.insert(all, string.rep("x", 2^20) .. #all) end) end
+        end)
+        horizon.on("talk", function() for n = 1, 1000 do horizon.log(tostring(n)) end end)
+    "#;
+    let (_dir, rt) = runtime_of(&[("hungry", &[("init.luau", script)])]);
+    rt.dispatch_event("talk", None, ());
+    let kept = logs(&rt);
+    assert!(kept.len() <= 256 && kept.last().unwrap() == "1000", "{}", kept.len());
+    rt.dispatch_event("eat", None, ());
+    let error = rt.bridge().lock().unwrap().last_error.clone().unwrap();
+    assert!(error.contains("more than 256 MiB"), "{error}");
+    assert!(rt.lua().used_memory() < 50 << 20, "what it took is free again");
+}
+
+#[test]
+fn reading_the_world_without_one_is_an_error() {
+    let script = br#"
+        for _, name in { "block", "surface_height", "raycast", "raycast_blocks", "has_line_of_sight" } do
+            local ok, err = pcall(horizon[name], 1, 2, 3)
+            horizon.log(`{ok} {string.find(tostring(err), "while scripts load", 1, true) ~= nil}`)
+        end
+    "#;
+    let (_dir, rt) = runtime_of(&[("early", &[("init.luau", script)])]);
+    assert_eq!(logs(&rt), ["false true"; 5]);
 }

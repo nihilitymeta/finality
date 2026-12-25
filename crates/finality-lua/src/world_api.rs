@@ -46,8 +46,19 @@ pub struct PlayerSnapshot {
     pub armor: Vec<String>,
 }
 
+impl PlayerSnapshot {
+    /// Whether `who` names this player, by name or UUID.
+    pub fn is(&self, who: &str) -> bool {
+        self.uuid == who || self.name.eq_ignore_ascii_case(who)
+    }
+}
+
 /// Minimal read-only world interface used by Luau `horizon.*` world helpers.
 pub trait WorldView {
+    /// Whether blocks can be read here at all.
+    fn has_blocks(&self) -> bool {
+        false
+    }
     fn block_id(&self, x: i32, y: i32, z: i32) -> Option<String>;
     fn is_opaque(&self, x: i32, y: i32, z: i32) -> bool {
         self.block_id(x, y, z)
@@ -84,8 +95,8 @@ impl WorldView for EmptyWorldView {
     }
 }
 
-/// Snapshot-backed world view refreshed on `server_tick` for global `horizon.*` reads
-/// (`horizon.players()`, `horizon.block()`, `horizon.surface_height()`, etc.).
+/// Snapshot-backed world view refreshed on `server_tick` for `horizon.players()`. Tests also put blocks in it; in the
+/// game those are read live (`live_world.rs`).
 #[derive(Clone, Debug, Default)]
 pub struct SnapshotWorldView {
     pub players: Vec<PlayerSnapshot>,
@@ -95,6 +106,9 @@ pub struct SnapshotWorldView {
 }
 
 impl WorldView for SnapshotWorldView {
+    fn has_blocks(&self) -> bool {
+        !(self.blocks.is_empty() && self.surfaces.is_empty())
+    }
     fn block_id(&self, x: i32, y: i32, z: i32) -> Option<String> {
         self.blocks.get(&(x, y, z)).cloned()
     }

@@ -6,6 +6,7 @@
 
 pub mod commands;
 pub mod goals;
+mod live_world;
 mod navigation;
 mod perception;
 pub mod reload;
@@ -18,6 +19,7 @@ pub mod state;
 mod computer;
 mod ui_net;
 pub mod ui_players;
+mod watchdog;
 pub mod world_api;
 
 pub use commands::CommandSpec;
@@ -51,7 +53,7 @@ default_enabled = true
 "#;
 
 static PACKAGES: OnceLock<Mutex<Vec<ScriptPackage>>> = OnceLock::new();
-static RUNTIME: OnceLock<Arc<Mutex<LuauRuntime>>> = OnceLock::new();
+static RUNTIME: OnceLock<Result<Arc<Mutex<LuauRuntime>>, String>> = OnceLock::new();
 static INSPECT_ENTITY_CB: OnceLock<fn(u32, String)> = OnceLock::new();
 static PANEL_OP_CB: OnceLock<fn(String)> = OnceLock::new();
 
@@ -101,16 +103,12 @@ pub fn register_packages(packages: Vec<ScriptPackage>) {
 
 /// Initializes or returns the shared process-wide Luau runtime.
 pub fn runtime() -> Result<Arc<Mutex<LuauRuntime>>, String> {
-    if let Some(rt) = RUNTIME.get() {
-        return Ok(rt.clone());
-    }
-    let packages = package_store()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    let rt = Arc::new(Mutex::new(LuauRuntime::new(packages)?));
-    let _ = RUNTIME.set(rt.clone());
-    Ok(RUNTIME.get().cloned().unwrap_or(rt))
+    // Tried once: every hook asks.
+    let runtime = RUNTIME.get_or_init(|| {
+        let packages = package_store().lock().unwrap_or_else(|e| e.into_inner()).clone();
+        Ok(Arc::new(Mutex::new(LuauRuntime::new(packages)?)))
+    });
+    runtime.clone()
 }
 
 /// Reloads every mod's scripts, one mod's, or one of its script sets, while preserving entity
@@ -132,6 +130,52 @@ struct LuauEntityPart {
     kind: String,
 }
 
+/// The mob an entity event tells scripts about: `id`, `kind` and `data`, and where it is if the game can say.
+struct EventMob {
+    id: u32,
+    table: mlua::Table,
+    data: mlua::Table,
+    saved: EntityAiState,
+}
+
+impl EventMob {
+    fn new(rt: &LuauRuntime, id: u32, kind: &str) -> mlua::Result<Self> {
+        let states = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
+        let saved = states.entity_states.get(&id).cloned().unwrap_or_default();
+        drop(states);
+        let table = rt.lua().create_table()?;
+        let data = state::state_to_lua_table(rt.lua(), &saved)?;
+        table.set("id", id)?;
+        table.set("kind", kind)?;
+        table.set("data", &data)?;
+        Ok(Self { id, table, data, saved })
+    }
+
+    fn read(self, host: &dyn mod_api::Host, entity: mod_api::EntityRef) -> mlua::Result<Self> {
+        let [yaw, pitch] = entity.rotation(host).unwrap_or_default();
+        self.table.set("position", runtime::vec3_to_lua(entity.position(host).unwrap_or_default()))?;
+        self.table.set("yaw", yaw)?;
+        self.table.set("pitch", pitch)?;
+        self.table.set("baby", host.living(entity).and_then(|living| living.baby(host)).unwrap_or(false))?;
+        self.table.set("dimension", entity.level(host).and_then(|level| level.dimension().id(host)))?;
+        Ok(self)
+    }
+
+    /// Keeps what callbacks changed in `data`. The next flush saves it with the entity.
+    fn keep(&self, rt: &LuauRuntime) {
+        match state::lua_table_to_state(&self.data) {
+            Ok(state) if state != self.saved => {
+                let mut b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
+                b.social.restore(self.id, &state);
+                b.entity_states.insert(self.id, state);
+                b.dirty_states.insert(self.id);
+            }
+            Ok(_) => {}
+            Err(state::TooLarge) => rt.warn_once("mob.data of an event is too large to save; what it held before is kept".into()),
+        }
+    }
+}
+
 #[mod_api::horizon_part]
 impl EntityPart for LuauEntityPart {
     fn register_goals(&self, goals: &mut GoalRegistrar<'_>) {
@@ -144,13 +188,13 @@ impl EntityPart for LuauEntityPart {
                 .map(|ent| {
                     ent.goals
                         .iter()
-                        .map(|g| (ent.mod_id.clone(), g.priority, g.name.clone(), g.flags))
+                        .map(|g| (g.unit.clone(), g.priority, g.name.clone(), g.flags))
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default()
         };
         for (mod_id, priority, name, flags) in entries {
-            log::info!("[finality_lua] attached goal {name} (prio {priority}) to {}", self.kind);
+            log::debug!("[finality_lua] attached goal {name} (prio {priority}) to {}", self.kind);
             goals.add_goal(
                 priority,
                 LuauGoal::new(self.runtime.clone(), mod_id, self.kind.clone(), name, flags),
@@ -172,82 +216,38 @@ impl EntityPart for LuauEntityPart {
         } else {
             Some(LuauEntityPart::state(host, event.entity).unwrap_or_default())
         };
-        let (mod_id, func_opt, updated) = {
+        let updated = {
             let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-            let now = event.entity.level(host).and_then(|level| level.game_time(host));
-            rt.bridge().lock().unwrap_or_else(|e| e.into_inner()).scheduler.catch_up(now);
-            if let Some(init) = initial {
-                let mut bridge = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
-                bridge.social.restore(entity_id, &init);
-                bridge.entity_states.insert(entity_id, init);
+            let level = event.entity.level(host);
+            let now = level.and_then(|level| level.game_time(host));
+            {
+                let mut b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
+                b.scheduler.catch_up(now);
+                if let Some(init) = initial {
+                    b.social.restore(entity_id, &init);
+                    b.entity_states.insert(entity_id, init);
+                }
             }
-            let maybe_cb = {
-                let b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
-                b.registry
-                    .entities
-                    .get(event.kind)
-                    .and_then(|ent| {
-                        ent.on_tick.as_ref().and_then(|key| {
-                            rt.lua()
-                                .registry_value::<mlua::Function>(key)
-                                .ok()
-                                .map(|f| (ent.mod_id.clone(), f))
-                        })
-                    })
-            };
-            let Some((mod_id, func)) = maybe_cb else {
+            let callbacks = rt.callbacks(event.kind, |def| &def.on_tick);
+            if callbacks.is_empty() {
+                return;
+            }
+            let Ok(mob) = EventMob::new(&rt, entity_id, event.kind).and_then(|mob| mob.read(host, event.entity)) else {
                 return;
             };
-            let lua = rt.lua();
-            let pos = event.entity.position(host).unwrap_or([0.0; 3]);
-            let rot = event.entity.rotation(host).unwrap_or([0.0; 2]);
-            let state_snapshot = rt
-                .bridge()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .entity_states
-                .get(&entity_id)
-                .cloned()
-                .unwrap_or_default();
-            if let (Ok(mob_tbl), Ok(data_tbl)) = (
-                lua.create_table(),
-                state::state_to_lua_table(lua, &state_snapshot),
-            ) {
-                let _ = mob_tbl.set("id", entity_id);
-                let _ = mob_tbl.set("kind", event.kind);
-                let _ = mob_tbl.set("position", runtime::vec3_to_lua(pos));
-                let _ = mob_tbl.set("yaw", rot[0]);
-                let _ = mob_tbl.set("pitch", rot[1]);
-                let _ = mob_tbl.set("data", data_tbl.clone());
-                rt.call_isolated(&mod_id, &format!("{}::on_tick", event.kind), func, mob_tbl);
-                let next_state = state::lua_table_to_state(&data_tbl);
-                rt.bridge()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .entity_states
-                    .insert(entity_id, next_state.clone());
-                (mod_id, true, next_state)
-            } else {
-                (mod_id, false, EntityAiState::default())
-            }
+            rt.with_world(host, level, || {
+                for (unit, func) in callbacks {
+                    rt.call_isolated(&unit, &format!("{}::on_tick", event.kind), func, &mob.table);
+                }
+            });
+            mob.keep(&rt);
+            let b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
+            b.entity_states.get(&entity_id).cloned().unwrap_or_default()
         };
-        let _ = mod_id;
-        if func_opt {
-            if LuauEntityPart::edit_state(host, event.entity, |_, s| *s = updated).is_ok() {
-                let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-                rt.bridge()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .dirty_states
-                    .remove(&entity_id);
-            }
-        }
-        let actions = {
+        if LuauEntityPart::edit_state(host, event.entity, |_, s| *s = updated.clone()).is_ok() {
             let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-            let mut b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
-            b.scheduler.take_actions()
-        };
-        flush_actions(host, actions);
+            rt.bridge().lock().unwrap_or_else(|e| e.into_inner()).dirty_states.remove(&entity_id);
+        }
     }
 }
 
@@ -320,7 +320,10 @@ fn computer_event(host: &mut dyn ServerHost, event: &str, uuid: &str, block: &st
         let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
         let screen = state::json_to_lua_value(rt.lua(), screen);
         match (runtime::player_to_lua(rt.lua(), &snap), screen) {
-            (Ok(player), Ok(screen)) => rt.dispatch_event(event, Some(block), (player, screen, block)),
+            (Ok(table), Ok(screen)) => {
+                let call = || rt.dispatch_event(event, Some(block), (table, screen, block));
+                rt.with_world(host, player.level(host), call)
+            }
             _ => Vec::new(),
         }
     };
@@ -475,7 +478,7 @@ impl Hooks for FinalityLua {
                     Err(err) => log::warn!("[finality_lua] hot-reload skipped: {err}"),
                 }
             }
-            rt.tick_scheduler(Some(tick))
+            rt.with_world(host, None, || rt.tick_scheduler(Some(tick)))
         };
         if commands_changed {
             host.commands().refresh_commands();
@@ -501,7 +504,7 @@ impl Hooks for FinalityLua {
             let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
             rt.bridge().lock().unwrap_or_else(|e| e.into_inner()).ui.join(&snap.uuid, &snap.name);
             match runtime::player_to_lua(rt.lua(), &snap) {
-                Ok(player) => rt.dispatch_event("player_join", None, player),
+                Ok(table) => rt.with_world(host, player.level(host), || rt.dispatch_event("player_join", None, table)),
                 Err(_) => Vec::new(),
             }
         };
@@ -523,7 +526,7 @@ impl Hooks for FinalityLua {
                 b.ui.leave(&snap.uuid);
             }
             match runtime::player_to_lua(rt.lua(), &snap) {
-                Ok(player) => rt.dispatch_event("player_leave", None, player),
+                Ok(table) => rt.with_world(host, player.level(host), || rt.dispatch_event("player_leave", None, table)),
                 Err(_) => Vec::new(),
             }
         };
@@ -554,6 +557,12 @@ impl Hooks for FinalityLua {
 
     fn server_started(&self, host: &mut dyn ServerHost, _: &mut mod_api::ServerStartedEvent) {
         computer::start(host);
+        if let Ok(rt) = runtime() {
+            let time = host.levels().list_levels().first().and_then(|level| level.game_time(host));
+            let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+            let mut b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
+            b.scheduler.enter_world(time.unwrap_or(0).max(0) as u64);
+        }
     }
 
     fn server_stopped(&self, _: &mut dyn ServerHost, _: &mut mod_api::ServerStoppedEvent) {
@@ -630,7 +639,9 @@ impl Hooks for FinalityLua {
                 let snap = world_api::snapshot_player(host, p);
                 runtime::player_to_lua(rt.lua(), &snap).ok()
             });
-            rt.dispatch_command(event.command, event.source.permission().level(), player_tbl)
+            let level = event.command.dimension.id(host).and_then(|dimension| host.level(&dimension));
+            let permission = event.source.permission().level();
+            rt.with_world(host, level, || rt.dispatch_command(event.command, permission, player_tbl))
         };
         for line in feedback {
             let _ = host.commands().feedback(Text::literal(line));
@@ -667,31 +678,23 @@ impl Hooks for FinalityLua {
         }
         let actions = {
             let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
-            let maybe = {
-                let b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
-                b.registry.entities.get(event.kind).and_then(|ent| {
-                    ent.on_spawned.as_ref().and_then(|k| {
-                        rt.lua()
-                            .registry_value::<mlua::Function>(k)
-                            .ok()
-                            .map(|f| (ent.mod_id.clone(), f))
-                    })
-                })
-            };
-            if let Some((mod_id, func)) = maybe {
-                if let Ok(ev_tbl) = rt.lua().create_table() {
-                    let pos = host
-                        .entity(event.entity)
-                        .and_then(|e| e.position(host))
-                        .unwrap_or([0.0; 3]);
-                    let _ = ev_tbl.set("kind", event.kind);
-                    let _ = ev_tbl.set("position", runtime::vec3_to_lua(pos));
-                    let _ = ev_tbl.set("x", pos[0]);
-                    let _ = ev_tbl.set("y", pos[1]);
-                    let _ = ev_tbl.set("z", pos[2]);
-                    let _ = ev_tbl.set("natural", !event.loaded_from_disk);
-                    rt.call_isolated(&mod_id, &format!("{}::on_spawned", event.kind), func, ev_tbl);
-                }
+            let callbacks = rt.callbacks(event.kind, |def| &def.on_spawned);
+            if !callbacks.is_empty()
+                && let Ok(ev_tbl) = rt.lua().create_table()
+            {
+                let entity = host.entity(event.entity);
+                let pos = entity.and_then(|e| e.position(host)).unwrap_or([0.0; 3]);
+                let _ = ev_tbl.set("kind", event.kind);
+                let _ = ev_tbl.set("position", runtime::vec3_to_lua(pos));
+                let _ = ev_tbl.set("x", pos[0]);
+                let _ = ev_tbl.set("y", pos[1]);
+                let _ = ev_tbl.set("z", pos[2]);
+                let _ = ev_tbl.set("natural", !event.loaded_from_disk);
+                rt.with_world(host, entity.and_then(|e| e.level(host)), || {
+                    for (unit, func) in callbacks {
+                        rt.call_isolated(&unit, &format!("{}::on_spawned", event.kind), func, &ev_tbl);
+                    }
+                });
             }
             let mut b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
             b.scheduler.take_actions()
@@ -709,30 +712,18 @@ impl Hooks for FinalityLua {
             return mod_api::Flow::Continue;
         };
         let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
-        let maybe = {
-            let b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
-            b.registry.entities.get(event.kind).and_then(|ent| {
-                ent.on_hurt.as_ref().and_then(|k| {
-                    rt.lua()
-                        .registry_value::<mlua::Function>(k)
-                        .ok()
-                        .map(|f| (ent.mod_id.clone(), f))
-                })
-            })
-        };
-        if let Some((mod_id, func)) = maybe {
-            let lua = rt.lua();
-            if let (Ok(mob_tbl), Ok(hit_tbl)) = (lua.create_table(), lua.create_table()) {
-                let _ = mob_tbl.set("id", event.entity);
-                let _ = mob_tbl.set("kind", event.kind);
-                let _ = hit_tbl.set("causing", event.source.causing);
-                rt.call_isolated(
-                    &mod_id,
-                    &format!("{}::on_hurt", event.kind),
-                    func,
-                    (mob_tbl, hit_tbl),
-                );
+        let callbacks = rt.callbacks(event.kind, |def| &def.on_hurt);
+        if !callbacks.is_empty()
+            && let Ok(id) = u32::try_from(event.entity)
+            && let Ok(mob) = EventMob::new(&rt, id, event.kind)
+            && let Ok(hit_tbl) = rt.lua().create_table()
+        {
+            let _ = mob.table.set("position", runtime::vec3_to_lua(event.victim.position));
+            let _ = hit_tbl.set("causing", event.source.causing);
+            for (unit, func) in callbacks {
+                rt.call_isolated(&unit, &format!("{}::on_hurt", event.kind), func, (&mob.table, &hit_tbl));
             }
+            mob.keep(&rt);
         }
         mod_api::Flow::Continue
     }
@@ -747,29 +738,23 @@ impl Hooks for FinalityLua {
         };
         let actions = {
             let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
-            let maybe = {
-                let b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
-                b.registry.entities.get(event.kind).and_then(|ent| {
-                    ent.on_death.as_ref().and_then(|k| {
-                        rt.lua()
-                            .registry_value::<mlua::Function>(k)
-                            .ok()
-                            .map(|f| (ent.mod_id.clone(), f))
-                    })
-                })
-            };
-            if let Some((mod_id, func)) = maybe {
-                let lua = rt.lua();
-                if let (Ok(mob_tbl), Ok(cause_tbl)) = (lua.create_table(), lua.create_table()) {
-                    let _ = mob_tbl.set("id", event.entity);
-                    let _ = mob_tbl.set("kind", event.kind);
-                    let _ = cause_tbl.set("causing", event.source.causing);
-                    rt.call_isolated(
-                        &mod_id,
-                        &format!("{}::on_death", event.kind),
-                        func,
-                        (mob_tbl, cause_tbl),
-                    );
+            let callbacks = rt.callbacks(event.kind, |def| &def.on_death);
+            if !callbacks.is_empty()
+                && let Ok(mob) = EventMob::new(&rt, event.entity, event.kind)
+                && let Ok(cause_tbl) = rt.lua().create_table()
+            {
+                let entity = host.entity(event.entity);
+                let mob = match entity {
+                    Some(entity) => mob.read(host, entity).ok(),
+                    None => Some(mob),
+                };
+                let _ = cause_tbl.set("causing", event.source.causing);
+                if let Some(mob) = mob {
+                    rt.with_world(host, entity.and_then(|e| e.level(host)), || {
+                        for (unit, func) in callbacks {
+                            rt.call_isolated(&unit, &format!("{}::on_death", event.kind), func, (&mob.table, &cause_tbl));
+                        }
+                    });
                 }
             }
             let mut b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
@@ -794,71 +779,43 @@ impl Hooks for FinalityLua {
         let Ok(rt) = runtime() else {
             return None;
         };
+        let mut handled = false;
         let actions = {
             let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
             let lua = rt.lua();
-            let mut result_actions = Vec::new();
-            let maybe = {
-                let b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
-                b.registry.entities.get(event.kind).and_then(|ent| {
-                    ent.on_interact.as_ref().and_then(|k| {
-                        lua.registry_value::<mlua::Function>(k)
-                            .ok()
-                            .map(|f| (ent.mod_id.clone(), f))
-                    })
-                })
+            let server: &dyn ServerHost = server;
+            let who = server.players().acting_player();
+            let player = who.and_then(|p| runtime::player_to_lua(lua, &world_api::snapshot_player(server, p)).ok());
+            let player = player.map_or(mlua::Value::Nil, mlua::Value::Table);
+            let id = u32::try_from(event.entity).ok()?;
+            let entity = server.entity(id);
+            let mob = EventMob::new(&rt, id, event.kind).and_then(|mob| match entity {
+                Some(entity) => mob.read(server, entity),
+                None => Ok(mob),
+            });
+            let (Ok(mob), Ok(held)) = (mob, lua.create_table()) else {
+                return None;
             };
-            if let Some((mod_id, func)) = maybe {
-                if let (Ok(mob_tbl), Ok(held_tbl)) = (lua.create_table(), lua.create_table()) {
-                    let _ = mob_tbl.set("id", event.entity);
-                    let _ = mob_tbl.set("kind", event.kind);
-                    if let Some(stack) = event.stack {
-                        let _ = held_tbl.set("item", stack.item().id(server));
-                    }
-                    let player_val = server
-                        .players()
-                        .acting_player()
-                        .and_then(|p| {
-                            let snap = world_api::snapshot_player(server, p);
-                            runtime::player_to_lua(lua, &snap).ok()
-                        })
-                        .map(mlua::Value::Table)
-                        .unwrap_or(mlua::Value::Nil);
-                    rt.call_isolated(
-                        &mod_id,
-                        &format!("{}::on_interact", event.kind),
-                        func,
-                        (mob_tbl, player_val, held_tbl),
-                    );
-                }
+            if let Some(stack) = event.stack {
+                let _ = held.set("item", stack.item().id(server));
             }
-            if let Ok(ent_tbl) = lua.create_table() {
-                let _ = ent_tbl.set("id", event.entity);
-                let _ = ent_tbl.set("kind", event.kind);
-                if let Ok(held_tbl) = lua.create_table() {
-                    if let Some(stack) = event.stack {
-                        let _ = held_tbl.set("item", stack.item().id(server));
-                    }
-                    let player_val = server
-                        .players()
-                        .acting_player()
-                        .and_then(|p| {
-                            let snap = world_api::snapshot_player(server, p);
-                            runtime::player_to_lua(lua, &snap).ok()
-                        })
-                        .map(mlua::Value::Table)
-                        .unwrap_or(mlua::Value::Nil);
-                    result_actions = rt.dispatch_event(
-                        "entity_interact",
-                        Some(event.kind),
-                        (event.dimension, ent_tbl, player_val, held_tbl),
-                    );
+            let actions = rt.with_world(server, entity.and_then(|e| e.level(server)), || {
+                for (unit, func) in rt.callbacks(event.kind, |def| &def.on_interact) {
+                    let args = (&mob.table, &player, &held);
+                    let answer = rt.call_isolated(&unit, &format!("{}::on_interact", event.kind), func, args);
+                    handled |= matches!(answer, Some(mlua::Value::Boolean(true)));
                 }
-            }
-            result_actions
+                rt.dispatch_event(
+                    "entity_interact",
+                    Some(event.kind),
+                    (event.dimension, mob.table.clone(), player.clone(), held.clone()),
+                )
+            });
+            mob.keep(&rt);
+            actions
         };
         flush_actions(server, actions);
-        if INSPECT_FIRED.with(|f| f.replace(false)) {
+        if INSPECT_FIRED.with(|f| f.replace(false)) || handled {
             Some(mod_api::InteractionResult::Success)
         } else {
             None
@@ -880,7 +837,7 @@ impl Hooks for FinalityLua {
             rt.bridge().lock().unwrap_or_else(|e| e.into_inner()).scheduler.catch_up(now);
             let snap = world_api::snapshot_player(server, event.player);
             if let Ok(p_tbl) = runtime::player_to_lua(lua, &snap) {
-                rt.dispatch_event("player_tick", None, p_tbl)
+                rt.with_world(server, event.player.level(server), || rt.dispatch_event("player_tick", None, p_tbl))
             } else {
                 Vec::new()
             }
@@ -909,6 +866,7 @@ impl Hooks for FinalityLua {
             let lua = rt.lua();
             if let Ok(item_tbl) = lua.create_table() {
                 let _ = item_tbl.set("id", item_id.as_str());
+                let level = server.players().acting_player().and_then(|p| p.level(server));
                 let player_val = server
                     .players()
                     .acting_player()
@@ -918,7 +876,9 @@ impl Hooks for FinalityLua {
                     })
                     .map(mlua::Value::Table)
                     .unwrap_or(mlua::Value::Nil);
-                rt.dispatch_event("item_use", Some(item_id.as_str()), (item_tbl, player_val))
+                rt.with_world(server, level, || {
+                    rt.dispatch_event("item_use", Some(item_id.as_str()), (item_tbl, player_val))
+                })
             } else {
                 Vec::new()
             }

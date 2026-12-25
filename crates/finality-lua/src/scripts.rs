@@ -24,6 +24,8 @@ pub struct LoadedScript {
     pub module_name: String,
     pub archive_path: String,
     pub source: String,
+    /// Why the file could not be read. Only whoever loads it is told.
+    pub unreadable: Option<String>,
 }
 
 impl LoadedScript {
@@ -86,40 +88,44 @@ impl ScriptBundle {
     }
 }
 
-/// Loads all `scripts/*.luau` and `scripts/*.lua` files from each package.
-pub fn load_bundle(packages: &[ScriptPackage]) -> Result<ScriptBundle, String> {
+/// Loads all `scripts/*.luau` and `scripts/*.lua` files from each package. What can't be read becomes an error of the
+/// script it is, or of the mod's `init` for a whole package, and stops no other mod.
+pub fn load_bundle(packages: &[ScriptPackage]) -> ScriptBundle {
     let mut bundle = ScriptBundle::default();
 
     for pkg in packages {
         let files = if pkg.path.is_dir() {
-            read_folder_scripts(&pkg.path)?
+            read_folder_scripts(&pkg.path)
         } else if pkg.path.is_file() {
-            read_zip_scripts(&pkg.path)?
+            read_zip_scripts(&pkg.path)
         } else {
             continue;
         };
+        let files = files.unwrap_or_else(|err| vec![("scripts/init.luau".to_owned(), Err(err))]);
 
         for (rel_path, source) in files {
             let Some(module_name) = script_module_name(&rel_path) else {
                 continue;
             };
             let key = format!("{}:{module_name}", pkg.mod_id);
+            let (source, unreadable) = match source {
+                Ok(source) => (source, None),
+                Err(err) => (String::new(), Some(err)),
+            };
             bundle.modules.insert(
                 key,
-                LoadedScript {
-                    mod_id: pkg.mod_id.clone(),
-                    module_name,
-                    archive_path: rel_path,
-                    source,
-                },
+                LoadedScript { mod_id: pkg.mod_id.clone(), module_name, archive_path: rel_path, source, unreadable },
             );
         }
 
         bundle.package_order.push(pkg.mod_id.clone());
     }
 
-    Ok(bundle)
+    bundle
 }
+
+/// A script's path in its package, and its text or why it could not be read.
+type ScriptFile = (String, Result<String, String>);
 
 /// Converts `"scripts/foo/bar.luau"` -> `Some("foo/bar")`.
 fn script_module_name(rel_path: &str) -> Option<String> {
@@ -134,7 +140,7 @@ fn script_module_name(rel_path: &str) -> Option<String> {
     Some(stem.to_owned())
 }
 
-fn read_folder_scripts(root: &Path) -> Result<Vec<(String, String)>, String> {
+fn read_folder_scripts(root: &Path) -> Result<Vec<ScriptFile>, String> {
     let scripts_dir = root.join("scripts");
     if !scripts_dir.is_dir() {
         return Ok(Vec::new());
@@ -145,7 +151,7 @@ fn read_folder_scripts(root: &Path) -> Result<Vec<(String, String)>, String> {
     Ok(out)
 }
 
-fn walk_scripts(root: &Path, dir: &Path, out: &mut Vec<(String, String)>) -> Result<(), String> {
+fn walk_scripts(root: &Path, dir: &Path, out: &mut Vec<ScriptFile>) -> Result<(), String> {
     let entries = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -166,14 +172,14 @@ fn walk_scripts(root: &Path, dir: &Path, out: &mut Vec<(String, String)>) -> Res
                 .map_err(|e| e.to_string())?
                 .to_string_lossy()
                 .replace('\\', "/");
-            let source = fs::read_to_string(&path).map_err(|e| format!("{rel}: {e}"))?;
+            let source = fs::read_to_string(&path).map_err(|e| format!("{rel}: {e}"));
             out.push((rel, source));
         }
     }
     Ok(())
 }
 
-fn read_zip_scripts(path: &Path) -> Result<Vec<(String, String)>, String> {
+fn read_zip_scripts(path: &Path) -> Result<Vec<ScriptFile>, String> {
     let file = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut out = Vec::new();
@@ -193,10 +199,8 @@ fn read_zip_scripts(path: &Path) -> Result<Vec<(String, String)>, String> {
             continue;
         }
         let mut source = String::new();
-        entry
-            .read_to_string(&mut source)
-            .map_err(|e| format!("{name}: {e}"))?;
-        out.push((name, source));
+        let read = entry.read_to_string(&mut source).map_err(|e| format!("{name}: {e}"));
+        out.push((name, read.map(|_| source)));
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(out)
