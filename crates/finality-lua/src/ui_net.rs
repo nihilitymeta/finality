@@ -147,10 +147,12 @@ impl IPayloadHandler for FromClient {
 
 /// Server: runs the waiting UI events of these players, each for as long as their time in this tick lasts.
 fn run_events(host: &mut dyn ServerHost, rt: &Mutex<LuauRuntime>, players: &[PlayerRef]) {
-    let players: Vec<_> = players.iter().map(|player| crate::world_api::snapshot_player(host, *player)).collect();
     let game_actions = {
         let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
-        players.iter().for_each(|player| rt.run_player_events(player));
+        for player in players {
+            let snapshot = crate::world_api::snapshot_player(host, *player);
+            rt.with_world(host, player.level(host), || rt.run_player_events(&snapshot));
+        }
         let actions = rt.bridge().lock().unwrap_or_else(|e| e.into_inner()).scheduler.take_actions();
         actions
     };

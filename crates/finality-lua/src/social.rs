@@ -236,8 +236,11 @@ impl SocialWorld {
         self.remove(id);
         if state.json.contains(KEY)
             && let Some(value) = state.to_map().remove(KEY)
-            && let Ok(profile) = serde_json::from_value::<Profile>(value)
+            && let Ok(mut profile) = serde_json::from_value::<Profile>(value)
         {
+            let groups = std::mem::take(&mut profile.groups);
+            let slot = |slot: String| crate::state::saved_text_key(&slot).to_owned();
+            profile.groups = groups.into_iter().map(|(name, id)| (slot(name), id)).collect();
             self.profiles.insert(id, Arc::new(profile));
         }
     }
@@ -477,8 +480,8 @@ pub(crate) fn install<'s, 'env: 's>(
                 None
             };
             let source = profile(lua, data)?.raw_get::<String>("id")?;
-            let mut b = bridge.lock().unwrap();
-            let tick = b.scheduler.game_time();
+            let tick = bridge.lock().unwrap().scheduler.game_time();
+            // Not locked while reading: the report may run code of its own.
             let report = match options.get::<Option<Table>>("report")? {
                 Some(t) => match parse_report(&t, &source, tick)? {
                     Some(report) => Some(report),
@@ -486,6 +489,7 @@ pub(crate) fn install<'s, 'env: 's>(
                 },
                 None => None,
             };
+            let mut b = bridge.lock().unwrap();
             let world = &mut b.social;
             let start = world.frame + 1;
             if world.signals.len() >= MAX_SIGNALS
@@ -715,7 +719,7 @@ mod tests {
             assert(not pcall(function() mob:group_neighbors("family",65) end))
         "#,
         )?;
-        let nbt = lua_table_to_state(&sender).encode_nbt().unwrap();
+        let nbt = lua_table_to_state(&sender).unwrap().encode_nbt().unwrap();
         let restored = EntityAiState::decode_nbt(&nbt).unwrap();
         let loaded = state_to_lua_table(&lua, &restored)?;
         let publish = || {
@@ -848,6 +852,24 @@ mod tests {
             subject=r.subject, observed=r.observed, origin=r.origin,
             incident=r.incident, confidence=r.confidence * 0.7, hops=r.hops + 1}})
     "#;
+
+    /// Reading a report may run the script's code, which may ask for the time: that needs the bridge.
+    #[test]
+    fn a_report_that_runs_code_does_not_wait_for_itself() -> Result<()> {
+        let rig = Rig::new();
+        rig.time(100);
+        let bridge = rig.bridge.clone();
+        let ticks = rig.lua.create_function(move |_, ()| Ok(bridge.lock().unwrap().scheduler.game_time()))?;
+        rig.lua.globals().set("ticks", ticks)?;
+        let script = r#"
+            local fields = { subject = vector.create(1, 2, 3), incident = "wolf-1" }
+            local report = setmetatable({}, { __index = function(_, key)
+                return if key == "observed" then ticks() - 5 else fields[key]
+            end })
+            assert(mob:emit_signal("danger", { report = report }))
+        "#;
+        rig.run(&rig.animal(), level(DimensionKey::OVERWORLD), 0., "demo", script)
+    }
 
     #[test]
     fn report_keeps_subject_apart_from_caller_and_validates_fields() -> Result<()> {

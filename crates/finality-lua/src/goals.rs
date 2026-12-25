@@ -8,11 +8,13 @@
 use crate::runtime::{
     LuauRuntime, hit_to_lua, player_to_lua, value_to_vec3, vec3_to_lua,
 };
-use crate::state::{lua_table_to_state, state_to_lua_table};
+use crate::reload::mod_of;
+use crate::state::{EntityAiState, TooLarge, lua_table_to_state, state_to_lua_table};
 use crate::sight::{BUDGET_MESSAGE, SightScan};
 use crate::world_api::{collect_nearby, collect_players, is_opaque_block_id, merge_nearby, surface_height_at};
 use mlua::{Function, Table, Value};
 use mod_api::{BlockKey, Goal, GoalContext, GoalFlags};
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 /// Snapshot of a goal action buffer flushed into `GoalContext` right after a Luau callback.
@@ -36,7 +38,7 @@ pub struct LuauGoal {
     static_name: &'static str,
     flags: GoalFlags,
     /// Instance-local transient state serialized per-mob across ticks (never saved to NBT).
-    instance_fields: String,
+    instance_fields: EntityAiState,
     /// Last runtime generation this instance synced against (enables seamless hot-reload).
     generation: u64,
 }
@@ -50,7 +52,7 @@ impl LuauGoal {
         flags: GoalFlags,
     ) -> Self {
         let generation = runtime.lock().unwrap().generation();
-        let static_name: &'static str = Box::leak(goal_name.clone().into_boxed_str());
+        let static_name = interned(&goal_name);
         Self {
             runtime,
             mod_id,
@@ -58,7 +60,7 @@ impl LuauGoal {
             goal_name,
             static_name,
             flags,
-            instance_fields: "{}".to_owned(),
+            instance_fields: EntityAiState::default(),
             generation,
         }
     }
@@ -74,11 +76,13 @@ impl LuauGoal {
         // Look up the current generation's goal definition table.
         let def_table: Table = {
             let b = rt.bridge().lock().unwrap();
-            let ent = b.registry.entities.get(&self.entity_kind)?;
-            if self.mod_id != ent.mod_id {
-                self.mod_id.clone_from(&ent.mod_id);
+            let goals = &b.registry.entities.get(&self.entity_kind)?.goals;
+            // A reload may have moved the goal to or from a script set of its mod.
+            let named = || goals.iter().filter(|g| g.name == self.goal_name);
+            let goal = named().find(|g| g.unit == self.mod_id).or_else(|| named().find(|g| mod_of(&g.unit) == mod_of(&self.mod_id)))?;
+            if self.mod_id != goal.unit {
+                self.mod_id = goal.unit.clone();
             }
-            let goal = ent.goals.iter().find(|g| g.name == self.goal_name)?;
             lua.registry_value::<Table>(&goal.definition).ok()?
         };
         let Ok(func) = def_table.get::<Function>(method) else {
@@ -87,19 +91,10 @@ impl LuauGoal {
 
         // Build fresh `self` table inheriting methods from the current goal definition,
         // overlaying this goal instance's transient fields.
-        let instance_table = lua.create_table().ok()?;
+        let instance_table = state_to_lua_table(lua, &self.instance_fields).ok()?;
         if let Ok(mt) = lua.create_table() {
             let _ = mt.set("__index", def_table.clone());
             let _ = instance_table.set_metatable(Some(mt));
-        }
-        if let Ok(serde_json::Value::Object(map)) =
-            serde_json::from_str::<serde_json::Value>(&self.instance_fields)
-        {
-            for (k, v) in map {
-                if let Ok(lv) = crate::state::json_to_lua_value(lua, &v) {
-                    let _ = instance_table.set(k.as_str(), lv);
-                }
-            }
         }
 
         // Snapshot core mob properties from `GoalContext`.
@@ -147,8 +142,7 @@ impl LuauGoal {
             })
         };
 
-        let eye_pos = [pos[0], pos[1] + 1.2, pos[2]];
-        let eyes = entity.eye_position(host).unwrap_or(eye_pos);
+        let eyes = entity.eye_position(host).unwrap_or([pos[0], pos[1] + 1.2, pos[2]]);
         let facing = entity.view_vector(host);
 
         let pop = population.as_ref();
@@ -163,6 +157,7 @@ impl LuauGoal {
         // `lua.scope` safely borrows `host` for the exact duration of this callback.
         let result = lua
             .scope(|scope| {
+                crate::live_world::install(scope, rt.live(), host, level_opt)?;
                 let mob_table = lua.create_table()?;
                 mob_table.set("id", entity_id)?;
                 mob_table.set("kind", self.entity_kind.as_str())?;
@@ -246,7 +241,7 @@ impl LuauGoal {
                         let Some(lvl) = level_opt else { return Ok(Value::Nil) };
                         let hit = sight
                             .cast(
-                                eye_pos,
+                                eyes,
                                 target,
                                 |p| lvl.block(host, p),
                                 |b| is_opaque_block_id(&b.id(host)),
@@ -265,7 +260,7 @@ impl LuauGoal {
                         let Some(lvl) = level_opt else { return Ok(false) };
                         sight
                             .cast(
-                                eye_pos,
+                                eyes,
                                 target,
                                 |p| lvl.block(host, p),
                                 |b| is_opaque_block_id(&b.id(host)),
@@ -381,9 +376,13 @@ impl LuauGoal {
             })
             .ok()
             .flatten();
+        crate::live_world::clear(rt.live());
 
         // Persist updated `mob.data` back to bridge state store and mark dirty if changed.
-        let updated_state = lua_table_to_state(&data_table);
+        let updated_state = lua_table_to_state(&data_table).unwrap_or_else(|TooLarge| {
+            rt.warn_once(format!("{}: mob.data of a {} is too large to save; what it held before is kept", self.mod_id, self.entity_kind));
+            saved_state.clone()
+        });
         if updated_state != saved_state {
             let mut b = rt.bridge().lock().unwrap();
             b.social.restore(entity_id, &updated_state);
@@ -392,12 +391,12 @@ impl LuauGoal {
         }
 
         // Persist transient instance fields (`self.*`) across ticks of this goal object.
-        if let Some(serde_json::Value::Object(map)) =
-            crate::state::lua_value_to_json(&Value::Table(instance_table))
-        {
-            if let Ok(json) = serde_json::to_string(&serde_json::Value::Object(map)) {
-                self.instance_fields = json;
-            }
+        match lua_table_to_state(&instance_table) {
+            Ok(fields) => self.instance_fields = fields,
+            Err(TooLarge) => rt.warn_once(format!(
+                "{}: `self` of goal {} is too large to keep; keep large tables in a local of the script",
+                self.mod_id, self.goal_name
+            )),
         }
 
         // Apply buffered `GoalContext` commands.
@@ -482,12 +481,27 @@ fn parse_entity_id(target: &Value) -> mlua::Result<u32> {
         .ok_or_else(|| mlua::Error::runtime("expected an entity, player or entity id"))
 }
 
+/// The first of three numbers. `as_f64` alone refuses whole ones.
+fn x_coordinate(value: &Value) -> mlua::Result<f64> {
+    let whole = || value.as_i64().map(|x| x as f64);
+    value.as_f64().or_else(whole).ok_or_else(|| mlua::Error::runtime("expected number for x coordinate"))
+}
+
+/// `name` for as long as the game runs. There are as many as goals in the scripts, not as mobs.
+fn interned(name: &str) -> &'static str {
+    static NAMES: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
+    let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(known) = names.get(name) {
+        return known;
+    }
+    let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
+    names.insert(leaked);
+    leaked
+}
+
 fn parse_pos_args(a: Value, b: Option<f64>, c: Option<f64>) -> mlua::Result<[f64; 3]> {
     if let (Some(y), Some(z)) = (b, c) {
-        let x = a
-            .as_f64()
-            .ok_or_else(|| mlua::Error::runtime("expected number for x coordinate"))?;
-        Ok([x, y, z])
+        Ok([x_coordinate(&a)?, y, z])
     } else {
         value_to_vec3(&a)
     }
@@ -500,12 +514,28 @@ fn parse_nav_args(
     d: Option<f64>,
 ) -> mlua::Result<([f64; 3], f64)> {
     match (c, d) {
-        (Some(z), Some(speed)) => {
-            let x = a
-                .as_f64()
-                .ok_or_else(|| mlua::Error::runtime("expected x coordinate"))?;
-            Ok(([x, b, z], speed))
-        }
+        (Some(z), Some(speed)) => Ok(([x_coordinate(&a)?, b, z], speed)),
         _ => Ok((value_to_vec3(&a)?, b)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coordinates_may_be_whole_numbers() {
+        let lua = mlua::Lua::new();
+        for (script, expected) in [("return 10, 64, -3", [10.0, 64.0, -3.0]), ("return 10.5, 64, 3", [10.5, 64.0, 3.0])] {
+            let (a, b, c) = lua.load(script).eval::<(Value, Option<f64>, Option<f64>)>().unwrap();
+            assert_eq!(parse_pos_args(a.clone(), b, c).unwrap(), expected);
+            assert_eq!(parse_nav_args(a, b.unwrap(), c, Some(1.0)).unwrap(), (expected, 1.0));
+        }
+        assert!(parse_pos_args(Value::Boolean(true), Some(1.0), Some(2.0)).is_err());
+    }
+
+    #[test]
+    fn a_name_is_kept_once() {
+        assert!(std::ptr::eq(interned("graze"), interned(&"graze".to_owned())));
     }
 }

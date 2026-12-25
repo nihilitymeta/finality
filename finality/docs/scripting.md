@@ -31,6 +31,8 @@ It stays **headless** (no `egui`, `wgpu`, or `winit` dependency). For the UI/dev
 | `src/goals.rs` | `LuauGoal` implementing `mod_api::Goal`, `mob` proxy (`data`, `jump`, `look_at`, `navigate_to`, `delta_movement`, `attack`, senses, raycasting) |
 | `src/navigation.rs` | Goal-only reachability snapshots, bounded cover candidate shortlist and destination scoring through `finality-nav` |
 | `src/sight.rs` | Per-callback ray budget (32) and shared read caches behind `mob:has_line_of_sight`, `mob:raycast_blocks` and `mob:can_see` |
+| `src/live_world.rs` | `horizon.block`, `surface_height`, `raycast`, `raycast_blocks`, `has_line_of_sight`: live reads while a callback runs |
+| `src/watchdog.rs` | Time and memory limits of scripts |
 | `src/world_api.rs` | `WorldView` / `SnapshotWorldView`, `surface_height_at` (world-space Y from `Heightmap::MotionBlocking`), `raycast_blocks` & `has_line_of_sight` over `finality-nav`'s shared DDA |
 | `src/state.rs` | `EntityAiState` (`Wire`) and `AI_STATE_ATTACHMENT` (`finality_lua:state`) with native nested NBT <-> JSON <-> Luau conversion |
 | `src/scripts.rs` | Script discovery/loading from mod folders and `.hmod` archives |
@@ -63,7 +65,7 @@ M:script_set("panels", "ui/panels")
 - A set owns everything its scripts register: goals, events, commands, `horizon.after` timers, panel listeners and `horizon.ui` windows. Reloading it clears and re-runs just that.
 - Scripts in no set belong to the mod as a whole. Editing one reloads the whole mod; reloading a set leaves them, and their local state, alone.
 - Whatever depends on the reloaded scripts reloads too: sets or mods that `require` one of them, and those scripting the same entity type. Keep one entity type's scripts in one set, and put helpers that several sets use outside the sets.
-- A script that doesn't parse leaves the running version in place. One that fails while running stops its own set (or its mod, outside a set) until it is fixed; this also goes for launch, except that entity types a mod could not register then need a restart. Both are reported once, in chat for the command and in the log for saved files.
+- A script that doesn't parse, or can't be read (it must be UTF-8), leaves the running version in place. One that fails while running stops its own set (or its mod, outside a set) until it is fixed; this also goes for launch, except that entity types a mod could not register then need a restart. Both are reported once, in chat for the command and in the log for saved files.
 - Saved entity state is kept. New goals attach to mobs that spawn or load afterwards. Commands a reload adds or removes reach players right away.
 
 ## Melee attacks
@@ -88,6 +90,29 @@ end,
   One callback deals one blow: the last `attack` counts.
 - Nothing happens if the target is gone, is the mob itself, or is one the mob may not attack (a creative player, for
   example). A player is only found if it is the one the game has this mob look at on that tick.
+
+## Reading the world
+
+| Function | Answers |
+| --- | --- |
+| `horizon.block(x, y, z)` | the block's id, nil where nothing is loaded |
+| `horizon.surface_height(x, z)` | height of the ground |
+| `horizon.raycast(player, range)` | what a player looks at, by name or UUID |
+| `horizon.raycast_blocks(from, to)` | the first opaque block in between |
+| `horizon.has_line_of_sight(from, to)` | whether there is none |
+
+They read the world as it is, in the dimension of the mob or player the callback is about, else in the Overworld. All
+but `raycast` take a dimension as last argument (`"minecraft:the_nether"`). The game closes
+dimensions nobody is in; there, as in a chunk that is not loaded, nothing can be read. A ray is at most 256 blocks long
+and ends where nothing is loaded. They raise an error while scripts load and in `on_hurt`, where there is no world to read.
+
+In a goal, prefer `mob:block`, `mob:has_line_of_sight` and `mob:raycast_blocks`: those share what they read between rays.
+
+## Entity callbacks
+
+The `mob` of `E:on_tick`, `on_hurt`, `on_interact` and `on_death` has `id`, `kind`, `data` and `position`, and except in
+`on_hurt` also `yaw`, `pitch`, `baby` and `dimension`. It has no methods. Changes to `data` are saved, as in a goal.
+Return `true` from `on_interact` if that was all: the game then does nothing more with the click.
 
 ## Reachable destinations
 
@@ -217,10 +242,12 @@ Example: [`finality/examples/custom_ui/`](../examples/custom_ui/README.md).
 
 ## Persistence & runtime quirks
 
-- **Per-mob persistent state (`mob.data`):** stored in native nested NBT under `finality_lua:state` (`copy_on_death = false`, `sync = false`). Functions, threads, userdata, and buffers are stripped on encode.
+- **Per-mob persistent state (`mob.data`):** stored in native nested NBT under `finality_lua:state` (`copy_on_death = false`, `sync = false`). Functions, threads, userdata, and buffers are stripped on encode, and so is a table inside itself (`node.next.prev`). Keys keep their type: `{ [42] = true }` has the number 42 again, written as `"#42"` in the NBT. A table of more than 50,000 values is refused with a warning, and what was saved before stays. The same goes for `self` in a goal.
 - **Dirty-state flushing:** `general_entity_tick` only fires for mod/content entity types, not vanilla mobs. `dirty_states` are flushed on `server_tick` and hydrated on `entity_join_level` so vanilla mob state persists across server restarts too.
 - **Goal vs. tick ordering:** on mod entity types, `Goal` callbacks run before `general_entity_tick` in the same tick; `general_entity_tick` must not overwrite `entity_states` if the entity is already loaded in memory.
 - **What `mob:nearby()` and `mob:nearest()` see:** mobs come from a snapshot taken when their level's last tick ended, since the game has lent its mob list to the goals while they run. Everything else (players, items, projectiles) is read live.
+- **Limits:** a callback, or a script that is loading, may run for 5 seconds and take 256 MiB more memory. One that goes beyond is stopped, and nothing of its mod (or script set) runs until it is reloaded.
+- **Several mods on one entity type:** each has its own goals and callbacks and all of them run, in load order. Within a mod, a second `E:goals` or `E:on_tick` replaces the first.
 - **`_G` is read-only:** Luau sandboxing freezes globals; share state across scripts via returned module tables, not `rawset(_G, ...)`.
 - **`entity_interact` argument order:** listeners receive `(dimension, mob, player, held)`.
 - **`horizon.ticks()`:** alias for `horizon.game_time()` backed by persistent world game time. It is already up to date in goals, `on_tick` and `player_tick`, so it goes up by one between ticks.

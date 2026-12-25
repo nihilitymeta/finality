@@ -48,7 +48,7 @@ export type Mob = {
     in_water: boolean,
     navigation_done: boolean,
     nearest_player: PlayerInfo?,
-    data: { [string]: any },
+    data: { [any]: any },
     block: (self: Mob, x: number, y: number, z: number) -> string?,
     surface_height: (self: Mob, x: number, z: number) -> number?,
     nearby: (self: Mob, range: number?) -> { NearbyEntity },
@@ -194,14 +194,29 @@ export type GoalDef = {
     every: (self: any, timer_name: string, interval_ticks: number) -> boolean,
 }
 
+-- The mob of an `on_...` callback or an `entity_interact` event. It has no methods: those need a goal. Changes to
+-- `data` are kept, except in `on_death`.
+export type EventMob = {
+    id: number,
+    kind: string,
+    data: { [any]: any },
+    position: vector?,
+    -- Not in `on_hurt`:
+    yaw: number?,
+    pitch: number?,
+    baby: boolean?,
+    dimension: string?,
+}
+
 export type EntityBuilder = {
     kind: string,
     goals: (self: EntityBuilder, defs: { { any } }) -> (),
     on_spawned: (self: EntityBuilder, cb: (ev: { kind: string, position: vector, x: number, y: number, z: number, natural: boolean }) -> ()) -> (),
-    on_tick: (self: EntityBuilder, cb: (mob: Mob) -> ()) -> (),
-    on_hurt: (self: EntityBuilder, cb: (mob: Mob, hit: { causing: number }) -> ()) -> (),
-    on_interact: (self: EntityBuilder, cb: (mob: Mob, player: PlayerInfo?, held: { item: string? }) -> boolean?) -> (),
-    on_death: (self: EntityBuilder, cb: (mob: Mob, cause: { causing: number }) -> ()) -> (),
+    on_tick: (self: EntityBuilder, cb: (mob: EventMob) -> ()) -> (),
+    on_hurt: (self: EntityBuilder, cb: (mob: EventMob, hit: { causing: number }) -> ()) -> (),
+    -- True: the interaction is dealt with, and the game does nothing more with it.
+    on_interact: (self: EntityBuilder, cb: (mob: EventMob, player: PlayerInfo?, held: { item: string? }) -> boolean?) -> (),
+    on_death: (self: EntityBuilder, cb: (mob: EventMob, cause: { causing: number }) -> ()) -> (),
 }
 
 export type ModHandle = {
@@ -404,12 +419,15 @@ export type HorizonApi = {
     game_time: () -> number,
     ticks: () -> number,
     after: (ticks: number, cb: () -> ()) -> (),
-    block: (x: number, y: number, z: number) -> string?,
-    surface_height: (x: number, z: number) -> number?,
     players: () -> { PlayerInfo },
-    raycast: (player_key: string, range: number) -> RaycastHit?,
-    raycast_blocks: (from: vector, to: vector) -> RaycastHit?,
-    has_line_of_sight: (from: vector, to: vector) -> boolean,
+    -- The world as it is now. Without `dimension` (such as "minecraft:the_nether") the one the callback's mob or player
+    -- is in, otherwise the Overworld. An error while scripts load and in `on_hurt`, where there is no world to read.
+    -- Rays are at most 256 blocks long, and end where nothing is loaded.
+    block: (x: number, y: number, z: number, dimension: string?) -> string?,
+    surface_height: (x: number, z: number, dimension: string?) -> number?,
+    raycast: (player: string, range: number) -> RaycastHit?, -- from a player's eyes, by name or UUID
+    raycast_blocks: (from: vector, to: vector, dimension: string?) -> RaycastHit?,
+    has_line_of_sight: (from: vector, to: vector, dimension: string?) -> boolean,
     action_bar: (who: string, text: string) -> (),
     title: (who: string, slot: string, text: string) -> (),
     summon: ((dimension: string, kind: string, pos: vector) -> ())

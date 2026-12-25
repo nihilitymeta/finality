@@ -72,6 +72,14 @@ impl Scheduler {
         self.game_time = self.game_time.max(world_time.unwrap_or(0).max(0) as u64);
     }
 
+    /// Another world, whose time is `world_time`: timers that wait go on waiting as long as they had left.
+    pub fn enter_world(&mut self, world_time: u64) {
+        for task in &mut self.tasks {
+            task.due_tick = world_time.saturating_add(task.due_tick.saturating_sub(self.game_time));
+        }
+        self.game_time = world_time;
+    }
+
     pub fn advance_one_tick(&mut self) -> u64 {
         self.game_time = self.game_time.saturating_add(1);
         self.game_time
@@ -119,6 +127,22 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use super::Scheduler;
+
+    #[test]
+    fn timers_go_on_in_a_younger_and_an_older_world() {
+        let lua = mlua::Lua::new();
+        let mut clock = Scheduler::default();
+        clock.set_game_time(5_000_000);
+        clock.schedule_after(20, "mod".into(), lua.create_registry_value(0).unwrap());
+        for world in [100, 9_000_000] {
+            clock.enter_world(world);
+            clock.set_game_time(world + 19);
+            assert!(clock.take_due().is_empty(), "in the world of tick {world}");
+            clock.set_game_time(world);
+        }
+        clock.set_game_time(9_000_020);
+        assert_eq!(clock.take_due().len(), 1);
+    }
 
     #[test]
     fn catching_up_never_rewinds_the_clock() {

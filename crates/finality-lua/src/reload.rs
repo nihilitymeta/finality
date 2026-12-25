@@ -63,12 +63,12 @@ impl LuauRuntime {
     /// Reloads whatever changed on disk. Each edit is tried once, so a broken file is reported
     /// once and not on every check.
     pub fn reload_if_changed(&mut self) -> Result<ReloadReport, String> {
-        let next = load_bundle(&self.packages)?;
+        let next = load_bundle(&self.packages);
         let changed = {
             let b = self.bridge().lock().unwrap();
             let mut changed = BTreeSet::new();
             for (key, script) in &next.modules {
-                if self.seen.modules.get(key).is_none_or(|old| old.source != script.source) {
+                if self.seen.modules.get(key).is_none_or(|old| (&old.source, &old.unreadable) != (&script.source, &script.unreadable)) {
                     changed.insert(unit_of(&b.sets, script));
                 }
             }
@@ -89,7 +89,7 @@ impl LuauRuntime {
 
     /// Reloads every mod's scripts, one mod's, or one of its sets. Saved entity state is kept.
     pub fn reload(&mut self, mod_id: Option<&str>, set: Option<&str>) -> Result<ReloadReport, String> {
-        let next = load_bundle(&self.packages)?;
+        let next = load_bundle(&self.packages);
         let mut targets = self.reload_targets();
         for script in next.modules.values() {
             if !targets.iter().any(|(id, _)| *id == script.mod_id) {
@@ -162,6 +162,8 @@ impl LuauRuntime {
             let old_windows = self.unload(&mut b, &affected);
             b.bundle.replace(next, |script| wanted.contains(&unit_of(&sets, script)));
             b.failed.retain(|unit, _| !affected.contains(unit));
+            b.stopped.retain(|unit| !affected.contains(unit));
+            b.warned.clear();
             // Running a mod's own scripts declares its sets again.
             b.sets.retain(|set| !affected.contains(&set.mod_id));
             b.registry.generation += 1;
@@ -179,7 +181,7 @@ impl LuauRuntime {
                 continue;
             }
             for set in sets.iter().filter(|set| set.mod_id == mod_id && affected.contains(&set.unit())) {
-                self.modules.run_set(self.lua(), self.bridge(), set);
+                self.run_set(set);
                 reloaded.push(set.unit());
             }
         }
@@ -201,6 +203,9 @@ impl LuauRuntime {
         for (key, script) in &next.modules {
             let used = script.module_name == "init" || self.modules.is_loaded(key);
             if used && unit_of(sets, script) == unit {
+                if let Some(err) = &script.unreadable {
+                    return Err(format!("{unit}: {err} (still running the previous version)"));
+                }
                 self.lua()
                     .load(&script.source)
                     .set_name(script.chunk_name())
@@ -223,7 +228,8 @@ impl LuauRuntime {
             .collect();
         for def in kinds.iter().filter_map(|kind| registry.entities.remove(kind)) {
             keys.extend(def.goals.into_iter().map(|g| g.definition));
-            keys.extend([def.on_spawned, def.on_tick, def.on_hurt, def.on_interact, def.on_death].into_iter().flatten());
+            let callbacks = [def.on_spawned, def.on_tick, def.on_hurt, def.on_interact, def.on_death];
+            keys.extend(callbacks.into_iter().flatten().map(|(_, key)| key));
         }
         keys.extend(registry.commands.extract_if(.., |c| units.contains(&c.spec.mod_id)).map(|c| c.handler));
         for listeners in registry.events.values_mut() {

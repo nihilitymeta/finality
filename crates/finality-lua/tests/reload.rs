@@ -102,7 +102,7 @@ fn mods_sharing_modules_or_entities_reload_together() {
     assert_eq!(ok(rt.reload(Some("mob_a"), None)), ["mob_a", "mob_b"]);
     let b = rt.bridge().lock().unwrap();
     let cow = &b.registry.entities["x:cow"];
-    assert!(cow.on_tick.is_some() && cow.on_hurt.is_some());
+    assert!(!cow.on_tick.is_empty() && !cow.on_hurt.is_empty());
 }
 
 const SETS: &[(&str, &str)] = &[
