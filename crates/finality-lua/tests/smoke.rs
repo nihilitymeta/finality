@@ -739,7 +739,7 @@ end)
         [0.0, 64.0, 0.0],
     );
     let _ = &mut inv;
-    let (matched, feedback, _) = rt.dispatch_command(&inv, None);
+    let (matched, feedback, _) = rt.dispatch_command(&inv, 4, None);
     assert!(matched);
     assert_eq!(feedback, vec!["hello Alex #7".to_owned()]);
 }
@@ -833,7 +833,41 @@ end)
         DimensionKey::OVERWORLD,
         [0.0, 64.0, 0.0],
     );
-    let (matched, feedback, _) = rt.dispatch_command(&inv, None);
+    let (matched, feedback, _) = rt.dispatch_command(&inv, 4, None);
     assert!(matched);
     assert_eq!(feedback, vec!["true:true:65".to_owned()]);
+}
+
+/// Usages may share their words. The game lets a player through who may use one of them; the handler of that one must
+/// run, never a neighbour's meant for operators.
+#[test]
+fn a_command_runs_the_usage_that_was_typed() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("scripts")).unwrap();
+    let script = r#"
+        local kit = require("@modkit")
+        local mod = kit.mod("homes")
+        mod:command("home set <name:word> <who:word>", 2, function(_, args) horizon.feedback(`op {args.name} {args.who}`) end)
+        mod:command("home set <name:word> [note:word]", 0, function(_, args) horizon.feedback(`own {args.name} {args.note}`) end)
+        mod:command("home wipe <name:word>", 3, function() horizon.feedback("wiped") end)
+    "#;
+    fs::write(dir.path().join("scripts/init.luau"), script).unwrap();
+    let package = ScriptPackage { mod_id: "homes".into(), path: dir.path().to_owned() };
+    let rt = LuauRuntime::new(vec![package]).unwrap();
+    let run = |words: [&str; 2], args: &[(&str, &str)], permission: u8| {
+        let args = args.iter().map(|(name, value)| {
+            CommandArgument::new((*name).to_owned(), CommandArgumentValue::String((*value).to_owned()))
+        });
+        let literals = words.map(str::to_owned).to_vec();
+        let typed = CommandInvocation::new(literals, args.collect(), DimensionKey::OVERWORLD, [0.0; 3]);
+        rt.dispatch_command(&typed, permission, None).1
+    };
+    let set = ["home", "set"];
+    assert_eq!(run(set, &[("name", "den")], 0), ["own den nil"]);
+    assert_eq!(run(set, &[("name", "den")], 4), ["own den nil"]);
+    assert_eq!(run(set, &[("name", "den"), ("note", "n")], 0), ["own den n"]);
+    assert_eq!(run(set, &[("name", "den"), ("who", "ann")], 2), ["op den ann"]);
+    assert!(run(set, &[("name", "den"), ("who", "ann")], 1).is_empty());
+    assert!(run(["home", "wipe"], &[("name", "den")], 2).is_empty());
+    assert_eq!(run(["home", "wipe"], &[("name", "den")], 3), ["wiped"]);
 }

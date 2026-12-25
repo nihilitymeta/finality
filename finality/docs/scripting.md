@@ -220,7 +220,7 @@ Example: [`finality/examples/custom_ui/`](../examples/custom_ui/README.md).
 - **Per-mob persistent state (`mob.data`):** stored in native nested NBT under `finality_lua:state` (`copy_on_death = false`, `sync = false`). Functions, threads, userdata, and buffers are stripped on encode.
 - **Dirty-state flushing:** `general_entity_tick` only fires for mod/content entity types, not vanilla mobs. `dirty_states` are flushed on `server_tick` and hydrated on `entity_join_level` so vanilla mob state persists across server restarts too.
 - **Goal vs. tick ordering:** on mod entity types, `Goal` callbacks run before `general_entity_tick` in the same tick; `general_entity_tick` must not overwrite `entity_states` if the entity is already loaded in memory.
-- **Nearby/nearest fallback:** `GoalContext::host()` does not forward `level_entities_in`, so `server_tick` snapshots entities and online players into `SnapshotWorldView` for `mob:nearby()`, `mob:nearest()`, and `mob.nearest_player`.
+- **What `mob:nearby()` and `mob:nearest()` see:** mobs come from a snapshot taken when their level's last tick ended, since the game has lent its mob list to the goals while they run. Everything else (players, items, projectiles) is read live.
 - **`_G` is read-only:** Luau sandboxing freezes globals; share state across scripts via returned module tables, not `rawset(_G, ...)`.
 - **`entity_interact` argument order:** listeners receive `(dimension, mob, player, held)`.
 - **`horizon.ticks()`:** alias for `horizon.game_time()` backed by persistent world game time. It is already up to date in goals, `on_tick` and `player_tick`, so it goes up by one between ticks.

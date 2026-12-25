@@ -10,12 +10,14 @@ pub mod painter;
 pub mod panels;
 pub mod style;
 
+use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
 
 use egui::{Context, RichText, ViewportId};
 use egui_winit::State as EguiWinitState;
 use horizon_core::nbt::Tag;
-use winit::event::WindowEvent;
+use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::keyboard::PhysicalKey;
 use winit::window::Window;
 
 pub use assets::set_asset_loader;
@@ -89,12 +91,54 @@ pub struct EventOutcome {
     pub mouse_attached: bool,
 }
 
+/// Keys and mouse buttons whose press went to the UI. Whoever saw a press must also see its release: a game that
+/// misses one goes on walking, or using what the player clicked, until the key is pressed again.
+#[derive(Default)]
+struct HeldInputs(HashSet<Input>);
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Input {
+    Key(PhysicalKey),
+    Button(MouseButton),
+}
+
+impl HeldInputs {
+    /// Whether to keep `event` from the game, given whether the UI wants it.
+    fn route(&mut self, event: &WindowEvent, wanted: bool) -> bool {
+        let (input, state) = match event {
+            // A key that repeats was pressed before; only that first press says whose it is.
+            WindowEvent::KeyboardInput { event, .. } if event.repeat => return wanted,
+            WindowEvent::KeyboardInput { event, .. } => (Input::Key(event.physical_key), event.state),
+            WindowEvent::MouseInput { button, state, .. } => (Input::Button(*button), *state),
+            // Releases outside the window are never told.
+            WindowEvent::Focused(false) => {
+                self.0.clear();
+                return wanted;
+            }
+            _ => return wanted,
+        };
+        self.input(input, state, wanted)
+    }
+
+    fn input(&mut self, input: Input, state: ElementState, wanted: bool) -> bool {
+        match (state, wanted) {
+            (ElementState::Pressed, true) => _ = self.0.insert(input),
+            (ElementState::Pressed, false) => _ = self.0.remove(&input),
+            (ElementState::Released, _) => return self.0.remove(&input),
+        }
+        wanted
+    }
+}
+
 pub struct FinalityUi {
     ctx: Context,
     winit_state: EguiWinitState,
     painter: Option<EguiPainter>,
     pub open: bool,
     pub mouse_attached: bool,
+    held: HeldInputs,
+    /// Whether a window was open when `last_window_closed` was last asked.
+    had_window: bool,
     pub focus_key_label: String,
     pub target: Option<InspectTarget>,
     pub snapshot: Option<Tag>,
@@ -108,6 +152,10 @@ pub struct FinalityUi {
     pub panels: PanelManager,
     /// Panel actions of the pass being built; egui may run a frame's pass twice.
     pass_actions: Vec<PanelAction>,
+}
+
+fn window_closed(had: &mut bool, has: bool) -> bool {
+    std::mem::replace(had, has) && !has
 }
 
 impl FinalityUi {
@@ -130,6 +178,8 @@ impl FinalityUi {
             painter: None,
             open: false,
             mouse_attached: false,
+            held: HeldInputs::default(),
+            had_window: false,
             focus_key_label: focus_key_label.into(),
             target: None,
             snapshot: None,
@@ -169,6 +219,17 @@ impl FinalityUi {
         self.open || self.panels.any_floating_open()
     }
 
+    /// Whether the last window has closed since the last call, by its close button or a script. The mouse then goes
+    /// back to the game even if a docked panel is still showing, which needs none.
+    pub fn last_window_closed(&mut self) -> bool {
+        let has_window = self.has_interactive_open();
+        let closed = window_closed(&mut self.had_window, has_window);
+        if closed {
+            self.mouse_attached = false;
+        }
+        closed
+    }
+
     pub fn toggle_focus(&mut self) -> bool {
         if !self.has_any_open() {
             return false;
@@ -194,7 +255,7 @@ impl FinalityUi {
     pub fn handle_window_event(&mut self, window: &Window, event: &WindowEvent) -> EventOutcome {
         if !self.has_any_open() || !self.mouse_attached {
             return EventOutcome {
-                consumed: false,
+                consumed: self.held.route(event, false),
                 mouse_attached: false,
             };
         }
@@ -210,7 +271,7 @@ impl FinalityUi {
                 _ => wants_pointer && resp.consumed,
             };
         EventOutcome {
-            consumed,
+            consumed: self.held.route(event, consumed),
             mouse_attached: self.mouse_attached,
         }
     }
@@ -400,5 +461,40 @@ impl FinalityUi {
         let mut actions = Vec::new();
         self.panels.render_all(ui.ctx(), &mut actions);
         self.pass_actions = actions;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use winit::keyboard::KeyCode;
+
+    #[test]
+    fn a_release_goes_where_its_press_went() {
+        use ElementState::{Pressed, Released};
+        let mut held = HeldInputs::default();
+        let (right, walk) = (Input::Button(MouseButton::Right), Input::Key(PhysicalKey::Code(KeyCode::KeyW)));
+        // Pressed in the game, released once a window has the mouse and keyboard.
+        assert!(!held.input(right, Pressed, false) && !held.input(walk, Pressed, false));
+        assert!(!held.input(right, Released, true) && !held.input(walk, Released, true));
+        // Pressed in the window, released after it closed.
+        assert!(held.input(walk, Pressed, true));
+        assert!(held.input(walk, Released, false));
+        // Wholly in the window, and then wholly in the game.
+        assert!(held.input(right, Pressed, true) && held.input(right, Released, true));
+        assert!(!held.input(right, Pressed, false) && !held.input(right, Released, false));
+        // A release that never came leaves the next press alone.
+        assert!(held.input(walk, Pressed, true));
+        assert!(!held.input(walk, Pressed, false) && !held.input(walk, Released, false));
+    }
+
+    #[test]
+    fn only_the_last_window_closing_counts() {
+        let mut had = false;
+        let seen: Vec<bool> = [false, true, true, false, false, true, false]
+            .into_iter()
+            .map(|has| window_closed(&mut had, has))
+            .collect();
+        assert_eq!(seen, [false, false, false, true, false, false, true]);
     }
 }

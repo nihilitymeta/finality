@@ -4,7 +4,7 @@
 use mod_api::{
     EquipmentSlot, GameMode, Heightmap, Host, LevelRef, MobCategory, PlayerRef,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Result of a voxel raycast hitting a solid/opaque block.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -236,6 +236,18 @@ pub fn collect_nearby(
     out
 }
 
+/// What a goal sees around its mob, nearest first. While mobs tick, the game has lent its mob list to them, so
+/// `live` holds everything but mobs (players, items, projectiles, ...); mobs come from the last tick's `snapshot`.
+pub fn merge_nearby(
+    mut live: Vec<NearbyEntitySnapshot>,
+    snapshot: Vec<NearbyEntitySnapshot>,
+) -> Vec<NearbyEntitySnapshot> {
+    let known: HashSet<u32> = live.iter().map(|n| n.id).collect();
+    live.extend(snapshot.into_iter().filter(|n| !known.contains(&n.id)));
+    live.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+    live
+}
+
 /// Reads the column's motion-blocking surface height in O(1) via the chunk heightmap.
 pub fn surface_height_at(host: &dyn Host, level: LevelRef, x: i32, z: i32) -> Option<i32> {
     let chunk = host.chunk(level, [x >> 4, z >> 4])?;
@@ -247,8 +259,8 @@ pub fn surface_height_at(host: &dyn Host, level: LevelRef, x: i32, z: i32) -> Op
     map.get(idx).map(|&raw| i32::from(raw))
 }
 
-/// Collects all resident entity snapshots in `level` (used on `server_tick` because
-/// `GoalContext::host()` does not forward `level_entities_in`).
+/// Collects all resident entity snapshots in `level`, for the goals of its next tick. Only the level the game is
+/// ticking right now answers, so this belongs in that level's own `level_tick_post`.
 pub fn collect_all_entities(host: &dyn Host, level: LevelRef) -> Vec<NearbyEntitySnapshot> {
     level
         .all_entities(host)
@@ -291,4 +303,29 @@ pub fn has_line_of_sight(
     is_opaque: impl FnMut(i32, i32, i32) -> bool,
 ) -> bool {
     raycast_blocks(from, to, is_opaque).is_none()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dropped_item_or_player_nearby_does_not_hide_the_mobs() {
+        let at = |id: u32, kind: &str, distance: f64| NearbyEntitySnapshot {
+            id,
+            velocity: [0.0; 3],
+            kind: kind.into(),
+            position: [distance, 0.0, 0.0],
+            distance,
+            hostile: false,
+        };
+        let live = vec![at(1, "minecraft:item", 2.0), at(2, "minecraft:player", 5.0)];
+        let snapshot = vec![at(3, "minecraft:wolf", 3.0), at(1, "minecraft:item", 9.0)];
+        let ids = |list: Vec<NearbyEntitySnapshot>| list.iter().map(|n| n.id).collect::<Vec<_>>();
+        let seen = merge_nearby(live.clone(), snapshot.clone());
+        assert_eq!(seen[0].distance, 2.0, "what is read live is newer than the snapshot");
+        assert_eq!(ids(seen), [1, 3, 2]);
+        assert_eq!(ids(merge_nearby(vec![], snapshot)), [3, 1]);
+        assert_eq!(ids(merge_nearby(live, vec![])), [1, 2]);
+    }
 }

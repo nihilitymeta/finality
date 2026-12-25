@@ -241,20 +241,15 @@ impl Game<'_> {
         let panel_ops = finality_ui::take_panel_ops();
         if !panel_ops.is_empty() {
             let mut opened_floating = false;
-            let mut closed_floating = false;
             if let Some(ui) = self.ensure_finality_ui() {
                 let had_floating = ui.has_interactive_open();
                 for op in panel_ops {
                     ui.panels.apply_op(op);
                 }
                 opened_floating = !had_floating && ui.has_interactive_open();
-                closed_floating = had_floating && !ui.has_interactive_open();
                 if opened_floating {
                     ui.mouse_attached = true;
                 }
-            }
-            if closed_floating && self.screen == Screen::Playing {
-                self.capture_no_warp(true);
             }
             if opened_floating {
                 self.capture_no_warp(false);
@@ -314,6 +309,10 @@ impl Game<'_> {
                 }
                 UiRequest::ToggleFocus => self.finality_ui_toggle_focus(),
             }
+        }
+
+        if self.finality_ui.as_mut().is_some_and(FinalityUi::last_window_closed) && self.screen == Screen::Playing {
+            self.capture_no_warp(true);
         }
 
         let Some(mut ui) = self.finality_ui.take() else {

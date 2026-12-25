@@ -10,6 +10,8 @@ pub struct CommandSpec {
     pub mod_id: String,
     pub usage: String,
     pub literals: Vec<String>,
+    /// Argument names in order, and whether each must be given.
+    pub arguments: Vec<(String, bool)>,
     pub perm_level: u8,
 }
 
@@ -21,6 +23,7 @@ impl CommandSpec {
             return Err("command spec must not be empty".to_owned());
         }
         let mut literals = Vec::new();
+        let mut arguments = Vec::new();
         let mut seen_arg = false;
         let mut seen_optional = false;
         for token in trimmed.split_whitespace() {
@@ -30,10 +33,10 @@ impl CommandSpec {
                         "required argument {token} cannot follow an optional argument in {usage:?}"
                     ));
                 }
-                validate_arg_token(inner, token)?;
+                arguments.push((validate_arg_token(inner, token)?, true));
                 seen_arg = true;
             } else if let Some(inner) = token.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                validate_arg_token(inner, token)?;
+                arguments.push((validate_arg_token(inner, token)?, false));
                 seen_arg = true;
                 seen_optional = true;
             } else {
@@ -52,6 +55,7 @@ impl CommandSpec {
             mod_id: mod_id.to_owned(),
             usage: trimmed.to_owned(),
             literals,
+            arguments,
             perm_level: perm_level.min(4),
         })
     }
@@ -60,20 +64,24 @@ impl CommandSpec {
         Command::op(&self.usage, self.perm_level)
     }
 
-    /// Returns true if a parsed `CommandInvocation` matches this spec's literal prefix.
+    /// Whether `invocation` is this usage: its literals, no argument it does not have, and all it needs.
     pub fn matches(&self, invocation: &CommandInvocation) -> bool {
+        let given = |name: &str| invocation.arguments.iter().any(|arg| arg.name == name);
         invocation.literals == self.literals
+            && invocation.arguments.iter().all(|arg| self.arguments.iter().any(|(name, _)| *name == arg.name))
+            && self.arguments.iter().all(|(name, required)| !required || given(name))
     }
 }
 
-fn validate_arg_token(inner: &str, raw: &str) -> Result<(), String> {
+/// The argument's name.
+fn validate_arg_token(inner: &str, raw: &str) -> Result<String, String> {
     let Some((name, kind)) = inner.split_once(':') else {
         return Err(format!("argument {raw} must have form <name:kind> or [name:kind]"));
     };
     if name.is_empty() || kind.is_empty() {
         return Err(format!("argument {raw} has empty name or kind"));
     }
-    Ok(())
+    Ok(name.to_owned())
 }
 
 /// Converts a `CommandInvocation`'s arguments into a Luau table keyed by argument name.

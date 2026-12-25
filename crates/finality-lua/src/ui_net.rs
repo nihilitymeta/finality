@@ -5,7 +5,7 @@
 use crate::runtime::LuauRuntime;
 use mod_api::{
     ClientHost, IPayloadContext, IPayloadHandler, PayloadBytes, PayloadHandleError, PayloadId,
-    PayloadSendError, Registrar, ServerHost,
+    PayloadSendError, PlayerRef, Registrar, ServerHost,
 };
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -117,27 +117,63 @@ impl IPayloadHandler for FromClient {
         if payload.0.len() > MAX_ACTIONS_BYTES {
             return Ok(());
         }
-        let Ok(actions) = serde_json::from_slice::<Vec<Value>>(&payload.0) else {
-            return Ok(());
-        };
         let (Ok(player), Ok(rt)) = (cx.player(), crate::runtime()) else {
             return Ok(());
         };
         let Ok(host) = cx.server_host() else {
             return Ok(());
         };
-        let player = crate::world_api::snapshot_player(host, player);
-        let game_actions = {
+        let uuid = player.entity().known_uuid(host).map(crate::world_api::format_uuid).unwrap_or_default();
+        let full = {
             let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
-            for action in actions {
-                rt.dispatch_player_action(&player, action);
-            }
-            rt.bridge().lock().unwrap_or_else(|e| e.into_inner()).scheduler.take_actions()
+            let full = rt.bridge().lock().unwrap_or_else(|e| e.into_inner()).ui.events_full(&uuid);
+            full
         };
-        crate::flush_actions(host, game_actions);
-        flush(host, &rt);
+        // Before reading it: a client that floods the server gets no work out of it.
+        if full {
+            return Ok(());
+        }
+        let Ok(actions) = serde_json::from_slice::<Vec<Value>>(&payload.0) else {
+            return Ok(());
+        };
+        {
+            let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+            rt.bridge().lock().unwrap_or_else(|e| e.into_inner()).ui.push_events(&uuid, actions);
+        }
+        run_events(host, &rt, &[player]);
         Ok(())
     }
+}
+
+/// Server: runs the waiting UI events of these players, each for as long as their time in this tick lasts.
+fn run_events(host: &mut dyn ServerHost, rt: &Mutex<LuauRuntime>, players: &[PlayerRef]) {
+    let players: Vec<_> = players.iter().map(|player| crate::world_api::snapshot_player(host, *player)).collect();
+    let game_actions = {
+        let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+        players.iter().for_each(|player| rt.run_player_events(player));
+        let actions = rt.bridge().lock().unwrap_or_else(|e| e.into_inner()).scheduler.take_actions();
+        actions
+    };
+    crate::flush_actions(host, game_actions);
+    flush(host, rt);
+}
+
+/// Server: a new tick has begun; runs the UI events the last one had no time for.
+pub(crate) fn next_tick(host: &mut dyn ServerHost, rt: &Mutex<LuauRuntime>) {
+    let waiting = {
+        let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+        let waiting = rt.bridge().lock().unwrap_or_else(|e| e.into_inner()).ui.next_tick();
+        waiting
+    };
+    if waiting.is_empty() {
+        return;
+    }
+    let mut players = host.players().server_players();
+    players.retain(|player| {
+        let uuid = player.entity().known_uuid(host).map(crate::world_api::format_uuid);
+        uuid.is_some_and(|uuid| waiting.contains(&uuid))
+    });
+    run_events(host, rt, &players);
 }
 
 /// Client: UI operations from the server.

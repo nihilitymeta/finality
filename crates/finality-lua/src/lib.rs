@@ -33,7 +33,7 @@ use mod_api::{
     self, AttachmentType, Command, CommandArgumentError, CommandArgumentKind, CommandArgumentType,
     CommandSender, CommandSuggestion, EntityJoinLevelEvent, EntityPart, EntityPartState,
     GeneralEntityTickEvent, GoalRegistrar, Hooks, HostSide, LivingDeathEvent,
-    LivingIncomingDamageEvent, PlayerTickPostEvent, RegisterCommandsEvent, Registrar,
+    LevelTickPostEvent, LivingIncomingDamageEvent, PlayerTickPostEvent, RegisterCommandsEvent, Registrar,
     RegistrationContext, RunModCommandEvent, ServerHost, ServerTickEvent, ServerTickPhase, Text,
 };
 use std::sync::{Arc, Mutex, OnceLock};
@@ -383,13 +383,34 @@ impl Hooks for FinalityLua {
         computer::predict_use(host, event)
     }
 
-    fn server_tick(&self, host: &mut dyn ServerHost, event: &mut ServerTickEvent<'_>) {
-        if !matches!(event.phase, ServerTickPhase::ServerTickEnd { world_running: true }) {
+    /// The entities of a level only answer while the game has that level in hand, which at the end of the server
+    /// tick is the first one alone: each level's mobs are seen and saved here.
+    fn level_tick_post(&self, host: HostSide, event: &mut LevelTickPostEvent) {
+        let (HostSide::Server(host), Ok(rt)) = (host, runtime()) else {
             return;
+        };
+        let entities = world_api::collect_all_entities(host, event.level);
+        {
+            let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+            let mut b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
+            b.level_entities.retain(|(level, _)| *level != event.level);
+            b.level_entities.push((event.level, entities));
         }
+        flush_dirty_states(host, &rt);
+    }
+
+    fn server_tick(&self, host: &mut dyn ServerHost, event: &mut ServerTickEvent<'_>) {
+        let ServerTickPhase::ServerTickEnd { world_running } = event.phase else {
+            return;
+        };
         let Ok(rt) = runtime() else {
             return;
         };
+        // Also under `/tick freeze`: windows go on working in a frozen world.
+        ui_net::next_tick(host, &rt);
+        if !world_running {
+            return;
+        }
         let levels = host.levels().list_levels();
         let live_game_time = levels
             .first()
@@ -399,10 +420,17 @@ impl Hooks for FinalityLua {
         // Refresh live online player and entity snapshots across loaded levels.
         let mut players = Vec::new();
         let mut populations = Vec::new();
+        let mut entities = {
+            let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut rt.bridge().lock().unwrap_or_else(|e| e.into_inner()).level_entities)
+        };
         for level in &levels {
             let local = world_api::collect_players(host, *level);
             players.extend(local.iter().cloned());
-            populations.push((*level, local, world_api::collect_all_entities(host, *level)));
+            // None for a level that did not tick: its mobs' goals did not run either.
+            let ticked = entities.iter_mut().find(|(ticked, _)| ticked == level);
+            let entities = ticked.map(|(_, entities)| std::mem::take(entities)).unwrap_or_default();
+            populations.push((*level, local, entities));
         }
         let updates = {
             let windows = {
@@ -602,7 +630,7 @@ impl Hooks for FinalityLua {
                 let snap = world_api::snapshot_player(host, p);
                 runtime::player_to_lua(rt.lua(), &snap).ok()
             });
-            rt.dispatch_command(event.command, player_tbl)
+            rt.dispatch_command(event.command, event.source.permission().level(), player_tbl)
         };
         for line in feedback {
             let _ = host.commands().feedback(Text::literal(line));
@@ -954,22 +982,28 @@ fn flush_actions(host: &mut dyn ServerHost, actions: Vec<PendingAction>) {
 /// Commits any in-memory `EntityAiState` mutations (including on vanilla mobs that do not
 /// fire `general_entity_tick`) back into each entity's native NBT attachment map.
 fn flush_dirty_states(host: &mut dyn ServerHost, rt: &Arc<Mutex<LuauRuntime>>) {
-    let pending: Vec<(u32, EntityAiState)> = {
+    let dirty: Vec<u32> = {
+        let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+        let b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
+        b.dirty_states.iter().copied().collect()
+    };
+    // An entity of another level stays dirty until that level's turn; one that is gone was forgotten when it left.
+    let here: Vec<_> = dirty.into_iter().filter_map(|id| Some((id, host.entity(id)?))).collect();
+    if here.is_empty() {
+        return;
+    }
+    let pending: Vec<(u32, mod_api::EntityRef, EntityAiState)> = {
         let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
         let mut b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
-        if b.dirty_states.is_empty() {
-            return;
-        }
-        let ids: Vec<u32> = b.dirty_states.drain().collect();
-        ids.into_iter()
-            .filter_map(|id| b.entity_states.get(&id).cloned().map(|s| (id, s)))
+        here.into_iter()
+            .filter_map(|(id, entity)| {
+                b.dirty_states.remove(&id);
+                Some((id, entity, b.entity_states.get(&id)?.clone()))
+            })
             .collect()
     };
     let mut retry = Vec::new();
-    for (id, state) in pending {
-        let Some(entity) = host.entity(id) else {
-            continue;
-        };
+    for (id, entity, state) in pending {
         match LuauEntityPart::edit_state(host, entity, |_, s| *s = state.clone()) {
             Ok(()) => {}
             Err(mod_api::PartStateError::HolderBusy) => retry.push(id),

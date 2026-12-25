@@ -111,6 +111,8 @@ pub struct SharedBridge {
     pub ui: UiPlayers,
     /// Entity IDs whose `EntityAiState` changed in memory and need committing to NBT.
     pub dirty_states: HashSet<u32>,
+    /// The entities of each level as its tick ended, until the server tick publishes them.
+    pub(crate) level_entities: Vec<(mod_api::LevelRef, Vec<crate::world_api::NearbyEntitySnapshot>)>,
 }
 
 /// The sandboxed Luau runtime owning the VM, loaded packages, and registry generation.
@@ -858,10 +860,12 @@ impl LuauRuntime {
         }
     }
 
-    /// Dispatches a registered command invocation by matching `CommandSpec`.
+    /// Runs the handler of the usage that was typed. `permission` is the level the command runs at: several usages may
+    /// share their words, and the game only checked that one of them is allowed.
     pub fn dispatch_command(
         &self,
         invocation: &mod_api::CommandInvocation,
+        permission: u8,
         player_table: Option<Table>,
     ) -> (bool, Vec<String>, Vec<PendingAction>) {
         let matched = {
@@ -869,7 +873,7 @@ impl LuauRuntime {
             b.registry
                 .commands
                 .iter()
-                .find(|c| c.spec.matches(invocation))
+                .find(|c| c.spec.perm_level <= permission && c.spec.matches(invocation))
                 .and_then(|c| {
                     self.lua
                         .registry_value::<Function>(&c.handler)
@@ -953,6 +957,16 @@ impl LuauRuntime {
             .load(include_str!("ui.luau"))
             .set_name("=horizon.ui")
             .call((emit, on_action, viewers, log))
+    }
+
+    /// Runs a player's waiting UI events until none is left or their time in this tick is used up.
+    pub fn run_player_events(&self, player: &PlayerSnapshot) {
+        loop {
+            let Some(event) = self.bridge.lock().unwrap().ui.next_event(&player.uuid) else { return };
+            let start = std::time::Instant::now();
+            self.dispatch_player_action(player, event);
+            self.bridge.lock().unwrap().ui.event_took(&player.uuid, start.elapsed());
+        }
     }
 
     /// Handles one `PanelAction` a player's client sent: checks that it is about a panel this
