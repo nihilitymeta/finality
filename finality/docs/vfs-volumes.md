@@ -10,6 +10,8 @@ Save writes an exclusively created same-directory temporary file, syncs it, atom
 
 `volume::ownership` keeps a bounded server-side ledger (4096 bindings) beside the volumes. A volume is either placed at one location with a random generation, or detached with a one-use transfer ticket. `detach_at` looks a volume up by location, `place_owner` consumes the ticket, and `load_owned`/`save_owned` authorize and access under the same lock as transfers. Raw `load`/`save` bypass the ledger and are for trusted server code only.
 
+The ledger also keeps who placed a volume and whether it is locked (`access`, `set_locked`). The host enforces that; the store does not. Ledgers from before this (format 2) are read and rewritten as format 3 with the next change, which older versions refuse to open.
+
 `ensure_ownership` creates the ledger only in a store with no volumes. A missing ledger beside volumes, a failed checksum or an uncertain commit fails closed. The checksum catches accidental damage, not tampering. Rollback and copied worlds are not detected. Ledger commits are not atomic with chunk or inventory saves: a crash can strand a volume (it is never deleted) but a ticket cannot be redeemed twice within one world history.
 
 For administration, `owners` lists every entry, `copy_detached` makes a copy with its own ticket, leaving the original as it is, and `delete` removes a volume for good if it is still where the caller saw it.

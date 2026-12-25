@@ -479,6 +479,18 @@ impl LuauRuntime {
             })?,
         )?;
 
+        // horizon.computer_lock(player, locked)
+        let b_lock = self.bridge.clone();
+        h.set(
+            "computer_lock",
+            lua.create_function(move |_, (player, locked): (Table, bool)| {
+                let uuid: String = player.get("uuid")?;
+                let unit = b_lock.lock().unwrap().call_context.mod_id.clone();
+                let mod_id = unit.split('/').next().unwrap_or_default();
+                Ok(crate::computer::set_locked(&uuid, mod_id, locked))
+            })?,
+        )?;
+
         // horizon.on(event_name, callback [, filter])
         let b_on = self.bridge.clone();
         h.set(

@@ -14,6 +14,8 @@ Ctrl+D ends input (`cat > file`), Ctrl+L empties the screen, the mouse wheel scr
 lines run one by one. Escape goes to the program, not the game: F8 gives the keyboard back to the
 game, and the × closes the window. `vim script.luau` edits a file.
 
+Whoever placed a computer can lock it with **lock** in its title bar, so that only they and operators can use it.
+
 ## A demo to watch
 
 [`demo`](demo) plays through losing two disks and getting them back in the real game, and checks each step.
