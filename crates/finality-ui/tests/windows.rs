@@ -216,3 +216,81 @@ fn every_draw_operation_survives_odd_values() {
     let err = serde_json::from_value::<PanelOp>(bad).unwrap_err().to_string();
     assert!(err.contains("red") && err.contains("#rrggbb"), "{err}");
 }
+
+fn form(values: Value) -> Value {
+    let element = |kind: &str, extra: Value| {
+        let mut element = json!({ "type": kind, "id": kind, "label": "", "value": values[kind] });
+        element.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        element
+    };
+    json!({
+        "op": "upsert", "id": "f", "title": "F", "titlebar": false, "default_pos": [100, 100], "min_size": [300, 200],
+        "elements": [
+            element("checkbox", json!({})),
+            element("text_input", json!({ "submit_label": "Send" })),
+        ],
+    })
+}
+
+/// A script may show another mob's values in the same panel: they replace what is there, unless the player is typing.
+#[test]
+fn new_values_from_the_server_are_shown() {
+    let mut ui = Ui::new(form(json!({ "checkbox": false, "text_input": "first" })));
+    ui.settle();
+    let click = |ui: &mut Ui, at: Pos2| {
+        let mut actions = ui.button(at, true);
+        actions.extend(ui.button(at, false));
+        actions.extend(ui.settle());
+        actions
+    };
+    // Where the box is does not matter here, only that a click finds it.
+    let find = |ui: &mut Ui, kind: &str| {
+        for y in (100..260).step_by(4) {
+            for x in (100..420).step_by(8) {
+                let at = pos2(x as f32, y as f32);
+                if let Some(action) = click(ui, at).into_iter().find(|a| a.kind == kind) {
+                    return (at, action.value.unwrap());
+                }
+            }
+        }
+        panic!("nothing answers with {kind}");
+    };
+    let (checkbox, now) = find(&mut ui, "checkbox");
+    assert_eq!(now, json!(true));
+    let (send, text) = find(&mut ui, "submit");
+    assert_eq!(text, json!("first"));
+
+    ui.op(form(json!({ "checkbox": true, "text_input": "second" })));
+    ui.settle();
+    assert_eq!(click(&mut ui, send)[0].value, Some(json!("second")));
+    assert_eq!(click(&mut ui, checkbox)[0].value, Some(json!(false)), "it was on, as declared");
+
+    // The same declaration again changes nothing the player did.
+    ui.op(form(json!({ "checkbox": true, "text_input": "second" })));
+    ui.settle();
+    assert_eq!(click(&mut ui, checkbox)[0].value, Some(json!(true)));
+}
+
+#[test]
+fn a_server_cannot_fill_the_client() {
+    let mut ui = Ui::new(window(json!({})));
+    for n in 0..200 {
+        ui.op(window(json!({ "id": format!("w{n}"), "open": false })));
+    }
+    assert_eq!(ui.panels.all_panel_ids().len(), 64);
+    // Panels that are there can still change.
+    ui.op(window(json!({ "title": "new" })));
+    assert_eq!(ui.panels.panels["w"].title, "new");
+
+    let text = json!({ "type": "text", "text": "x" });
+    let nested = json!({ "type": "section", "title": "s", "children": vec![text.clone(); 3000] });
+    ui.op(window(json!({ "elements": [nested.clone(), nested, text] })));
+    let count = |spec: &finality_ui::PanelSpec| serde_json::to_string(spec).unwrap().matches("\"type\":\"text\"").count();
+    assert!(count(&ui.panels.panels["w"]) <= 4096);
+
+    let circle = json!({ "op": "circle", "x": 1, "y": 1, "r": 100000, "fill": "#fff", "stroke": "#000" });
+    ui.op(window(json!({ "elements": [{ "type": "canvas", "id": "c", "draw": vec![circle; 20_000] }] })));
+    let drawn = serde_json::to_string(&ui.panels.panels["w"]).unwrap().matches("circle").count();
+    assert!((1000..4000).contains(&drawn), "{drawn}");
+    ui.settle();
+}

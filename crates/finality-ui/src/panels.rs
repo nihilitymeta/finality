@@ -306,13 +306,35 @@ pub fn take_panel_ops() -> Vec<PanelOp> {
     std::mem::take(&mut *q)
 }
 
+/// What the player has in a widget, on top of the value its owner declared.
+struct Edited<T> {
+    declared: T,
+    value: T,
+    /// The player is dragging or typing in it.
+    busy: bool,
+}
+
+/// The widget's state, with a value its owner declared anew taking over. While the player is at it theirs stays: what
+/// arrives then answers something they did a moment ago.
+fn edited<'a, T: Clone + PartialEq>(widgets: &'a mut HashMap<String, Edited<T>>, id: &str, declared: &T) -> &'a mut Edited<T> {
+    let fresh = || Edited { declared: declared.clone(), value: declared.clone(), busy: false };
+    let widget = widgets.entry(id.to_owned()).or_insert_with(fresh);
+    if widget.declared != *declared {
+        widget.declared = declared.clone();
+        if !widget.busy {
+            widget.value = declared.clone();
+        }
+    }
+    widget
+}
+
 #[derive(Default)]
 struct PanelLocalState {
     table_filters: HashMap<String, String>,
-    slider_values: HashMap<String, f64>,
-    number_values: HashMap<String, f64>,
-    text_values: HashMap<String, String>,
-    checkbox_values: HashMap<String, bool>,
+    slider_values: HashMap<String, Edited<f64>>,
+    number_values: HashMap<String, Edited<f64>>,
+    text_values: HashMap<String, Edited<String>>,
+    checkbox_values: HashMap<String, Edited<bool>>,
     canvases: HashMap<String, CanvasState>,
     window: WindowState,
 }
@@ -337,6 +359,29 @@ struct RenderEnv<'a> {
     grip: Option<egui::Rect>,
 }
 
+/// Panels a server may show a player at once, open or not.
+const MAX_PANELS: usize = 64;
+/// Elements of a panel, however they are nested.
+const MAX_ELEMENTS: usize = 4096;
+
+/// Cuts off what a panel has beyond `left` elements, and what is too much to draw in its canvases.
+fn limit_elements(panel: &str, elements: &mut Vec<PanelElement>, left: &mut usize) {
+    if elements.len() > *left {
+        log::warn!("[finality_ui] panel {panel:?} has more than {MAX_ELEMENTS} elements; the rest is left out");
+        elements.truncate(*left);
+    }
+    *left -= elements.len();
+    for element in elements {
+        match element {
+            PanelElement::Canvas(canvas) => canvas::limit(panel, &mut canvas.draw),
+            PanelElement::Row { children } | PanelElement::Section { children, .. } => {
+                limit_elements(panel, children, left);
+            }
+            _ => {}
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct PanelManager {
     pub panels: BTreeMap<String, PanelSpec>,
@@ -347,8 +392,13 @@ pub struct PanelManager {
 impl PanelManager {
     pub fn apply_op(&mut self, op: PanelOp) {
         match op {
-            PanelOp::Upsert(spec) => {
+            PanelOp::Upsert(mut spec) => {
                 let id = spec.id.clone();
+                if self.panels.len() >= MAX_PANELS && !self.panels.contains_key(&id) {
+                    log::warn!("[finality_ui] more than {MAX_PANELS} panels; {id:?} is left out");
+                    return;
+                }
+                limit_elements(&id, &mut spec.elements, &mut MAX_ELEMENTS.clone());
                 // Keep user-edited open state if an existing panel gets a live data refresh
                 // unless the caller explicitly opens/closes via SetOpen/Toggle.
                 let preserved_open = self.panels.get(&id).map(|old| old.open);
@@ -752,7 +802,7 @@ fn render_elements(
                 command_on,
                 command_off,
             } => {
-                let entry = local.checkbox_values.entry(id.clone()).or_insert(*value);
+                let entry = &mut edited(&mut local.checkbox_values, id, value).value;
                 if ui.checkbox(entry, label).changed() {
                     let v = *entry;
                     out.push(PanelAction {
@@ -777,13 +827,15 @@ fn render_elements(
                 step,
                 command_template,
             } => {
-                let entry = local.slider_values.entry(id.clone()).or_insert(*value);
+                let widget = edited(&mut local.slider_values, id, value);
+                let entry = &mut widget.value;
                 let prev = *entry;
                 let mut slider = egui::Slider::new(entry, *min..=*max).text(label);
                 if let Some(s) = step {
                     slider = slider.step_by(*s);
                 }
                 let resp = ui.add(slider);
+                widget.busy = resp.dragged() || resp.has_focus();
                 let moved = (*entry - prev).abs() > 1e-3;
                 if resp.drag_stopped() || (resp.changed() && !resp.dragged() && moved) {
                     let v = *entry;
@@ -806,14 +858,17 @@ fn render_elements(
                 min,
                 max,
             } => {
-                let entry = local.number_values.entry(id.clone()).or_insert(*value);
+                let widget = edited(&mut local.number_values, id, value);
+                let entry = &mut widget.value;
                 ui.horizontal(|ui| {
                     ui.label(label);
                     let mut drag = egui::DragValue::new(entry).speed(*step);
                     if let (Some(lo), Some(hi)) = (min, max) {
                         drag = drag.range(*lo..=*hi);
                     }
-                    if ui.add(drag).changed() {
+                    let resp = ui.add(drag);
+                    widget.busy = resp.dragged() || resp.has_focus();
+                    if resp.changed() {
                         out.push(PanelAction {
                             panel_id: panel_id.to_owned(),
                             widget_id: id.clone(),
@@ -832,10 +887,8 @@ fn render_elements(
                 submit_label,
                 command_template,
             } => {
-                let entry = local
-                    .text_values
-                    .entry(id.clone())
-                    .or_insert_with(|| value.clone());
+                let widget = edited(&mut local.text_values, id, value);
+                let entry = &mut widget.value;
                 ui.horizontal(|ui| {
                     if !label.is_empty() {
                         ui.label(label);
@@ -845,6 +898,7 @@ fn render_elements(
                         te = te.hint_text(h);
                     }
                     let resp = ui.add(te);
+                    widget.busy = resp.has_focus();
                     if resp.has_focus() {
                         ui.ctx().request_repaint();
                     }

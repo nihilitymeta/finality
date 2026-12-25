@@ -12,8 +12,34 @@ use crate::assets::UiAssets;
 use crate::panels::{PanelAction, lua_list};
 use crate::style::{UiColor, font_id};
 
-/// Draw operations kept per canvas; the rest are dropped with a warning.
-const MAX_DRAW_OPS: usize = 32_768;
+/// What a canvas may draw, counted in corners and characters: a full screen of small text many times over. The rest is
+/// dropped with a warning.
+const MAX_DRAWN: usize = 400_000;
+
+/// About how many corners an operation is drawn with, and never none.
+fn corners(op: &DrawOp) -> usize {
+    match op {
+        DrawOp::Circle { .. } => 128,
+        DrawOp::Rect { rounding, .. } if *rounding > 0.0 => 64,
+        DrawOp::Path { points, .. } => points.len().max(1),
+        DrawOp::Text { text, .. } => text.len().max(1),
+        DrawOp::Rect { .. } | DrawOp::Image { .. } | DrawOp::Clip { .. } | DrawOp::Unclip => 4,
+    }
+}
+
+/// Drops the operations that go beyond [`MAX_DRAWN`].
+pub(crate) fn limit(panel: &str, draw: &mut Vec<DrawOp>) {
+    let mut drawn = 0;
+    let fits = draw.iter().take_while(|op| {
+        drawn += corners(op);
+        drawn <= MAX_DRAWN
+    });
+    let fits = fits.count();
+    if fits < draw.len() {
+        log::warn!("[finality_ui] a canvas in {panel:?} draws too much; keeping {fits} of {} operations", draw.len());
+        draw.truncate(fits);
+    }
+}
 /// Bound on script coordinates, which keeps tessellation well-behaved.
 const MAX_COORD: f32 = 100_000.0;
 
@@ -150,13 +176,7 @@ pub struct CanvasState {
 
 impl CanvasState {
     pub fn set_draw(&mut self, panel: &str, mut draw: Vec<DrawOp>) {
-        if draw.len() > MAX_DRAW_OPS {
-            log::warn!(
-                "[finality_ui] canvas in {panel:?} sent {} draw operations; keeping {MAX_DRAW_OPS}",
-                draw.len()
-            );
-            draw.truncate(MAX_DRAW_OPS);
-        }
+        limit(panel, &mut draw);
         self.draw = Some(draw);
     }
 

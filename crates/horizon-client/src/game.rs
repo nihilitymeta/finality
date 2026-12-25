@@ -8757,28 +8757,26 @@ impl Game<'_> {
     }
     fn render_frame(&mut self) -> Result<bool> {
         self.finality_ui_sync();
-        let mut ui = self.finality_ui.take();
-        let window_ref = self.window.clone();
+        // The renderer keeps the drawing for the length of the frame, so that a mod's `Renderer::render` draws it too.
+        let ui = self.finality_ui.take().map(|ui| Arc::new(std::sync::Mutex::new(ui)));
+        let window = self.window.clone();
         let result = self.render_with(|renderer, frame| {
             horizon_client::spans::time("renderer", || {
-                if let (Some(egui_ui), Some(win)) = (ui.as_mut(), window_ref.as_ref()) {
-                    if egui_ui.has_any_open() {
-                        let mut cb = |device: &wgpu::Device,
-                                      queue: &wgpu::Queue,
-                                      encoder: &mut wgpu::CommandEncoder,
-                                      view: &wgpu::TextureView,
-                                      width: u32,
-                                      height: u32,
-                                      format: wgpu::TextureFormat| {
-                            egui_ui.render(device, queue, encoder, view, width, height, format, win);
-                        };
-                        return renderer.render_with_overlay(frame, Some(&mut cb));
-                    }
+                if let (Some(ui), Some(window)) = (&ui, window)
+                    && ui.lock().is_ok_and(|ui| ui.has_any_open())
+                {
+                    let ui = ui.clone();
+                    renderer.finality_overlay = Some(Box::new(move |device, queue, encoder, view, width, height, format| {
+                        let mut ui = ui.lock().unwrap_or_else(|e| e.into_inner());
+                        ui.render(device, queue, encoder, view, width, height, format, &window);
+                    }));
                 }
-                renderer.render(frame)
+                let result = renderer.render(frame);
+                renderer.finality_overlay = None;
+                result
             })
         });
-        self.finality_ui = ui;
+        self.finality_ui = ui.and_then(Arc::into_inner).map(|ui| ui.into_inner().unwrap_or_else(|e| e.into_inner()));
         result
     }
 
