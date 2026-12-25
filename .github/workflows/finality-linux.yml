@@ -10,13 +10,7 @@ run-name: finality linux (${{ inputs.tag || 'build only' }})
 # The launcher is only built with `-f launcher=true`. Otherwise the checks and the Flatpak use the newest released one, and the
 # release holds no launcher files: launchers update to the newest release that has them, so they stay as they are.
 on:
-  # GitHub only lists a workflow for dispatch once it is on the default branch: until this file is on main, a push of
-  # the workflow or Flatpak packaging to the development branch runs it and publishes to finality-dev-linux-<run>.
-  push:
-    branches: [feat/flatpak-linux, claude/eloquent-carson-tqq8mw]
-    paths:
-      - '.github/workflows/finality-linux.yml'
-      - 'packaging/flatpak/**'
+  # By hand only: launchers take what is published here at their next start.
   workflow_dispatch:
     inputs:
       tag:
@@ -99,7 +93,7 @@ jobs:
 
   launcher:
     name: launcher (linux x86_64)
-    if: inputs.launcher || github.event_name == 'push'
+    if: inputs.launcher
     runs-on: ubuntu-22.04
     timeout-minutes: 60
     env:
@@ -302,7 +296,7 @@ jobs:
   publish:
     name: publish to release
     needs: [game, launcher, smoke, flatpak]
-    if: ${{ !failure() && !cancelled() && (inputs.tag != '' || github.event_name == 'push') }}
+    if: ${{ !failure() && !cancelled() && inputs.tag != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
