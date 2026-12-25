@@ -33,7 +33,8 @@ horizon.on("computer_close", function(player) ... end, "my_mod:computer")       
 
 `cell` and `inset` tell the engine how many rows and columns fit. `screen.rows` lists rows of
 `{ at, width, text, color?, background? }` in character cells and `screen.cursor` is `{ row, column }` or nil, counted
-from 0. Keys, text, pastes and scrolling in the window go straight to the computer; scripts do not see them.
+from 0. `screen.locked` and `screen.may_lock` tell about its lock; `horizon.computer_lock(player, locked)` changes it, for
+example from a button. Keys, text, pastes and scrolling in the window go straight to the computer; scripts do not see them.
 
 A mod can only declare its own blocks, and a new one needs a restart. The engine opens the computer on right-click,
 moves its disk with the item, and drops that item instead of the block's loot. Pistons cannot move computers.
@@ -56,6 +57,18 @@ more than 8 blocks away. Programs keep running without anyone at the computer, a
 background (`luau monitor.luau &`). A computer turns on when first used and off when broken, when
 the world closes, or, if it only waits at its prompt, to make room (64 may be on at once). Changed
 files are saved at once at the prompt and every 2 seconds while programs run.
+
+## Locks
+
+Anyone who can reach a free computer can use it, unless it is locked. The player who placed it can lock and unlock it
+while using it. A locked computer opens only for them and for operators (permission level 4), who can also unlock it.
+
+- The lock stays with the disk: if someone else breaks a locked computer and places it, it is still locked for them.
+  Copies made by `/recover` are locked too.
+- An unlocked computer belongs to whoever placed it last. One placed by no player, or before there were locks, cannot
+  be locked: break it and place it again.
+- A lock does not protect the block: anyone can break it and take the item. And whoever can read the server's files
+  can read the disks.
 
 ## Lifecycle
 
@@ -99,6 +112,5 @@ but count too.
 - Breaking a computer and closing the world wait until its disk is saved.
 - A computer keeps running when its chunk unloads, and after `/setblock` replaced it.
 - If the disk cannot be saved when a computer is broken, its last changes are lost (logged).
-- There is no owner: anyone who can reach a free computer can use it.
 - Tickets are visible to clients in item data. They are single use, not a permission check.
 - A copied world copies its ledger and tickets. Rollback is not detected.

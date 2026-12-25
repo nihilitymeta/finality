@@ -379,6 +379,8 @@ export type PanelApi = {
 export type ComputerScreen = {
     rows: { { { at: number, width: number, text: string, color: string?, background: string? } } },
     cursor: { row: number, column: number }?,
+    locked: boolean,
+    may_lock: boolean, -- this player may lock and unlock it: `horizon.computer_lock`
 }
 export type ComputerOptions = {
     window: UiWindow, -- its canvas needs `keyboard = true`; keys go to the computer, not to scripts
@@ -391,6 +393,9 @@ export type HorizonApi = {
     -- block: computer_use(player, screen, block), computer_screen(player, screen, block) and
     -- computer_close(player, nil, block). See finality/docs/computers.md.
     computer: (block: string, options: ComputerOptions) -> (),
+    -- Locks or unlocks the computer of this mod that the player uses right now. Only for who placed it and
+    -- for operators. False if refused, or changed too often. `computer_screen` follows.
+    computer_lock: (player: PlayerRef, locked: boolean) -> boolean,
     on: (event_name: string, cb: (...any) -> (), filter: string?) -> (),
     game_time: () -> number,
     ticks: () -> number,
