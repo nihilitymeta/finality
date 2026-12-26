@@ -41,6 +41,7 @@ Finality extends Horizon with:
   - Optional bridges between them (e.g. `horizon.inspect_entity`, `horizon.panel.*` JSON ops/actions) are registered once in `crates/horizon-game/src/lib.rs`.
 - **Minimize upstream diffs:** keep edits to existing Horizon files as small and self-contained as possible, and record every touched upstream file in `finality/UPSTREAM.md`.
 - **Keep Luau types in sync:** whenever you change globals, `mob:*` methods, events, or return shapes in `crates/finality-lua/`, update `crates/finality-lua/types.luau` and `finality/docs/scripting.md` in the same commit.
+- **What is broken or untested goes into a GitHub issue, not into the docs:** docs say how things work. No test results or timings in them either.
 - **Never commit game assets or build artifacts:** no Mojang jars, prepared resources, `.local/`, `target/`, or `test-server*` directories.
 
 ## Verification commands

@@ -130,5 +130,3 @@ built game and answers `--help`. CI has no Minecraft install, so resource prepar
 - The imported game plays with the base's prepared-resource layout. If upstream's latest Nightly is much newer than
   the commit this repo is based on (`finality/UPSTREAM.md`), pick an older installed base with
   `import-build --version <base>`.
-- Upstream only keeps its newest Nightlies for download. Once those are for a newer Minecraft version than Finality's,
-  a new install finds no base that fits until Finality is synced. Versions that are already installed keep working.
