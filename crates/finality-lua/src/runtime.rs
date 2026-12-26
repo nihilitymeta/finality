@@ -137,6 +137,7 @@ pub struct LuauRuntime {
     pub(crate) goal_mob: Function,
     /// `mob.data` by entity id (`mob_data.rs`).
     pub(crate) mob_data: Table,
+    pub(crate) saved_data: crate::mob_data::Saved,
     bridge: Arc<Mutex<SharedBridge>>,
     pub(crate) packages: Vec<ScriptPackage>,
     pub(crate) modules: ModuleCache,
@@ -169,6 +170,7 @@ impl LuauRuntime {
         let live = lua.create_table().map_err(|e| e.to_string())?;
         let goal_mob = crate::goals::mob_factory(&lua).map_err(|e| e.to_string())?;
         let mob_data = lua.create_table().map_err(|e| e.to_string())?;
+        let saved_data = crate::mob_data::Saved::new(&lua).map_err(|e| e.to_string())?;
 
         let bundle = load_bundle(&packages);
         let order = bundle.package_order.clone();
@@ -180,7 +182,7 @@ impl LuauRuntime {
             globals: lua.globals(),
         };
 
-        let runtime = Self { lua, watchdog, live, goal_mob, mob_data, bridge, packages, modules, seen };
+        let runtime = Self { lua, watchdog, live, goal_mob, mob_data, saved_data, bridge, packages, modules, seen };
         runtime.install_globals()?;
         runtime.lua.sandbox(true).map_err(|e| format!("luau sandbox: {e}"))?;
         for mod_id in order {
