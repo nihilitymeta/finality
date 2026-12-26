@@ -18,21 +18,30 @@ const READER: &str = "read";
 const MAX_RAY: f64 = 256.0;
 
 /// Lets scripts read `host`'s world until `scope` ends, `level` unless they name another dimension.
-pub(crate) fn install<'scope, 'env>(
+pub(crate) fn install<'scope, 'env, 'table>(
     scope: &'scope Scope<'scope, 'env>,
-    live: &Table,
+    live: &'table Table,
     host: &'env dyn Host,
     level: Option<LevelRef>,
-) -> Result<()> {
+) -> Result<RestoreReader<'table>> {
     let read = scope.create_function(move |lua, (name, args): (String, MultiValue)| {
         read(lua, host, level, &name, args)
     })?;
-    live.raw_set(READER, read)
+    let previous = live.raw_get(READER)?;
+    live.raw_set(READER, read)?;
+    Ok(RestoreReader { live, previous })
 }
 
-/// Ends what [`install`] began.
-pub(crate) fn clear(live: &Table) {
-    let _ = live.raw_set(READER, Value::Nil);
+/// Restore the outer callback's reader on nested calls, including on errors.
+pub(crate) struct RestoreReader<'a> {
+    live: &'a Table,
+    previous: Value,
+}
+
+impl Drop for RestoreReader<'_> {
+    fn drop(&mut self) {
+        let _ = self.live.raw_set(READER, std::mem::replace(&mut self.previous, Value::Nil));
+    }
 }
 
 /// The permanent function `horizon.<name>`.
@@ -141,5 +150,34 @@ fn from_view(lua: &Lua, world: &(dyn WorldView + Send), name: &str, args: MultiV
             let found = raycast_blocks(value_to_vec3(&from)?, value_to_vec3(&to)?, |x, y, z| world.is_opaque(x, y, z));
             if name == "has_line_of_sight" { found.is_none().into_lua(lua) } else { hit(lua, found) }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_inner_callback_restores_the_outer_world_reader() -> Result<()> {
+        struct EmptyHost;
+        impl Host for EmptyHost {}
+        mod_api::impl_host_areas!(EmptyHost);
+        let lua = Lua::new();
+        let live = lua.create_table()?;
+        lua.scope(|scope| {
+            let _outer = install(scope, &live, &EmptyHost, None)?;
+            let outer: Function = live.raw_get(READER)?;
+            let error = lua.scope::<()>(|scope| {
+                let _inner = install(scope, &live, &EmptyHost, None)?;
+                let inner: Function = live.raw_get(READER)?;
+                assert_ne!(inner.to_pointer(), outer.to_pointer());
+                Err(Error::runtime("inside a nested callback"))
+            });
+            assert!(error.is_err());
+            assert_eq!(live.raw_get::<Function>(READER)?.to_pointer(), outer.to_pointer());
+            Ok(())
+        })?;
+        assert!(live.raw_get::<Value>(READER)?.is_nil());
+        Ok(())
     }
 }

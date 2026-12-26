@@ -165,6 +165,7 @@ export type HeardEvent = {
     muffled: boolean,
 }
 
+-- A fresh table for each goal callback. Its methods expire when that callback ends.
 export type GoalMob = Mob & {
     -- Authoritative server pose at callback entry, not interpolated client
     -- rendering. Nil if the goal backend does not provide a pose.

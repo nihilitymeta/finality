@@ -300,6 +300,25 @@ fn only_a_flushed_live_anvil_backup_can_run_under_the_game_lock() {
 }
 
 #[test]
+fn a_backup_leaves_out_the_lock_and_unfinished_files_of_finalitys_computers() {
+    let dir = std::env::temp_dir().join(format!("horizon-server-volumes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let config = Config::default();
+    let volumes = dir.join("world/finality-volumes");
+    std::fs::create_dir_all(&volumes).unwrap();
+    for name in [".lock", ".owners-1.tmp", ".2.tmp", "owners-v1", "3.fvfs"] {
+        std::fs::write(volumes.join(name), b"x").unwrap();
+    }
+    let name = file_name(SystemTime::now(), None).unwrap();
+    create(&dir, &config, &name).unwrap();
+    let mut archive = ZipArchive::new(File::open(dir.join(DIR).join(&name)).unwrap()).unwrap();
+    let mut has = |name: &str| archive.by_name(&format!("world/finality-volumes/{name}")).is_ok();
+    assert!(has("owners-v1") && has("3.fvfs"));
+    assert!(!has(".lock") && !has(".owners-1.tmp") && !has(".2.tmp"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn back_up_and_restore() {
     let dir = std::env::temp_dir().join(format!("horizon-server-backup-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

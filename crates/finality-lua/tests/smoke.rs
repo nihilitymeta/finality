@@ -795,6 +795,11 @@ M:command("sense check", 0, function(_player, _args)
     assert(p.name == "Alex", "player name mismatch")
     assert(p.position.x == 1 and p.position.y == 64 and p.position.z == 1, "expected Luau vector pos")
     assert(p.x == 1 and p.y == 64 and p.z == 1, "expected x, y and z on the player")
+    assert(p.held.item == "minecraft:stick" and p.effects[1] == "minecraft:speed" and #p.armor == 0)
+    p.held.item = "changed"
+    p.effects[1] = "changed"
+    local fresh = horizon.players()[1]
+    assert(fresh.held.item == "minecraft:stick" and fresh.effects[1] == "minecraft:speed")
     local blocked = not horizon.has_line_of_sight(p.position, vector.create(10, 64, 1))
     local clear = horizon.has_line_of_sight(p.position, vector.create(1, 64, 10))
     horizon.feedback(tostring(blocked) .. ":" .. tostring(clear) .. ":" .. tostring(horizon.surface_height(5, 1)))

@@ -1,10 +1,37 @@
 //! `mob.data`: one Luau table for each mob, which every callback gets, from the mob's first callback until it leaves.
 //!
 //! What a mob saves is an [`EntityAiState`]. Turning it into a table and back is the dear part of a callback, so it is
-//! done once to load it, and once a tick to see whether scripts changed it ([`LuauRuntime::settle`]).
+//! done once to load it, and when scripts changed it, which is looked at once a tick ([`LuauRuntime::settle`]).
 use crate::runtime::LuauRuntime;
 use crate::state::{EntityAiState, TooLarge, encode, state_to_lua_table};
-use mlua::{Table, Value};
+use mlua::{Function, Lua, Table, Value};
+
+/// Copies of what was last saved of each `mob.data`, to tell the ones that did not change.
+pub(crate) struct Saved {
+    copies: Table,
+    copy: Function,
+    same: Function,
+}
+
+impl Saved {
+    pub(crate) fn new(lua: &Lua) -> mlua::Result<Self> {
+        let (copy, same) = lua.load(include_str!("saved_table.luau")).set_name("=saved data").eval()?;
+        Ok(Self { copies: lua.create_table()?, copy, same })
+    }
+
+    fn is(&self, id: u32, table: &Table) -> bool {
+        let copy = self.copies.raw_get::<Option<Table>>(id).ok().flatten();
+        copy.is_some_and(|copy| self.same.call((table, copy)).unwrap_or(false))
+    }
+
+    fn keep(&self, id: u32, table: &Table) {
+        let _ = self.copies.raw_set(id, self.copy.call::<Table>(table).ok());
+    }
+
+    fn forget(&self, id: u32) {
+        let _ = self.copies.raw_set(id, Value::Nil);
+    }
+}
 
 impl LuauRuntime {
     /// The `mob.data` of entity `id`.
@@ -27,6 +54,7 @@ impl LuauRuntime {
     /// Takes what entity `id` saved into memory.
     pub(crate) fn load_mob(&self, id: u32, saved: EntityAiState) {
         let _ = self.mob_data.raw_set(id, Value::Nil);
+        self.saved_data.forget(id);
         let mut b = self.bridge().lock().unwrap();
         b.social.restore(id, &saved);
         b.touched.remove(&id);
@@ -48,10 +76,16 @@ impl LuauRuntime {
         let Ok(Some(table)) = self.mob_data.raw_get::<Option<Table>>(id) else {
             return Ok(());
         };
+        if self.saved_data.is(id, &table) {
+            return Ok(());
+        }
         let encoded = encode(&table);
-        // What can't be saved must not seem to be kept: scripts get what was saved back.
-        if !matches!(encoded, Ok((_, true))) {
+        if matches!(encoded, Ok((_, true))) {
+            self.saved_data.keep(id, &table);
+        } else {
+            // What can't be saved must not seem to be kept: scripts get what was saved back.
             let _ = self.mob_data.raw_set(id, Value::Nil);
+            self.saved_data.forget(id);
         }
         if encoded.is_err() {
             self.warn_once("mob.data is too large to save; what it held before is kept".into());
@@ -79,11 +113,13 @@ impl LuauRuntime {
             let _ = self.settle(id);
         }
         let _ = self.mob_data.clear();
+        let _ = self.saved_data.copies.clear();
     }
 
     /// Entity `id` left, with what it saved.
     pub(crate) fn forget_mob(&self, id: u32) {
         let _ = self.mob_data.raw_set(id, Value::Nil);
+        self.saved_data.forget(id);
         let mut b = self.bridge().lock().unwrap();
         b.social.remove(id);
         b.entity_states.remove(&id);
@@ -94,6 +130,7 @@ impl LuauRuntime {
     /// The world closed.
     pub(crate) fn forget_mobs(&self) {
         let _ = self.mob_data.clear();
+        let _ = self.saved_data.copies.clear();
         let mut b = self.bridge().lock().unwrap();
         b.entity_states.clear();
         b.touched.clear();
@@ -129,6 +166,64 @@ mod tests {
         run(&rt, 1, "data.n = 2");
         saved(&rt, 1);
         assert!(dirty(&rt).is_empty(), "what stayed the same is not saved again");
+    }
+
+    #[test]
+    fn nested_changes_are_visible_to_a_save_before_the_tick_ends() {
+        let rt = LuauRuntime::new(Vec::new()).unwrap();
+        let initial = EntityAiState { json: r#"{"nest":{"list":[1,2]}}"#.into() };
+        rt.load_mob(1, initial.clone());
+        run(&rt, 1, "local list = data.nest.list; rawset(list, 2, 3)");
+        let saved = rt.entity_state(1).encode_nbt().unwrap();
+        let saved = EntityAiState::decode_nbt(&saved).unwrap();
+        assert_eq!(saved.json, r#"{"nest":{"list":[1,3]}}"#);
+        assert!(rt.bridge().lock().unwrap().dirty_states.remove(&1));
+        run(&rt, 1, "assert(data.nest.list[2] == 3)");
+        assert_eq!(rt.entity_state(1), saved);
+        assert!(rt.bridge().lock().unwrap().dirty_states.is_empty());
+    }
+
+    #[test]
+    fn every_kind_of_change_is_noticed() {
+        let rt = LuauRuntime::new(Vec::new()).unwrap();
+        run(&rt, 1, "data.a = { b = { c = 1, list = { 1, 2 } }, s = 'x' }; data.on = true");
+        saved(&rt, 1);
+        let changed = |script: &str| {
+            let before = saved(&rt, 1);
+            rt.bridge().lock().unwrap().dirty_states.clear();
+            run(&rt, 1, script);
+            let after = saved(&rt, 1);
+            let dirty = !rt.bridge().lock().unwrap().dirty_states.is_empty();
+            assert_eq!(dirty, before != after, "{script}");
+            assert_eq!(after, encode(&rt.mob_data(1).unwrap()).unwrap().0.json, "{script}");
+            dirty
+        };
+        for script in [
+            "data.a.b.c = 2",
+            "data.a.b.d = 1",
+            "data.a.b.d = nil",
+            "table.insert(data.a.b.list, 3)",
+            "table.remove(data.a.b.list)",
+            "data.a.b.list[1], data.a.b.list[2] = data.a.b.list[2], data.a.b.list[1]",
+            "data.a.s = data.a.s .. 'y'",
+            "data.on = false",
+            "data.on = nil",
+            "data.a.b = 5",
+            "data.a = {}",
+            "data.a['1'] = 1",
+            "data.a['1'] = nil; data.a[1] = 1",
+        ] {
+            assert!(changed(script), "{script}");
+        }
+        for script in ["", "data.a = { 1 }", "data.a[1] = 2; data.a[1] = 1", "data.a = table.clone(data.a)"] {
+            assert!(!changed(script), "{script}");
+        }
+        // Tables that lead back to themselves, or answer for others, are not taken for what they were.
+        run(&rt, 1, "data.a = setmetatable({ 1 }, { __index = { ghost = 1 } })");
+        saved(&rt, 1);
+        run(&rt, 1, "assert(data.a.ghost == nil and data.a[1] == 1); data.a[1] = data.a");
+        let _ = rt.settle(1);
+        run(&rt, 1, "assert(data.a[1] ~= data.a)");
     }
 
     #[test]

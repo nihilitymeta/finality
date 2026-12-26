@@ -6,7 +6,7 @@
 use super::{Error, VolumeId, VolumeStore, random_id};
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::OpenOptions;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 
 const INDEX: &str = "owners-v1";
@@ -402,23 +402,33 @@ impl VolumeStore {
     /// Delete a volume for good, if it is still where the caller saw it: bound at `place`, or
     /// detached. A ticket for it becomes worthless. For administration.
     pub fn delete(&self, id: VolumeId, place: Option<OwnerKey>) -> Result<(), Error> {
+        self.delete_all(&[(id, place)])
+    }
+    /// The same for many with one change of the ledger. Nothing changes if one is not where the
+    /// caller saw it.
+    pub fn delete_all(&self, gone: &[(VolumeId, Option<OwnerKey>)]) -> Result<(), Error> {
         let _g = self.lock()?;
         let mut entries = self.read_owners()?;
         let here = |state| match state {
             State::Placed(handle) => Some(handle.location),
             State::Detached(_) => None,
         };
-        let entry = entries
-            .iter()
-            .position(|e| e.id == id && here(e.state) == place)
-            .ok_or(Error::Conflict)?;
-        entries.remove(entry);
-        // The ledger first: a crash may leave a file nobody knows of, but no entry without one.
-        self.commit_owners(&entries)?;
-        match self.dir.remove_file(super::filename(id)) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
-            _ => Ok(()),
+        let before = entries.len();
+        let places: HashMap<_, _> = gone.iter().copied().collect();
+        entries.retain(|e| places.get(&e.id) != Some(&here(e.state)));
+        if before - entries.len() != gone.len() {
+            return Err(Error::Conflict);
         }
+        // The ledger first: a crash may leave files nobody knows of, but no entry without one.
+        self.commit_owners(&entries)?;
+        let mut result = Ok(());
+        for (id, _) in gone {
+            match self.dir.remove_file(super::filename(*id)) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => result = Err(e.into()),
+                _ => {}
+            }
+        }
+        result
     }
     /// Make a detached copy of a volume, with a ticket of its own. The original, its entry and
     /// its ticket stay as they are. For administration.
@@ -469,6 +479,12 @@ impl VolumeStore {
         let entries = self.read_owners()?;
         let entry = entries.iter().find(|e| e.id == id);
         Ok(entry.ok_or(Error::Conflict)?.access)
+    }
+    /// All locked volumes.
+    pub fn locked(&self) -> Result<HashSet<VolumeId>, Error> {
+        let _g = self.lock()?;
+        let entries = self.read_owners()?.into_iter();
+        Ok(entries.filter(|e| e.access.locked).map(|e| e.id).collect())
     }
     /// Lock or unlock a volume for its placer. The host checks who may.
     pub fn set_locked(&self, id: VolumeId, owner: OwnerHandle, locked: bool) -> Result<(), Error> {
@@ -890,6 +906,17 @@ mod tests {
         let (c, ..) = s.take_place(key(3), None).unwrap();
         s.dir.remove_file(super::super::filename(c)).unwrap();
         s.delete(c, Some(key(3))).unwrap();
+        // Many at once: all or none.
+        let mut many = Vec::new();
+        for x in 0..3 {
+            many.push((s.take_place(key(x), None).unwrap().0, Some(key(x))));
+        }
+        let wrong = [many[0], (many[1].0, None)];
+        assert!(matches!(s.delete_all(&wrong), Err(Error::Conflict)));
+        assert!(s.owners().unwrap() == many && s.load(many[0].0).is_ok());
+        s.delete_all(&many[..2]).unwrap();
+        assert!(s.owners().unwrap() == many[2..] && s.load(many[0].0).is_err());
+        s.delete_all(&many[2..]).unwrap();
         drop(s);
         store(dir.path()).ensure_ownership().unwrap();
     }

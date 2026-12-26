@@ -1,9 +1,11 @@
 //! Goal-local senses. Game events are evidence of disturbances, not entity lookups.
+use crate::goals::Call;
 use crate::runtime::{value_to_vec3, vec3_to_lua};
 use crate::world_api::{is_opaque_block_id, raycast_blocks};
-use mlua::{Error, Result, Scope, Table, Value};
+use mlua::{Error, MultiValue, Result, Table, Value};
 use crate::sight::{BUDGET_MESSAGE, SightScan};
 use mod_api::{BlockKey, Host, LevelRef};
+use std::cell::OnceCell;
 use std::sync::Arc;
 
 type Pos = [f64; 3];
@@ -116,12 +118,12 @@ mod tests {
 pub(crate) struct Listener<'a> {
     pub id: u32,
     pub eyes: Pos,
-    pub facing: Option<Pos>,
+    pub facing: &'a dyn Fn() -> Option<Pos>,
     pub noises: &'a [Arc<Noise>],
     pub level: Option<LevelRef>,
     pub host: &'a dyn Host,
     /// Ray budget and read caches shared with `mob:has_line_of_sight`.
-    pub sight: &'a SightScan<BlockKey>,
+    pub sight: &'a OnceCell<SightScan<BlockKey>>,
 }
 
 impl Listener<'_> {
@@ -129,7 +131,7 @@ impl Listener<'_> {
     /// counted against the callback's ray budget.
     fn sight_blocked(&self, target: Pos) -> Result<bool> {
         let Some(level) = self.level else { return Ok(true) };
-        self.sight
+        self.sight.get_or_init(SightScan::new)
             .cast(
                 self.eyes,
                 target,
@@ -182,17 +184,10 @@ impl Listener<'_> {
 // Shared only by the rays of one heard() call, never across world edits.
 type SoundCache = [Option<[i32; 3]>; 128];
 
-pub(crate) fn install<'s, 'env: 's>(
-    scope: &'s Scope<'s, 'env>,
-    mob: &Table,
-    listener: Listener<'s>,
-) -> Result<()> {
-    mob.set("eye_position", vec3_to_lua(listener.eyes))?;
-    let sight = listener;
-    mob.set(
-        "can_see",
-        scope.create_function(
-            move |_, (_, point, range, fov): (Table, Value, Option<f64>, Option<f64>)| {
+impl Listener<'_> {
+    pub(crate) fn call(&self, name: &[u8], call: Call<'_>) -> Result<MultiValue> {
+        match name {
+            b"can_see" => call.invoke(|_, (_, point, range, fov): (Table, Value, Option<f64>, Option<f64>)| {
                 let point = value_to_vec3(&point)?;
                 let range = range.unwrap_or(24.);
                 let fov = fov.unwrap_or(120.);
@@ -205,42 +200,35 @@ pub(crate) fn install<'s, 'env: 's>(
                     ));
                 }
                 // Only a point inside the cone costs a ray.
-                if !sight
-                    .facing
-                    .is_some_and(|dir| in_cone(sight.eyes, dir, point, range, fov))
+                if !(self.facing)().is_some_and(|dir| in_cone(self.eyes, dir, point, range, fov))
                 {
                     return Ok(false);
                 }
-                Ok(!sight.sight_blocked(point)?)
-            },
-        )?,
-    )?;
-    mob.set(
-        "heard",
-        scope.create_function(
-            move |lua, (_, kind, sensitivity): (Table, Option<String>, Option<f64>)| {
+                Ok(!self.sight_blocked(point)?)
+            }),
+            b"heard" => call.invoke(|lua, (_, kind, sensitivity): (Table, Option<String>, Option<f64>)| {
                 let sensitivity = sensitivity.unwrap_or(1.);
                 if !(0.0..=2.0).contains(&sensitivity) {
                     return Err(Error::runtime("sensitivity must be 0..2"));
                 }
-                let out = lua.create_table_with_capacity(listener.noises.len().min(16), 0)?;
-                if sensitivity == 0. || listener.noises.is_empty() {
+                let out = lua.create_table_with_capacity(self.noises.len().min(16), 0)?;
+                if sensitivity == 0. || self.noises.is_empty() {
                     return Ok(out);
                 }
                 let mut cells = [None; 128];
-                for n in listener.noises {
-                    if n.cause == Some(listener.id) || kind.as_ref().is_some_and(|k| k != &n.kind) {
+                for n in self.noises {
+                    if n.cause == Some(self.id) || kind.as_ref().is_some_and(|k| k != &n.kind) {
                         continue;
                     }
                     let range = (n.radius * sensitivity).min(64.);
-                    if (listener.eyes[0] - n.position[0]).abs() >= range {
+                    if (self.eyes[0] - n.position[0]).abs() >= range {
                         continue;
                     }
-                    let d = distance(listener.eyes, n.position);
+                    let d = distance(self.eyes, n.position);
                     if d >= range {
                         continue;
                     }
-                    let muffled = listener.blocked(n.position, Some(&mut cells));
+                    let muffled = self.blocked(n.position, Some(&mut cells));
                     let strength = (1. - d / range) * if muffled { 0.25 } else { 1. };
                     let t = lua.create_table_with_capacity(0, 5)?;
                     t.set("kind", n.kind.as_str())?;
@@ -254,7 +242,8 @@ pub(crate) fn install<'s, 'env: 's>(
                     }
                 }
                 Ok(out)
-            },
-        )?,
-    )
+            }),
+            _ => Err(mlua::Error::runtime("unknown perception method")),
+        }
+    }
 }

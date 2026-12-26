@@ -1,9 +1,10 @@
 //! Per-level immutable populations and tick-delayed, local animal signals.
+use crate::goals::Call;
 use crate::perception::Noise;
 use crate::runtime::{SharedBridge, nearby_to_lua, value_to_vec3, vec3_to_lua};
 use crate::state::EntityAiState;
 use crate::world_api::{NearbyEntitySnapshot as Peer, PlayerSnapshot};
-use mlua::{Error, Lua, Result, Scope, Table, Value};
+use mlua::{Error, Lua, MultiValue, Result, Table, Value};
 use mod_api::LevelRef;
 use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
 use std::sync::{Arc, Mutex};
@@ -392,58 +393,34 @@ pub(crate) struct Observer<'a> {
     pub population: &'a Population,
 }
 
-pub(crate) fn install<'s, 'env: 's>(
-    scope: &'s Scope<'s, 'env>,
-    mob: &Table,
-    observer: Observer<'s>,
-) -> Result<()> {
-    let Observer {
-        id,
-        pos,
-        level,
-        owner,
-        data,
-        bridge,
-        population,
-    } = observer;
-    mob.set(
-        "social_id",
-        scope.create_function(move |lua, _: Table| profile(lua, data)?.raw_get::<String>("id"))?,
-    )?;
-    mob.set(
-        "group",
-        scope.create_function(move |_, (_, slot): (Table, String)| group_id(data, &slot))?,
-    )?;
-    mob.set(
-        "set_group",
-        scope.create_function(
-            move |lua, (_, slot, key): (Table, String, Option<String>)| {
-                name(&slot)?;
-                if let Some(key) = &key {
-                    name(key)?;
-                }
-                if group_id(data, &slot)? == key {
-                    return Ok(());
-                }
-                let t = profile(lua, data)?;
-                let groups = match t.raw_get::<Option<Table>>("groups")? {
-                    Some(groups) => groups,
-                    None => lua.create_table()?,
-                };
-                if key.is_some()
-                    && !groups.contains_key(slot.as_str())?
-                    && groups.clone().pairs::<String, String>().count() >= MAX_GROUPS
-                {
-                    return Err(Error::runtime("at most eight group slots per animal"));
-                }
-                groups.raw_set(slot, key)?;
-                t.raw_set("groups", groups)
-            },
-        )?,
-    )?;
-    mob.set(
-        "group_neighbors",
-        scope.create_function(move |lua, (_, slot, range): (Table, String, Option<f64>)| {
+pub(crate) fn call(observer: &Observer<'_>, method: &[u8], call: Call<'_>) -> Result<MultiValue> {
+    let Observer { id, pos, level, owner, data, bridge, population } = *observer;
+    match method {
+        b"social_id" => call.invoke(|lua, _: Table| profile(lua, data)?.raw_get::<String>("id")),
+        b"group" => call.invoke(|_, (_, slot): (Table, String)| group_id(data, &slot)),
+        b"set_group" => call.invoke(|lua, (_, slot, key): (Table, String, Option<String>)| {
+            name(&slot)?;
+            if let Some(key) = &key {
+                name(key)?;
+            }
+            if group_id(data, &slot)? == key {
+                return Ok(());
+            }
+            let t = profile(lua, data)?;
+            let groups = match t.raw_get::<Option<Table>>("groups")? {
+                Some(groups) => groups,
+                None => lua.create_table()?,
+            };
+            if key.is_some()
+                && !groups.contains_key(slot.as_str())?
+                && groups.clone().pairs::<String, String>().count() >= MAX_GROUPS
+            {
+                return Err(Error::runtime("at most eight group slots per animal"));
+            }
+            groups.raw_set(slot, key)?;
+            t.raw_set("groups", groups)
+        }),
+        b"group_neighbors" => call.invoke(|lua, (_, slot, range): (Table, String, Option<f64>)| {
             let range = range.unwrap_or(24.);
             if !(0.0..=64.0).contains(&range) {
                 return Err(Error::runtime("group range must be 0..64"));
@@ -452,11 +429,8 @@ pub(crate) fn install<'s, 'env: 's>(
                 return Ok(None);
             };
             population.group(lua, id, pos, &slot, &key, range).map(Some)
-        })?,
-    )?;
-    mob.set(
-        "emit_signal",
-        scope.create_function(move |lua, (_, kind, options): (Table, String, Table)| {
+        }),
+        b"emit_signal" => call.invoke(|lua, (_, kind, options): (Table, String, Table)| {
             name(&kind)?;
             let Some(level) = level else { return Ok(false) };
             let radius = options.get::<Option<f64>>("radius")?.unwrap_or(16.);
@@ -526,11 +500,8 @@ pub(crate) fn install<'s, 'env: 's>(
                 report,
             }));
             Ok(true)
-        })?,
-    )?;
-    mob.set(
-        "signals",
-        scope.create_function(move |lua, (_, kind): (Table, Option<String>)| {
+        }),
+        b"signals" => call.invoke(|lua, (_, kind): (Table, Option<String>)| {
             let own = data
                 .raw_get::<Option<Table>>(KEY)?
                 .map(|t| t.raw_get::<String>("id"))
@@ -620,8 +591,9 @@ pub(crate) fn install<'s, 'env: 's>(
                 out.raw_push(record)?;
             }
             Ok(out)
-        })?,
-    )
+        }),
+        _ => Err(mlua::Error::runtime("unknown social method")),
+    }
 }
 
 #[cfg(test)]
@@ -683,20 +655,18 @@ mod tests {
         let run = |data: &Table, id: u32, level: LevelRef, x: f64, owner: &str, script: &str| {
             let population = bridge.lock().unwrap().social.population(Some(level));
             lua.scope(|scope| {
-                let mob = lua.create_table()?;
-                install(
-                    scope,
-                    &mob,
-                    Observer {
-                        id,
-                        pos: [x, 0., 0.],
-                        level: Some(level),
-                        owner,
-                        data,
-                        bridge: &bridge,
-                        population: &population,
-                    },
-                )?;
+                let observer = Observer {
+                    id,
+                    pos: [x, 0., 0.],
+                    level: Some(level),
+                    owner,
+                    data,
+                    bridge: &bridge,
+                    population: &population,
+                };
+                let mob = crate::goals::mob_factory(&lua)?.call::<Table>(scope.create_function(
+                    move |lua, (method, args): (mlua::LuaString, MultiValue)| call(&observer, &method.as_bytes(), Call { lua, args }),
+                )?)?;
                 lua.globals().set("mob", mob)?;
                 lua.load(script).exec()
             })
@@ -813,20 +783,18 @@ mod tests {
             let population = self.bridge.lock().unwrap().social.population(Some(level));
             self.lua
                 .scope(|scope| {
-                    let mob = self.lua.create_table()?;
-                    install(
-                        scope,
-                        &mob,
-                        Observer {
-                            id: 1,
-                            pos: [x, 0., 0.],
-                            level: Some(level),
-                            owner,
-                            data,
-                            bridge: &self.bridge,
-                            population: &population,
-                        },
-                    )?;
+                    let observer = Observer {
+                        id: 1,
+                        pos: [x, 0., 0.],
+                        level: Some(level),
+                        owner,
+                        data,
+                        bridge: &self.bridge,
+                        population: &population,
+                    };
+                    let mob = crate::goals::mob_factory(&self.lua)?.call::<Table>(scope.create_function(
+                        move |lua, (method, args): (mlua::LuaString, MultiValue)| call(&observer, &method.as_bytes(), Call { lua, args }),
+                    )?)?;
                     self.lua.globals().set("mob", mob)?;
                     self.lua.load(script).exec()
                 })

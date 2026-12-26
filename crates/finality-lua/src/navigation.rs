@@ -1,7 +1,10 @@
 //! Goal-only navigation reads. No world or mob references escape lua.scope.
+use crate::goals::Call;
 use crate::runtime::vec3_to_lua;
 use finality_nav::{CoverCandidate, MAX_COST, Point, Preferences, center, cover_candidates};
-use mlua::{Error, Result, Scope, Table, UserData, UserDataFields, UserDataMethods, Vector};
+use mlua::{Error, MultiValue, Result, Table, UserData, UserDataFields, UserDataMethods, Vector};
+
+use std::cell::RefCell;
 
 struct Area {
     nodes: Vec<(Point, f32)>,
@@ -117,61 +120,70 @@ impl UserData for Area {
     }
 }
 
-pub(crate) fn install<'s, 'env: 's>(
-    scope: &'s Scope<'s, 'env>,
-    mob: &Table,
-    read: impl Fn(f32, &mut dyn FnMut(Point, f32)) -> Option<bool> + 's,
-    probe: impl Fn([f64; 3], f32, &[[i32; 3]]) -> Option<Vec<Option<bool>>> + 's,
+pub(crate) fn reachable_area(
+    call: Call<'_>,
+    used: &RefCell<bool>,
+    read: impl Fn(f32, &mut dyn FnMut(Point, f32)) -> Option<bool>,
+    probe: impl Fn([f64; 3], f32, &[[i32; 3]]) -> Option<Vec<Option<bool>>>,
     eye_height: f32,
-) -> Result<()> {
-    let mut used = false;
-    mob.set(
-        "reachable_area",
-        scope.create_function_mut(
-            move |lua, (_, cost, options): (Table, f32, Option<Table>)| {
-                if !(0.0..=MAX_COST).contains(&cost) {
-                    return Err(Error::runtime("travel budget must be between 0 and 32"));
-                }
-                if used {
-                    return Err(Error::runtime(
-                        "reuse the reachable area within this goal callback",
-                    ));
-                }
-                let cover_request = cover_options(options)?;
-                used = true;
-                let mut nodes = Vec::new();
-                let Some(truncated) = read(cost, &mut |p, c| nodes.push((p, c))) else {
-                    return Ok(None);
-                };
-                let cover = cover_request.map(|(threat, limit)| {
-                    let candidates = cover_candidates(&nodes, threat, limit);
-                    let points: Vec<Point> =
-                        candidates.iter().map(|candidate| candidate.point).collect();
-                    let mut visibility = probe(threat, eye_height, &points).unwrap_or_default();
-                    visibility.resize(candidates.len(), None);
-                    candidates
-                        .into_iter()
-                        .zip(visibility)
-                        .map(|(candidate, visibility)| CoverEvidence {
-                            candidate,
-                            visibility,
-                        })
-                        .collect()
-                });
-                lua.create_userdata(Area {
-                    nodes,
-                    truncated,
-                    cover,
+) -> Result<MultiValue> {
+    call.invoke(|lua, (_, cost, options): (Table, f32, Option<Table>)| {
+        let mut used = used.try_borrow_mut().map_err(|_| Error::RecursiveMutCallback)?;
+        if !(0.0..=MAX_COST).contains(&cost) {
+            return Err(Error::runtime("travel budget must be between 0 and 32"));
+        }
+        if *used {
+            return Err(Error::runtime(
+                "reuse the reachable area within this goal callback",
+            ));
+        }
+        let cover_request = cover_options(options)?;
+        *used = true;
+        let mut nodes = Vec::new();
+        let Some(truncated) = read(cost, &mut |p, c| nodes.push((p, c))) else {
+            return Ok(None);
+        };
+        let cover = cover_request.map(|(threat, limit)| {
+            let candidates = cover_candidates(&nodes, threat, limit);
+            let points: Vec<Point> =
+                candidates.iter().map(|candidate| candidate.point).collect();
+            let mut visibility = probe(threat, eye_height, &points).unwrap_or_default();
+            visibility.resize(candidates.len(), None);
+            candidates
+                .into_iter()
+                .zip(visibility)
+                .map(|(candidate, visibility)| CoverEvidence {
+                    candidate,
+                    visibility,
                 })
-                .map(Some)
-            },
-        )?,
-    )
+                .collect()
+        });
+        lua.create_userdata(Area {
+            nodes,
+            truncated,
+            cover,
+        })
+        .map(Some)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mlua::Scope;
+
+    fn install<'s, 'env: 's>(
+        scope: &'s Scope<'s, 'env>,
+        mob: &Table,
+        read: impl Fn(f32, &mut dyn FnMut(Point, f32)) -> Option<bool> + 's,
+        probe: impl Fn([f64; 3], f32, &[[i32; 3]]) -> Option<Vec<Option<bool>>> + 's,
+        eye_height: f32,
+    ) -> Result<()> {
+        let used = RefCell::new(false);
+        mob.set("reachable_area", scope.create_function(move |lua, args| {
+            reachable_area(Call { lua, args }, &used, &read, &probe, eye_height)
+        })?)
+    }
     #[test]
     fn cover_queries_are_bounded_and_keep_unknown_distinct() -> Result<()> {
         let lua = mlua::Lua::new();
