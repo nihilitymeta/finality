@@ -161,6 +161,7 @@ mod tests {
     fn a_failed_inner_callback_restores_the_outer_world_reader() -> Result<()> {
         struct EmptyHost;
         impl Host for EmptyHost {}
+        mod_api::impl_host_areas!(EmptyHost);
         let lua = Lua::new();
         let live = lua.create_table()?;
         lua.scope(|scope| {
