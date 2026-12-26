@@ -11,11 +11,30 @@ use crate::runtime::{
 use crate::reload::mod_of;
 use crate::state::{lua_table_to_state, state_to_lua_table};
 use crate::sight::{BUDGET_MESSAGE, SightScan};
-use crate::world_api::{collect_nearby, collect_players, is_opaque_block_id, merge_nearby, surface_height_at};
-use mlua::{Function, Table, Value};
-use mod_api::{BlockKey, Goal, GoalContext, GoalFlags};
+use crate::world_api::{collect_nearby, is_opaque_block_id, merge_nearby, snapshot_player, surface_height_at};
+use mlua::{FromLuaMulti, Function, IntoLuaMulti, Lua, MultiValue, Table, Value};
+use mod_api::{Goal, GoalContext, GoalFlags};
+use std::borrow::Cow;
+use std::cell::{OnceCell, RefCell};
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
+
+/// The table factory is shared by all goals. Every method on a new table closes over just
+/// one Rust callback, tied to that table's scope, not to the currently running goal.
+pub(crate) fn mob_factory(lua: &Lua) -> mlua::Result<Function> {
+    lua.load(include_str!("goal_mob.luau")).set_name("=goal mob").eval()
+}
+
+pub(crate) struct Call<'a> {
+    pub lua: &'a Lua,
+    pub args: MultiValue,
+}
+
+impl Call<'_> {
+    pub fn invoke<A: FromLuaMulti, R: IntoLuaMulti>(self, f: impl FnOnce(&Lua, A) -> mlua::Result<R>) -> mlua::Result<MultiValue> {
+        f(self.lua, A::from_lua_multi(self.args, self.lua)?)?.into_lua_multi(self.lua)
+    }
+}
 
 /// Snapshot of a goal action buffer flushed into `GoalContext` right after a Luau callback.
 #[derive(Default)]
@@ -120,7 +139,7 @@ impl LuauGoal {
         let entity_id = entity.id();
         let vel = cx.delta_movement();
         let data_table = rt.mob_data(entity_id).ok()?;
-        let cmds = Arc::new(Mutex::new(GoalCommands::default()));
+        let cmds = RefCell::new(GoalCommands::default());
 
         let host = cx.host();
         let pos = entity.position(host).unwrap_or([0.0; 3]);
@@ -134,25 +153,34 @@ impl LuauGoal {
         // the first tick after a world load that left `horizon.ticks()` at 0 (and
         // made reports about the past look like they were from the future).
         let now = level_opt.and_then(|lvl| lvl.game_time(host));
-        rt.bridge().lock().unwrap().scheduler.catch_up(now);
-
-        // Snapshot fallback lists refreshed each `server_tick`.
-        let population = rt.bridge().lock().unwrap().social.population(level_opt);
+        let population = {
+            let mut bridge = rt.bridge().lock().unwrap();
+            bridge.scheduler.catch_up(now);
+            // Fallback lists refreshed each `server_tick`.
+            bridge.social.population(level_opt)
+        };
         let dimension = level_opt.and_then(|lvl| lvl.dimension().id(host));
-        let live_players = level_opt
-            .map(|lvl| collect_players(host, lvl))
-            .unwrap_or_default();
-        let nearest_player = {
-            let players = if live_players.is_empty() { &population.players } else { &live_players };
-            players.iter().min_by(|a, b| {
-                let da = dist_sq(a.position, pos);
-                let db = dist_sq(b.position, pos);
-                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-            })
+        let distance = |p| dist_sq(p, pos);
+        let nearer = |a: f64, b: f64| a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal);
+        let live = level_opt.and_then(|lvl| lvl.online_players(host)).unwrap_or_default();
+        let nearest_player = if live.is_empty() {
+            population.players.iter().min_by(|a, b| nearer(distance(a.position), distance(b.position)))
+                .map(Cow::Borrowed)
+        } else {
+            // Read the gear, effects and other properties of only the player the table will name.
+            let nearest = if live.len() == 1 {
+                live.first().copied()
+            } else {
+                live.into_iter().map(|p| (p, distance(p.entity().position(host).unwrap_or([0.0; 3]))))
+                    .min_by(|a, b| nearer(a.1, b.1)).map(|(player, _)| player)
+            };
+            nearest.map(|p| Cow::Owned(snapshot_player(host, p)))
         };
 
         let eyes = entity.eye_position(host).unwrap_or([pos[0], pos[1] + 1.2, pos[2]]);
-        let facing = entity.view_vector(host);
+        // Only directional sight needs this. Goal commands cannot change the pose until the call returns.
+        let facing = OnceCell::new();
+        let facing = || *facing.get_or_init(|| entity.view_vector(host));
 
         let pop = population.as_ref();
         let neighbors = move |r: f64| {
@@ -161,201 +189,144 @@ impl LuauGoal {
             merge_nearby(live, pop.nearby(entity_id, pos, r))
         };
         // One ray budget and one set of read caches per callback; see `sight.rs`.
-        let sight = SightScan::<BlockKey>::new();
+        let sight = OnceCell::new();
         let sight = &sight;
         // `lua.scope` safely borrows `host` for the exact duration of this callback.
         let result = lua
             .scope(|scope| {
-                crate::live_world::install(scope, rt.live(), host, level_opt)?;
-                let mob_table = lua.create_table_with_capacity(0, 48)?;
-                mob_table.set("id", entity_id)?;
-                mob_table.set("kind", self.entity_kind.as_str())?;
-                mob_table.set("position", vec3_to_lua(pos))?;
-                mob_table.set("yaw", rot[0])?;
-                mob_table.set("pitch", rot[1])?;
-                if let Some([head_yaw, head_pitch, body_yaw]) = rotation_pose {
-                    mob_table.set("head_yaw", head_yaw)?;
-                    mob_table.set("head_pitch", head_pitch)?;
-                    mob_table.set("body_yaw", body_yaw)?;
-                }
-                mob_table.set("baby", baby)?;
-                mob_table.set("in_water", in_water)?;
-                mob_table.set("navigation_done", nav_done)?;
-                let eye_height = (eyes[1] - pos[1]) as f32;
-                crate::navigation::install(
-                    scope,
-                    &mob_table,
-                    |cost, visit| cx.reachable_area(cost, visit),
-                    |threat, eye_height, candidates| {
-                        cx.cover_visibility(threat, eye_height, candidates)
-                    },
-                    eye_height,
-                )?;
-                mob_table.set("data", data_table.clone())?;
-                mob_table.set("dimension", dimension.as_deref())?;
-                crate::perception::install(scope, &mob_table, crate::perception::Listener {
-                    id: entity_id, eyes, facing, noises: &pop.noises, level: level_opt, host, sight,
-                })?;
-                crate::social::install(scope, &mob_table, crate::social::Observer {
-                    id: entity_id, pos, level: level_opt, owner: crate::reload::mod_of(&self.mod_id),
+                let _live = crate::live_world::install(scope, rt.live(), host, level_opt)?;
+                let used = RefCell::new(false);
+                let listener = crate::perception::Listener {
+                    id: entity_id, eyes, facing: &facing, noises: &pop.noises, level: level_opt, host, sight,
+                };
+                let observer = crate::social::Observer {
+                    id: entity_id, pos, level: level_opt, owner: mod_of(&self.mod_id),
                     data: &data_table, bridge: rt.bridge(), population: pop,
-                })?;
-                if let Some(np) = nearest_player {
-                    mob_table.set("nearest_player", player_to_lua(lua, np)?)?;
-                }
-
-                // Live world reads scoped strictly to this tick.
-                mob_table.set(
-                    "block",
-                    scope.create_function(move |_, (_self, x, y, z): (Table, i32, i32, i32)| {
-                        Ok(level_opt
-                            .and_then(|lvl| lvl.block(host, [x, y, z]).map(|b| b.id(host))))
-                    })?,
-                )?;
-                mob_table.set(
-                    "surface_height",
-                    scope.create_function(move |_, (_self, x, z): (Table, i32, i32)| {
-                        Ok(level_opt.and_then(|lvl| surface_height_at(host, lvl, x, z)))
-                    })?,
-                )?;
-                mob_table.set(
-                    "nearby",
-                    scope.create_function(move |lua, (_self, range): (Table, Option<f64>)| {
-                        let r = range.unwrap_or(16.0);
-                        let list = neighbors(r);
-                        let out = lua.create_table_with_capacity(list.len(), 0)?;
-                        for (i, n) in list.iter().enumerate() {
-                            out.set(i + 1, pop.peer_table(lua, n)?)?;
-                        }
-                        Ok(out)
-                    })?,
-                )?;
-                mob_table.set(
-                    "nearest",
-                    scope.create_function(
-                        move |lua, (_self, kind, range): (Table, String, Option<f64>)| {
+                };
+                let cx = &*cx;
+                let cmds = &cmds;
+                let dispatch = scope.create_function(move |lua, (name, args): (mlua::LuaString, MultiValue)| {
+                    let name = name.as_bytes();
+                    let call = Call { lua, args };
+                    match &*name {
+                        b"block" => call.invoke(|_, (_self, x, y, z): (Table, i32, i32, i32)| {
+                            Ok(level_opt
+                                .and_then(|lvl| lvl.block(host, [x, y, z]).map(|b| b.id(host))))
+                        }),
+                        b"surface_height" => call.invoke(|_, (_self, x, z): (Table, i32, i32)| {
+                            Ok(level_opt.and_then(|lvl| surface_height_at(host, lvl, x, z)))
+                        }),
+                        b"nearby" => call.invoke(|lua, (_self, range): (Table, Option<f64>)| {
+                            let r = range.unwrap_or(16.0);
+                            let list = neighbors(r);
+                            let out = lua.create_table_with_capacity(list.len(), 0)?;
+                            for (i, n) in list.iter().enumerate() {
+                                out.set(i + 1, pop.peer_table(lua, n)?)?;
+                            }
+                            Ok(out)
+                        }),
+                        b"nearest" => call.invoke(|lua, (_self, kind, range): (Table, String, Option<f64>)| {
                             let r = range.unwrap_or(24.0);
                             let found = neighbors(r).into_iter().find(|n| n.kind == kind);
                             match found {
                                 Some(n) => Ok(Value::Table(pop.peer_table(lua, &n)?)),
                                 None => Ok(Value::Nil),
                             }
-                        },
-                    )?,
-                )?;
-                mob_table.set(
-                    "raycast_blocks",
-                    scope.create_function(move |lua, (_self, to): (Table, Value)| {
-                        let target = value_to_vec3(&to)?;
-                        let Some(lvl) = level_opt else { return Ok(Value::Nil) };
-                        let hit = sight
-                            .cast(
-                                eyes,
-                                target,
-                                |p| lvl.block(host, p),
-                                |b| is_opaque_block_id(&b.id(host)),
-                            )
-                            .map_err(|_| mlua::Error::runtime(BUDGET_MESSAGE))?;
-                        match hit {
-                            Some(h) => Ok(Value::Table(hit_to_lua(lua, &h)?)),
-                            None => Ok(Value::Nil),
-                        }
-                    })?,
-                )?;
-                mob_table.set(
-                    "has_line_of_sight",
-                    scope.create_function(move |_, (_self, to): (Table, Value)| {
-                        let target = value_to_vec3(&to)?;
-                        let Some(lvl) = level_opt else { return Ok(false) };
-                        sight
-                            .cast(
-                                eyes,
-                                target,
-                                |p| lvl.block(host, p),
-                                |b| is_opaque_block_id(&b.id(host)),
-                            )
-                            .map(|hit| hit.is_none())
-                            .map_err(|_| mlua::Error::runtime(BUDGET_MESSAGE))
-                    })?,
-                )?;
-
-                // Buffered `GoalContext` write controls.
-                let c_jump = cmds.clone();
-                mob_table.set(
-                    "jump",
-                    scope.create_function(move |_, _self: Table| {
-                        c_jump.lock().unwrap().jump = true;
-                        Ok(())
-                    })?,
-                )?;
-                let c_look = cmds.clone();
-                mob_table.set(
-                    "look_at",
-                    scope.create_function(
-                        move |_, (_self, a, b, c): (Table, Value, Option<f64>, Option<f64>)| {
-                            let target = parse_pos_args(a, b, c)?;
-                            c_look.lock().unwrap().look_at = Some(target);
+                        }),
+                        b"raycast_blocks" => call.invoke(|lua, (_self, to): (Table, Value)| {
+                            let target = value_to_vec3(&to)?;
+                            let Some(lvl) = level_opt else { return Ok(Value::Nil) };
+                            let hit = sight.get_or_init(SightScan::new)
+                                .cast(
+                                    eyes,
+                                    target,
+                                    |p| lvl.block(host, p),
+                                    |b| is_opaque_block_id(&b.id(host)),
+                                )
+                                .map_err(|_| mlua::Error::runtime(BUDGET_MESSAGE))?;
+                            match hit {
+                                Some(h) => Ok(Value::Table(hit_to_lua(lua, &h)?)),
+                                None => Ok(Value::Nil),
+                            }
+                        }),
+                        b"has_line_of_sight" => call.invoke(|_, (_self, to): (Table, Value)| {
+                            let target = value_to_vec3(&to)?;
+                            let Some(lvl) = level_opt else { return Ok(false) };
+                            sight.get_or_init(SightScan::new)
+                                .cast(
+                                    eyes,
+                                    target,
+                                    |p| lvl.block(host, p),
+                                    |b| is_opaque_block_id(&b.id(host)),
+                                )
+                                .map(|hit| hit.is_none())
+                                .map_err(|_| mlua::Error::runtime(BUDGET_MESSAGE))
+                        }),
+                        b"jump" => call.invoke(|_, _self: Table| {
+                            cmds.borrow_mut().jump = true;
                             Ok(())
-                        },
-                    )?,
-                )?;
-                for name in ["navigate_to", "move_to", "move_toward"] {
-                    let c_nav = cmds.clone();
-                    mob_table.set(
-                        name,
-                        scope.create_function(
-                            move |_, (_self, a, b, c, d, e): (Table, Value, f64, Value, Option<f64>, Option<Table>)| {
-                                c_nav.lock().unwrap().move_to = Some(parse_nav_args(&a, b, &c, d, e)?);
+                        }),
+                        b"look_at" => call.invoke(|_, (_self, a, b, c): (Table, Value, Option<f64>, Option<f64>)| {
+                            let target = parse_pos_args(a, b, c)?;
+                            cmds.borrow_mut().look_at = Some(target);
+                            Ok(())
+                        }),
+                        b"navigate_to" | b"move_to" | b"move_toward" => call.invoke(
+                            |_, (_, a, b, c, d, e): (Table, Value, f64, Value, Option<f64>, Option<Table>)| {
+                                let trip = parse_nav_args(&a, b, &c, d, e)?;
+                                cmds.borrow_mut().move_to = Some(trip);
                                 Ok(true)
                             },
-                        )?,
-                    )?;
-                }
-                let c_stop = cmds.clone();
-                mob_table.set(
-                    "stop_navigation",
-                    scope.create_function(move |_, _self: Table| {
-                        c_stop.lock().unwrap().stop_navigation = true;
-                        Ok(())
-                    })?,
-                )?;
-                mob_table.set(
-                    "delta_movement",
-                    scope.create_function(move |_, _self: Table| Ok(vec3_to_lua(vel)))?,
-                )?;
-                let c_setv = cmds.clone();
-                mob_table.set(
-                    "set_delta_movement",
-                    scope.create_function(
-                        move |_, (_self, a, b, c): (Table, Value, Option<f64>, Option<f64>)| {
+                        ),
+                        b"stop_navigation" => call.invoke(|_, _self: Table| {
+                            cmds.borrow_mut().stop_navigation = true;
+                            Ok(())
+                        }),
+                        b"delta_movement" => call.invoke(|_, _self: Table| Ok(vec3_to_lua(vel))),
+                        b"set_delta_movement" => call.invoke(|_, (_self, a, b, c): (Table, Value, Option<f64>, Option<f64>)| {
                             let v = parse_pos_args(a, b, c)?;
-                            c_setv.lock().unwrap().set_delta_movement = Some(v);
+                            cmds.borrow_mut().set_delta_movement = Some(v);
                             Ok(true)
-                        },
-                    )?,
-                )?;
-                let c_addv = cmds.clone();
-                mob_table.set(
-                    "add_delta_movement",
-                    scope.create_function(
-                        move |_, (_self, a, b, c): (Table, Value, Option<f64>, Option<f64>)| {
+                        }),
+                        b"add_delta_movement" => call.invoke(|_, (_self, a, b, c): (Table, Value, Option<f64>, Option<f64>)| {
                             let d = parse_pos_args(a, b, c)?;
-                            c_addv.lock().unwrap().add_delta_movement = Some(d);
+                            cmds.borrow_mut().add_delta_movement = Some(d);
                             Ok(true)
-                        },
-                    )?,
-                )?;
-
-                let c_body = cmds.clone();
-                crate::body::install(scope, &mob_table, move |order| c_body.lock().unwrap().body = Some(order))?;
-                let c_attack = cmds.clone();
-                mob_table.set(
-                    "attack",
-                    scope.create_function(move |_, (_self, target): (Table, Value)| {
-                        c_attack.lock().unwrap().attack = Some(parse_entity_id(&target)?);
-                        Ok(())
-                    })?,
-                )?;
+                        }),
+                        b"attack" => call.invoke(|_, (_self, target): (Table, Value)| {
+                            let id = parse_entity_id(&target)?;
+                            cmds.borrow_mut().attack = Some(id);
+                            Ok(())
+                        }),
+                        b"turn_body" => call.invoke(|_, (_, toward, step): (Table, f32, Option<f32>)| {
+                            let order = crate::body::turn(toward, step)?;
+                            cmds.borrow_mut().body = Some(order);
+                            Ok(())
+                        }),
+                        b"hold_body" => call.invoke(|_, _: Table| {
+                            cmds.borrow_mut().body = Some(crate::body::Order::Hold);
+                            Ok(())
+                        }),
+                        b"can_see" | b"heard" => listener.call(&name, call),
+                        b"social_id" | b"group" | b"set_group" | b"group_neighbors" | b"emit_signal" | b"signals" => {
+                            crate::social::call(&observer, &name, call)
+                        }
+                        b"reachable_area" => crate::navigation::reachable_area(
+                            call, &used,
+                            |cost, visit| cx.reachable_area(cost, visit),
+                            |threat, height, candidates| cx.cover_visibility(threat, height, candidates),
+                            (eyes[1] - pos[1]) as f32,
+                        ),
+                        _ => Err(mlua::Error::runtime("unknown goal method")),
+                    }
+                })?;
+                let [head_yaw, head_pitch, body_yaw] = rotation_pose.map(|pose| pose.map(Some)).unwrap_or([None; 3]);
+                let nearest_player = nearest_player.as_deref().map(|np| player_to_lua(lua, np)).transpose()?;
+                let mob_table: Table = rt.goal_mob.call((
+                    dispatch, entity_id, self.entity_kind.as_str(), vec3_to_lua(pos), rot[0], rot[1],
+                    head_yaw, head_pitch, body_yaw, baby, in_water, nav_done, &data_table,
+                    dimension.as_deref(), vec3_to_lua(eyes), nearest_player,
+                ))?;
 
                 Ok(rt.call_isolated(
                     &self.mod_id,
@@ -366,13 +337,12 @@ impl LuauGoal {
             })
             .ok()
             .flatten();
-        crate::live_world::clear(rt.live());
 
         rt.touched(entity_id);
         drop(rt);
 
         // Apply buffered `GoalContext` commands.
-        let pending = cmds.lock().unwrap();
+        let pending = cmds.into_inner();
         if pending.jump {
             cx.jump();
         }
@@ -525,6 +495,75 @@ mod tests {
         assert_eq!(trip("return {x=1,y=2,z=3}, 0.5, {straight=true}").unwrap(), to(true));
         assert_eq!(trip("return {x=1,y=2,z=3}, 0.5, {}").unwrap(), to(false));
         assert_eq!(trip("return 1, 2, 3, 0.5, {straight=true}").unwrap(), to(true));
+    }
+
+    #[test]
+    fn a_kept_mob_and_its_methods_expire_even_on_error_and_reload() -> mlua::Result<()> {
+        let mut rt = LuauRuntime::new(Vec::new()).unwrap();
+        let lua = rt.lua();
+        let callback: Function = lua.load(r#"
+            return function(mob)
+                local found = {}
+                mob.extra = 41
+                for k, v in pairs(mob) do found[k] = v end
+                assert(found.id == 1 and found.extra == 41 and found.block == mob.block)
+                assert(rawget(mob, "block") == mob.block and mob:block(0, 0, 0) == 1)
+                error("inside the goal")
+            end
+        "#).eval()?;
+        let kept: Table = lua.scope(|scope| {
+            let dispatch = scope.create_function(|_, (_name, _args): (mlua::LuaString, MultiValue)| Ok(1))?;
+            let mob: Table = rt.goal_mob.call((dispatch, 1))?;
+            assert!(rt.call_isolated("test", "goal", callback, &mob).is_none());
+            Ok(mob)
+        })?;
+        assert!(rt.bridge().lock().unwrap().last_error.as_deref().unwrap().contains("inside the goal"));
+        let saved_method: Function = kept.get("block")?;
+        assert!(saved_method.call::<Value>(&kept).is_err());
+        rt.reload(None, None).unwrap();
+        let lua = rt.lua();
+        lua.scope(|scope| {
+            let dispatch = scope.create_function(|_, (_name, _args): (mlua::LuaString, MultiValue)| Ok(2))?;
+            let fresh: Table = rt.goal_mob.call((dispatch, 2))?;
+            lua.load(r#"
+                local old, method, fresh = ...
+                assert(old.id == 1 and old.extra == 41)
+                assert(not pcall(old.block, old, 0, 0, 0))
+                assert(not pcall(method, fresh, 0, 0, 0))
+                assert(fresh:block(0, 0, 0) == 2)
+            "#).call((kept, saved_method, fresh))
+        })
+    }
+
+    #[test]
+    fn a_reentrant_callback_keeps_both_mobs_bound_to_their_own_scope() -> mlua::Result<()> {
+        let rt = LuauRuntime::new(Vec::new()).unwrap();
+        let lua = rt.lua();
+        let factory = &rt.goal_mob;
+        lua.scope(|outer| {
+            let dispatch = outer.create_function(|lua, (name, args): (mlua::LuaString, MultiValue)| {
+                if name == "block" {
+                    return Ok(Value::Integer(1));
+                }
+                lua.scope(|inner| {
+                    let dispatch = inner.create_function(|_, (_name, _args): (mlua::LuaString, MultiValue)| Ok(2))?;
+                    let second: Table = factory.call((dispatch, 2))?;
+                    lua.load(r#"
+                        local a, b = ...
+                        assert(a:block(0, 0, 0) == 1 and b:block(0, 0, 0) == 2)
+                        assert(a.block(b, 0, 0, 0) == 1)
+                    "#).call::<()>((args.front(), &second))?;
+                    Ok(Value::Table(second))
+                })
+            })?;
+            let first: Table = factory.call((dispatch, 1))?;
+            lua.load(r#"
+                local a = ...
+                local b = a:look_at()
+                assert(a:block(0, 0, 0) == 1)
+                assert(not pcall(b.block, b, 0, 0, 0))
+            "#).call(first)
+        })
     }
 
     #[test]
