@@ -60,12 +60,16 @@ export type Mob = {
     has_line_of_sight: (self: Mob, target: vector) -> boolean,
     jump: (self: Mob) -> (),
     look_at: (self: Mob, target: vector) -> (),
-    navigate_to: (self: Mob, target: vector, speed: number) -> boolean,
-    move_to: (self: Mob, target: vector, speed: number) -> boolean,
+    navigate_to: (self: Mob, target: vector, speed: number, options: NavigateOptions?) -> boolean,
+    move_to: (self: Mob, target: vector, speed: number, options: NavigateOptions?) -> boolean,
     stop_navigation: (self: Mob) -> (),
     delta_movement: (self: Mob) -> vector,
     set_delta_movement: (self: Mob, velocity: vector) -> boolean,
     add_delta_movement: (self: Mob, delta: vector) -> boolean,
+}
+
+export type NavigateOptions = {
+    straight: boolean?, -- walk in straight lines where the ground allows it, not from block to block
 }
 
 export type PositionPreferences = {

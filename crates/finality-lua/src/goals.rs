@@ -22,12 +22,19 @@ use std::sync::{Arc, Mutex};
 struct GoalCommands {
     jump: bool,
     look_at: Option<[f64; 3]>,
-    move_to: Option<([f64; 3], f64)>,
+    move_to: Option<Trip>,
     stop_navigation: bool,
     set_delta_movement: Option<[f64; 3]>,
     add_delta_movement: Option<[f64; 3]>,
     attack: Option<u32>,
     body: Option<crate::body::Order>,
+}
+
+#[derive(Debug, PartialEq)]
+struct Trip {
+    to: [f64; 3],
+    speed: f64,
+    straight: bool,
 }
 
 /// One live mob goal instance driving a Luau goal table on Horizon's `GoalSelector`.
@@ -292,39 +299,18 @@ impl LuauGoal {
                         },
                     )?,
                 )?;
-                let c_nav = cmds.clone();
-                mob_table.set(
-                    "navigate_to",
-                    scope.create_function(
-                        move |_, (_self, a, b, c, d): (Table, Value, f64, Option<f64>, Option<f64>)| {
-                            let (target, speed) = parse_nav_args(a, b, c, d)?;
-                            c_nav.lock().unwrap().move_to = Some((target, speed));
-                            Ok(true)
-                        },
-                    )?,
-                )?;
-                let c_move = cmds.clone();
-                mob_table.set(
-                    "move_to",
-                    scope.create_function(
-                        move |_, (_self, a, b, c, d): (Table, Value, f64, Option<f64>, Option<f64>)| {
-                            let (target, speed) = parse_nav_args(a, b, c, d)?;
-                            c_move.lock().unwrap().move_to = Some((target, speed));
-                            Ok(true)
-                        },
-                    )?,
-                )?;
-                let c_mt = cmds.clone();
-                mob_table.set(
-                    "move_toward",
-                    scope.create_function(
-                        move |_, (_self, a, b, c, d): (Table, Value, f64, Option<f64>, Option<f64>)| {
-                            let (target, speed) = parse_nav_args(a, b, c, d)?;
-                            c_mt.lock().unwrap().move_to = Some((target, speed));
-                            Ok(true)
-                        },
-                    )?,
-                )?;
+                for name in ["navigate_to", "move_to", "move_toward"] {
+                    let c_nav = cmds.clone();
+                    mob_table.set(
+                        name,
+                        scope.create_function(
+                            move |_, (_self, a, b, c, d, e): (Table, Value, f64, Value, Option<f64>, Option<Table>)| {
+                                c_nav.lock().unwrap().move_to = Some(parse_nav_args(&a, b, &c, d, e)?);
+                                Ok(true)
+                            },
+                        )?,
+                    )?;
+                }
                 let c_stop = cmds.clone();
                 mob_table.set(
                     "stop_navigation",
@@ -396,8 +382,8 @@ impl LuauGoal {
         if pending.stop_navigation {
             cx.stop_navigation();
         }
-        if let Some((target, speed)) = pending.move_to {
-            cx.move_to(target, speed);
+        if let Some(Trip { to, speed, straight }) = pending.move_to {
+            if straight { cx.move_straight(to, speed) } else { cx.move_to(to, speed) };
         }
         if let Some(v) = pending.set_delta_movement {
             cx.set_delta_movement(v);
@@ -477,7 +463,7 @@ fn parse_entity_id(target: &Value) -> mlua::Result<u32> {
 /// The first of three numbers. `as_f64` alone refuses whole ones.
 fn x_coordinate(value: &Value) -> mlua::Result<f64> {
     let whole = || value.as_i64().map(|x| x as f64);
-    value.as_f64().or_else(whole).ok_or_else(|| mlua::Error::runtime("expected number for x coordinate"))
+    value.as_f64().or_else(whole).ok_or_else(|| mlua::Error::runtime("expected a number as coordinate"))
 }
 
 /// `name` for as long as the game runs. There are as many as goals in the scripts, not as mobs.
@@ -500,16 +486,15 @@ fn parse_pos_args(a: Value, b: Option<f64>, c: Option<f64>) -> mlua::Result<[f64
     }
 }
 
-fn parse_nav_args(
-    a: Value,
-    b: f64,
-    c: Option<f64>,
-    d: Option<f64>,
-) -> mlua::Result<([f64; 3], f64)> {
-    match (c, d) {
-        (Some(z), Some(speed)) => Ok(([x_coordinate(&a)?, b, z], speed)),
-        _ => Ok((value_to_vec3(&a)?, b)),
-    }
+/// `(position, speed, options?)` or `(x, y, z, speed, options?)`.
+fn parse_nav_args(a: &Value, b: f64, c: &Value, d: Option<f64>, e: Option<Table>) -> mlua::Result<Trip> {
+    let (to, speed, options) = match (d, c) {
+        (Some(speed), z) => ([x_coordinate(a)?, b, x_coordinate(z)?], speed, e),
+        (None, Value::Table(options)) => (value_to_vec3(a)?, b, Some(options.clone())),
+        (None, _) => (value_to_vec3(a)?, b, None),
+    };
+    let straight = options.map_or(Ok(None), |options| options.get::<Option<bool>>("straight"))?.unwrap_or(false);
+    Ok(Trip { to, speed, straight })
 }
 
 #[cfg(test)]
@@ -522,9 +507,24 @@ mod tests {
         for (script, expected) in [("return 10, 64, -3", [10.0, 64.0, -3.0]), ("return 10.5, 64, 3", [10.5, 64.0, 3.0])] {
             let (a, b, c) = lua.load(script).eval::<(Value, Option<f64>, Option<f64>)>().unwrap();
             assert_eq!(parse_pos_args(a.clone(), b, c).unwrap(), expected);
-            assert_eq!(parse_nav_args(a, b.unwrap(), c, Some(1.0)).unwrap(), (expected, 1.0));
+            let trip = parse_nav_args(&a, b.unwrap(), &Value::Number(c.unwrap()), Some(1.0), None).unwrap();
+            assert_eq!(trip, Trip { to: expected, speed: 1.0, straight: false });
         }
         assert!(parse_pos_args(Value::Boolean(true), Some(1.0), Some(2.0)).is_err());
+    }
+
+    #[test]
+    fn a_trip_may_have_options() {
+        let lua = mlua::Lua::new();
+        let trip = |script: &str| {
+            let (a, b, c, d, e) = lua.load(script).eval::<(Value, f64, Value, Option<f64>, Option<Table>)>().unwrap();
+            parse_nav_args(&a, b, &c, d, e)
+        };
+        let to = |straight| Trip { to: [1.0, 2.0, 3.0], speed: 0.5, straight };
+        assert_eq!(trip("return {x=1,y=2,z=3}, 0.5").unwrap(), to(false));
+        assert_eq!(trip("return {x=1,y=2,z=3}, 0.5, {straight=true}").unwrap(), to(true));
+        assert_eq!(trip("return {x=1,y=2,z=3}, 0.5, {}").unwrap(), to(false));
+        assert_eq!(trip("return 1, 2, 3, 0.5, {straight=true}").unwrap(), to(true));
     }
 
     #[test]
