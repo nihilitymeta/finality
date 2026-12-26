@@ -132,6 +132,21 @@ mod tests {
     }
 
     #[test]
+    fn nested_changes_are_visible_to_a_save_before_the_tick_ends() {
+        let rt = LuauRuntime::new(Vec::new()).unwrap();
+        let initial = EntityAiState { json: r#"{"nest":{"list":[1,2]}}"#.into() };
+        rt.load_mob(1, initial.clone());
+        run(&rt, 1, "local list = data.nest.list; rawset(list, 2, 3)");
+        let saved = rt.entity_state(1).encode_nbt().unwrap();
+        let saved = EntityAiState::decode_nbt(&saved).unwrap();
+        assert_eq!(saved.json, r#"{"nest":{"list":[1,3]}}"#);
+        assert!(rt.bridge().lock().unwrap().dirty_states.remove(&1));
+        run(&rt, 1, "assert(data.nest.list[2] == 3)");
+        assert_eq!(rt.entity_state(1), saved);
+        assert!(rt.bridge().lock().unwrap().dirty_states.is_empty());
+    }
+
+    #[test]
     fn what_cannot_be_saved_does_not_seem_kept() {
         let rt = LuauRuntime::new(Vec::new()).unwrap();
         run(&rt, 1, "data.at = vector.create(1, 2, 3); data.f = print; data.inf = math.huge; data.n = 1; data.list = { 1, print }");

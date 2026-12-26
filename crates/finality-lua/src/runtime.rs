@@ -134,6 +134,7 @@ pub struct LuauRuntime {
     watchdog: Arc<Watchdog>,
     /// Where scripts find the world while the game runs them (`live_world.rs`).
     live: Table,
+    pub(crate) goal_mob: Function,
     /// `mob.data` by entity id (`mob_data.rs`).
     pub(crate) mob_data: Table,
     bridge: Arc<Mutex<SharedBridge>>,
@@ -166,6 +167,7 @@ impl LuauRuntime {
         let lua = Lua::new();
         let watchdog = Watchdog::install(&lua);
         let live = lua.create_table().map_err(|e| e.to_string())?;
+        let goal_mob = crate::goals::mob_factory(&lua).map_err(|e| e.to_string())?;
         let mob_data = lua.create_table().map_err(|e| e.to_string())?;
 
         let bundle = load_bundle(&packages);
@@ -178,7 +180,7 @@ impl LuauRuntime {
             globals: lua.globals(),
         };
 
-        let runtime = Self { lua, watchdog, live, mob_data, bridge, packages, modules, seen };
+        let runtime = Self { lua, watchdog, live, goal_mob, mob_data, bridge, packages, modules, seen };
         runtime.install_globals()?;
         runtime.lua.sandbox(true).map_err(|e| format!("luau sandbox: {e}"))?;
         for mod_id in order {
@@ -209,11 +211,10 @@ impl LuauRuntime {
         let mut call = Some(call);
         let mut result = None;
         let scope = self.lua.scope(|scope| {
-            crate::live_world::install(scope, &self.live, host, level)?;
+            let _live = crate::live_world::install(scope, &self.live, host, level)?;
             result = call.take().map(|call| call());
             Ok(())
         });
-        crate::live_world::clear(&self.live);
         if let Err(err) = scope {
             log::warn!("[finality_lua] {err}");
         }
@@ -1268,36 +1269,30 @@ pub fn hit_to_lua(lua: &Lua, hit: &crate::world_api::RaycastHit) -> mlua::Result
     Ok(t)
 }
 
+const PLAYER_TABLE: &str = "finality_player_table";
+
 pub fn player_to_lua(lua: &Lua, p: &PlayerSnapshot) -> mlua::Result<Table> {
-    let t = lua.create_table_with_capacity(0, 14)?;
-    t.set("id", p.entity_id)?;
-    t.set("name", p.name.as_str())?;
-    t.set("uuid", p.uuid.as_str())?;
-    t.set("position", vec3_to_lua(p.position))?;
+    let factory = match lua.named_registry_value(PLAYER_TABLE)? {
+        Some(factory) => factory,
+        None => {
+            let factory: Function = lua.load(r#"
+                return function(id, name, uuid, position, x, y, z, yaw, pitch, dimension, game_mode, item, effects, armor)
+                    return { id = id, name = name, uuid = uuid, position = position, x = x, y = y, z = z,
+                             yaw = yaw, pitch = pitch, dimension = dimension, game_mode = game_mode,
+                             held = item and { item = item }, effects = effects, armor = armor }
+                end
+            "#).set_name("=player table").eval()?;
+            lua.set_named_registry_value(PLAYER_TABLE, &factory)?;
+            factory
+        }
+    };
     let [x, y, z] = p.position;
-    t.set("x", x)?;
-    t.set("y", y)?;
-    t.set("z", z)?;
-    t.set("yaw", p.yaw)?;
-    t.set("pitch", p.pitch)?;
-    t.set("dimension", p.dimension.as_str())?;
-    t.set("game_mode", p.game_mode)?;
-    if let Some(item) = &p.held_item {
-        let held = lua.create_table()?;
-        held.set("item", item.as_str())?;
-        t.set("held", held)?;
-    }
-    let effects = lua.create_table_with_capacity(p.effects.len(), 0)?;
-    for (i, eff) in p.effects.iter().enumerate() {
-        effects.set(i + 1, eff.as_str())?;
-    }
-    t.set("effects", effects)?;
-    let armor = lua.create_table_with_capacity(p.armor.len(), 0)?;
-    for (i, a) in p.armor.iter().enumerate() {
-        armor.set(i + 1, a.as_str())?;
-    }
-    t.set("armor", armor)?;
-    Ok(t)
+    let effects = lua.create_sequence_from(p.effects.iter().map(String::as_str))?;
+    let armor = lua.create_sequence_from(p.armor.iter().map(String::as_str))?;
+    factory.call((
+        p.entity_id, p.name.as_str(), p.uuid.as_str(), vec3_to_lua(p.position), x, y, z,
+        p.yaw, p.pitch, p.dimension.as_str(), p.game_mode, p.held_item.as_deref(), effects, armor,
+    ))
 }
 
 pub fn nearby_to_lua(lua: &Lua, n: &NearbyEntitySnapshot) -> mlua::Result<Table> {
