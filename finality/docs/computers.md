@@ -7,7 +7,7 @@ disk of its own. The engine adds no computer to the game. A mod declares a block
 - [Using a computer](#using-a-computer), for players
 - [Running a server with computers](#running-a-server-with-computers): safety, lost disks, backups
 - [Adding one to a mod](#adding-one-to-a-mod)
-- [How it works](#how-it-works), [limits](#limits) and [what has been tested](#what-has-been-tested)
+- [How it works](#how-it-works), [limits](#limits) and [testing a change](#testing-a-change)
 
 ## Using a computer
 
@@ -231,23 +231,7 @@ The [crate's README](../../crates/finality-computer/README.md#limits) has the fi
 - If the disk cannot be saved when a computer is broken, its last changes are lost (logged).
 - Tickets are visible to clients in item data. They are single use, not a permission check.
 
-## What has been tested
-
-As of December 2026:
-
-| | Linux | Windows |
-| --- | --- | --- |
-| Automated tests of programs, disks and scripts | Pass | Pass, but not yet run with locks |
-| In the real game | Placing, breaking, restarting, Vim, two players, a custom dimension, `/recover`, locks | **Never played** |
-
-- **Windows:** the release workflow runs the tests on every build. Nobody has played with computers on a real Windows PC
-  yet ([#17](https://github.com/nihilitymeta/finality/issues/17)). To check: open, type, save, lock, break and place
-  again, restart.
-- **Linux:** the game was played with software rendering, in single player and over LAN. A dedicated server has not been
-  tried with the current version.
-- Using a locked computer as an operator is covered by an automated test only.
-
-To test a change:
+## Testing a change
 
 ```sh
 crates/finality-computer/build-programs.sh   # once
