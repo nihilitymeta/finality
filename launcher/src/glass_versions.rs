@@ -1095,8 +1095,10 @@ impl Launcher {
                     line.push(tag.clone());
                 }
                 if let Some(about) = build_import::about(&tag) {
-                    let base = horizon_launcher::nightly::label(&about.base).unwrap_or(about.base);
-                    line.push(trf("Game files from {base}", &[("base", &base)]));
+                    if about.base != tag {
+                        let base = horizon_launcher::nightly::label(&about.base).unwrap_or(about.base);
+                        line.push(trf("Game files from {base}", &[("base", &base)]));
+                    }
                     line.push(about.file);
                 }
                 let mut line = line.join(" · ");

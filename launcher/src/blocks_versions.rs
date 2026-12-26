@@ -90,8 +90,10 @@ impl Launcher {
             meta.push(trf("Built on {base}", &[("base", &about.base)]));
         }
         if let Some(about) = build_import::about(tag) {
-            let base = horizon_launcher::nightly::label(&about.base).unwrap_or(about.base);
-            meta.push(trf("Game files from {base}", &[("base", &base)]));
+            if about.base != tag {
+                let base = horizon_launcher::nightly::label(&about.base).unwrap_or(about.base);
+                meta.push(trf("Game files from {base}", &[("base", &base)]));
+            }
             meta.push(about.file);
         }
         if let Some(n) = on_disk(&tag.to_string()) {
