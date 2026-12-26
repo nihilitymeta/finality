@@ -116,6 +116,9 @@ The `mob` of `E:on_tick`, `on_hurt`, `on_interact` and `on_death` has `id`, `kin
 `on_hurt` also `yaw`, `pitch`, `baby` and `dimension`. It has no methods. Changes to `data` are saved, as in a goal.
 Return `true` from `on_interact` if that was all: the game then does nothing more with the click.
 
+`on_tick` runs once in each tick of a living mob, vanilla's and your own alike, after the mob's own tick and its goals.
+It runs for every loaded mob of the type, so keep it cheap; a goal runs only while it is chosen.
+
 ## Reachable destinations
 
 Goal callbacks expose `mob.head_yaw`, `mob.head_pitch`, and `mob.body_yaw`
@@ -245,8 +248,8 @@ Example: [`finality/examples/custom_ui/`](../examples/custom_ui/README.md).
 ## Persistence & runtime quirks
 
 - **Per-mob persistent state (`mob.data`):** stored in native nested NBT under `finality_lua:state` (`copy_on_death = false`, `sync = false`). Functions, threads, userdata, and buffers are stripped on encode, and so is a table inside itself (`node.next.prev`). Keys keep their type: `{ [42] = true }` has the number 42 again, written as `"#42"` in the NBT. A table of more than 50,000 values is refused with a warning, and what was saved before stays. The same goes for `self` in a goal.
-- **Dirty-state flushing:** `general_entity_tick` only fires for mod/content entity types, not vanilla mobs. `dirty_states` are flushed on `server_tick` and hydrated on `entity_join_level` so vanilla mob state persists across server restarts too.
-- **Goal vs. tick ordering:** on mod entity types, `Goal` callbacks run before `general_entity_tick` in the same tick; `general_entity_tick` must not overwrite `entity_states` if the entity is already loaded in memory.
+- **Dirty-state flushing:** what callbacks and goals change is kept in `entity_states` and saved with the entity when its level's tick ends (`dirty_states`). It is read back on `entity_join_level`.
+- **Goal vs. tick ordering:** `on_tick` comes from `entity_tick_post`, which fires for every entity once all mobs have ticked. `Goal` callbacks of the same tick ran before it, so it must not overwrite `entity_states` of an entity that is already in memory. `general_entity_tick` would leave out vanilla mobs.
 - **What `mob:nearby()` and `mob:nearest()` see:** mobs come from a snapshot taken when their level's last tick ended, since the game has lent its mob list to the goals while they run. Everything else (players, items, projectiles) is read live.
 - **Limits:** a callback, or a script that is loading, may run for 5 seconds and take 256 MiB more memory. One that goes beyond is stopped, and nothing of its mod (or script set) runs until it is reloaded.
 - **Several mods on one entity type:** each has its own goals and callbacks and all of them run, in load order. Within a mod, a second `E:goals` or `E:on_tick` replaces the first.

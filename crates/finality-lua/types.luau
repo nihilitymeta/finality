@@ -212,6 +212,7 @@ export type EntityBuilder = {
     kind: string,
     goals: (self: EntityBuilder, defs: { { any } }) -> (),
     on_spawned: (self: EntityBuilder, cb: (ev: { kind: string, position: vector, x: number, y: number, z: number, natural: boolean }) -> ()) -> (),
+    -- Once in each tick of a living mob of this type, after its goals.
     on_tick: (self: EntityBuilder, cb: (mob: EventMob) -> ()) -> (),
     on_hurt: (self: EntityBuilder, cb: (mob: EventMob, hit: { causing: number }) -> ()) -> (),
     -- True: the interaction is dealt with, and the game does nothing more with it.
