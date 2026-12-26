@@ -52,6 +52,7 @@ target's body. There is no automatic test for partially exposed bodies.
 Missing level or facing data prevents a sighting. The voxel test treats air,
 water, plain glass and glass panes as transparent; other blocks and missing
 block data obstruct sight. It does not model light or partial block shapes.
+
 ### Ray budget
 
 `can_see`, `mob:has_line_of_sight` and `mob:raycast_blocks` share one budget of
@@ -107,7 +108,7 @@ is covered by the entity NBT round-trip test.
 
 ## Populated sensory benchmark
 
-Using the [prepared 26.4.1 environment](navigation.md), run:
+In the [prepared environment](navigation.md#reproduce-the-tests-with-rootless-podman), run:
 
 ```sh
 cargo test --locked --profile fast -p horizon-client --lib finality_perception_load -- --ignored --nocapture
@@ -120,19 +121,6 @@ point behind a wall and a point behind the animal. Hearing exercises distant
 events or a burst of explosions beyond a common wall. Mixed cases combine
 vision and hearing. The fixture excludes navigation, movement and saving.
 
-Median callback ms for the full population on the development machine:
-
-| Case | 100 | 250 | 500 | 500 before tuning |
-|---|---:|---:|---:|---:|
-| Idle | 0.87 | 2.18 | 4.48 | 4.50 |
-| Vision | 0.95 | 2.38 | 4.90 | 4.85 |
-| 512 distant events | 0.98 | 2.50 | 5.07 | 5.14 |
-| 16 sounds | 3.14 | 7.40 | 13.25 | 20.68 |
-| Vision + one sound | 1.20 | 3.04 | 5.78 | 6.12 |
-| Vision + 16 sounds | 3.24 | 7.59 | 13.35 | 22.01 |
-
-For 500 cows with vision and 16 sounds, p95 went from 23.20 to 14.30 ms.
-A repeat measured 13.53 ms median and 15.04 ms p95. Preparation cost about
-0.43 ms separately. Hearing reuses clear voxel reads within a single call;
-the benefit depends on how much the sound paths overlap. These are synthetic
-stress cases. Stagger routine decisions and avoid repeated queries per goal.
+Hearing reuses clear voxel reads within a single call; the benefit depends on
+how much the sound paths overlap. These are synthetic stress cases. Stagger
+routine decisions and avoid repeated queries per goal.

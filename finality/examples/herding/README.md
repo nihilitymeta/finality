@@ -185,18 +185,13 @@ and incidents it already holds are ignored as duplicates. Everything fades below
 entity's AI state; signals and the engine's incident ledger are transient and
 not saved. After a restart only an animal's own memory remains, and it keeps
 aging from the **original** observation tick. The NBT round trip is covered by
-tests, and a real world save/reopen was run on a dedicated 26.3 server with the
-[`reports_live`](../reports_live/README.md) mod: five cows, one witness, one
-relayed incident (one `reported` and three `rumor` copies, plus the witness's
-own sighting). After `save-all`, stop and restart, every cow had exactly the
-records it had before (provenance, origin, incident, hops, original tick,
-subject), nothing was re-shared, and all of it expired on schedule.
+tests. The [`reports_live`](../reports_live/README.md) mod checks it in a real
+world: after `save-all`, stop and restart, every cow must have exactly the
+records it had, and nothing may be shared again. Both cover a mod's own memory,
+not a shared herd store, which does not exist.
 
-Limits of that check: one run, five cows, a clean `save-all` then stop (not a
-crash), and it exercises a mod's own memory, not a shared herd store, which
-does not exist. Goal callbacks read the live game time before they run, so
-`horizon.ticks()` is correct on the first tick after a load (it used to read 0
-until the server's first tick; the live run now shows the real tick there).
+Goal callbacks read the live game time before they run, so `horizon.ticks()` is
+correct on the first tick after a load.
 `Memory.report_for` still returns `"future"` for a record newer than `now`
 rather than letting `emit_signal` raise.
 

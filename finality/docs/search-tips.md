@@ -1,6 +1,6 @@
 # Searching the repo
 
-The workspace has over 100 crates plus Python, Java, JSON, Markdown and shader files. An unscoped `rg` returns mostly unrelated hits. These habits keep results small and relevant.
+The workspace has about 100 crates plus Python, Java, JSON, Markdown and shader files. An unscoped `rg` returns mostly unrelated hits. These habits keep results small and relevant.
 
 Required: `rg` (ripgrep) and `git`. Optional: `fd`, `ast-grep`. Neither optional tool is installed in the cloud container.
 
@@ -10,7 +10,7 @@ Required: `rg` (ripgrep) and `git`. Optional: `fd`, `ast-grep`. Neither optional
 rg -t rust -l 'pattern' crates/finality-*/ finality/
 ```
 
-The glob `crates/finality-*/` picks up new Finality crates automatically. It currently matches `finality-lua`, `finality-nav` and `finality-ui`.
+The glob `crates/finality-*/` picks up new Finality crates automatically.
 
 - Luau files: `rg`'s built-in `lua` type matches `*.lua` only, so `-t lua` misses `.luau`. Use `-g '*.luau'`, or `-g '*.{rs,luau}'` for both.
 - Upstream integration points: read the "Modified upstream files" table in [`UPSTREAM.md`](../UPSTREAM.md) instead of searching. It lists every upstream file Finality edits and why.
@@ -73,7 +73,7 @@ rg -t rust -n '^\s*impl\b.*\bName\b' crates/
 rg -t rust -n '^\s*(pub(\([^)]*\))?\s+)?(mod|use)\b.*\bName\b' crates/
 ```
 
-A name can be defined in more than one crate. Searching `Finder` finds `crates/horizon-client/src/mobs/path.rs`, `crates/horizon-client/src/mobs/monster_brain.rs` and a test helper. Read the paths before opening anything.
+A name can be defined more than once. `Finder` is the pathfinder in `crates/horizon-client/src/mobs/path.rs`, but also an enum in `mobs/monster_brain.rs`, one in the test commands and a test helper. Read the paths before opening anything.
 
 ## 5. Find files by name
 

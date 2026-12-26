@@ -1,5 +1,8 @@
 # Installing a Finality build
 
+Finality plays **Minecraft 26.4.1**. You need your own copy of Minecraft: Java Edition, with 26.4.1 installed and
+started once. Coming from a 26.3 build? See [Updating from 26.3](#updating-from-263).
+
 Finality's launcher and game are unsigned builds from this repository's GitHub releases
 (`finality-windows.yml`, `finality-linux.yml`). The launcher still downloads **upstream Horizon's signed Nightly**
 as a *base*; the Finality game is imported over that base. Nothing here changes what upstream's server serves.
@@ -14,7 +17,7 @@ build which version it plays, imports it on an installed base for that version, 
    hold the game, since the launcher is published only when it changed. The launcher is unsigned: SmartScreen shows a warning, choose *More info → Run anyway*.
 2. Open the launcher. On first start it installs upstream's latest Nightly (Versions page). Wait for it to finish.
 3. Import the game: on the **Versions** page press **Get Finality** (downloads the newest release from GitHub and asks
-   you to trust it), or press **Import a game build…** / drop `horizon-finality-windows-x64.zip` on the launcher window and accepting the
+   you to trust it), or press **Import a game build…** or drop `horizon-finality-windows-x64.zip` on the launcher window and accept the
    trust question, or from a terminal:
 
    ```powershell
@@ -33,7 +36,7 @@ Settings → About: `0.2.0 · Finality finality-dev-12`). At every start it look
 release with the launcher archive (the most recently **published** one, whatever its tag); when there is one it downloads it and puts it in place (`finality_update.rs`),
 and the version line then says `… · finality-dev-14 after restart`. Restart the launcher to use it, and the line
 shows the new tag. A failed check shows `update check failed: …` there. Skipped for package-managed and Flatpak
-launchers (update the bundle by hand), builds without a tag, and when `HORIZON_LAUNCHER_NO_SELF_UPDATE` is set. The archive is fetched over https
+launchers ([update the bundle by hand](#updating-the-flatpak)), builds without a tag, and when `HORIZON_LAUNCHER_NO_SELF_UPDATE` is set. The archive is fetched over https
 from this repository's release downloads; nothing signs it.
 
 ### Offline single-player (no Microsoft sign-in)
@@ -75,10 +78,32 @@ replaced, pruned or deselected by launcher updates, and this launcher never repl
    finds your Minecraft install automatically. Flatpak keeps its own data under
    `~/.var/app/io.github.whos_carmen.Finality/data`.
 
+### Updating the Flatpak
+
+The app's own files are read-only and the bundle names no repository, so neither the launcher nor `flatpak update`
+can replace it. **Get Finality** still fetches new games. For a new launcher, download the new bundle, then:
+
+```sh
+flatpak install --user --or-update finality-linux-x86_64.flatpak
+```
+
+Worlds, settings and installed versions are kept.
+
 ### Tarball / AppImage
 
 Use `horizon-launcher-linux-x86_64.tar.gz`, the AppImage, and `horizon-finality-linux-x86_64.tar.gz` as in
 the Windows steps above.
+
+## Updating from 26.3
+
+1. **Back up your worlds.** Opening one in 26.4.1 converts it, and there is no way back. The launcher can do it:
+   `horizon-launcher worlds backup "<world>"`.
+2. Install Minecraft 26.4.1 in the launcher you own it in, and start it once.
+3. Download the Finality launcher by hand, once, from the release `finality-2026-12-25` or a later one. Launchers from
+   before it refuse every download, because the repository has moved from `whos-carmen/finality`.
+4. On the **Versions** page install the newest Nightly if it is not there yet, then press **Get Finality**.
+
+The 26.3 builds stay in **Versions**. Only use them with worlds that 26.4.1 has not opened.
 
 ## Publishing a release
 
@@ -105,3 +130,5 @@ built game and answers `--help`. CI has no Minecraft install, so resource prepar
 - The imported game plays with the base's prepared-resource layout. If upstream's latest Nightly is much newer than
   the commit this repo is based on (`finality/UPSTREAM.md`), pick an older installed base with
   `import-build --version <base>`.
+- Upstream only keeps its newest Nightlies for download. Once those are for a newer Minecraft version than Finality's,
+  a new install finds no base that fits until Finality is synced. Versions that are already installed keep working.

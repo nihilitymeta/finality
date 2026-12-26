@@ -173,7 +173,7 @@ actually uses rather than every neighbour every tick.
 
 ## Reproducing the populated goal test
 
-With the [prepared 26.4.1 environment](navigation.md), run:
+In the [prepared environment](navigation.md#reproduce-the-tests-with-rootless-podman), run:
 
 ```sh
 cargo test --locked --profile fast -p horizon-client --lib finality_social_populated_goals -- --ignored --nocapture
@@ -181,8 +181,7 @@ cargo test --locked --profile fast -p horizon-client --lib finality_social_popul
 
 The fixture places 100 stationary cows in one herd with ten families. It
 checks a two-tick family alarm, identity continuity, nearest lookup and herd
-size during warmup. Over the following 41 samples, 100 goal callbacks each
-querying nine relatives and checking for expired alarms took **2.34 ms median,
-2.36 ms p95** on the development machine. This excludes collecting and
+size during warmup, then times 100 goal callbacks, each querying nine
+relatives and checking for expired alarms. This excludes collecting and
 publishing the snapshot, active alarm bursts, sensory checks, pathfinding,
 movement and saving. It is a callback benchmark, not a server tick budget.

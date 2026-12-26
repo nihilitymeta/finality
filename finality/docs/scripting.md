@@ -31,6 +31,8 @@ It stays **headless** (no `egui`, `wgpu`, or `winit` dependency). For the UI/dev
 | `src/goals.rs` | `LuauGoal` implementing `mod_api::Goal`, `mob` proxy (`data`, `jump`, `look_at`, `navigate_to`, `delta_movement`, `attack`, senses, raycasting) |
 | `src/navigation.rs` | Goal-only reachability snapshots, bounded cover candidate shortlist and destination scoring through `finality-nav` |
 | `src/sight.rs` | Per-callback ray budget (32) and shared read caches behind `mob:has_line_of_sight`, `mob:raycast_blocks` and `mob:can_see` |
+| `src/perception.rs` | `mob:can_see` and `mob:heard`, and the server's recent disturbances behind them: see [`perception.md`](perception.md) |
+| `src/social.rs` | Social IDs, groups, signals and collective reports: see [`social.md`](social.md) |
 | `src/live_world.rs` | `horizon.block`, `surface_height`, `raycast`, `raycast_blocks`, `has_line_of_sight`: live reads while a callback runs |
 | `src/watchdog.rs` | Time and memory limits of scripts |
 | `src/world_api.rs` | `WorldView` / `SnapshotWorldView`, `surface_height_at` (world-space Y from `Heightmap::MotionBlocking`), `raycast_blocks` & `has_line_of_sight` over `finality-nav`'s shared DDA |
@@ -228,7 +230,7 @@ Scripts run on the server: a dedicated one, the LAN host, or the game itself in 
 ### Reference
 
 - **Drawing.** The draw function runs when the window is first shown, whenever its player resizes it, and on `win:redraw()`; not every frame. What it drew stays on screen in between, so change your state and call `redraw()`. An error in it is shown in the window.
-- **Shapes** take a colour or a table: `rect`, `circle` (`fill`, `stroke`, `width`, and `rounding` for `rect`), `line`, `path` (`color`, `width`; `closed = true` with `fill` makes a convex polygon), `text`, `image`, `clip` / `unclip`. Text with `advance = n` puts each character in its own `n`-wide cell, for terminal-like grids.
+- **Shapes** take a colour or a table: `rect`, `circle` (`fill`, `stroke`, `width`, and `rounding` for `rect`), `line`, `path` (`color`, `width`; `closed = true` with `fill` makes a convex polygon), `text`, `image`, `clip` / `unclip`. Text with `advance = n` puts each character in its own `n`-wide cell, for terminal-like grids. A canvas that draws too much loses the rest, with a warning in the player's log.
 - **Fonts and images** are named `"<mod_id>:<path>"` and read from the mod's own package: `assets/<mod_id>/font/<path>.ttf` (or `.otf`) and `assets/<mod_id>/textures/<path>.png`. A missing font falls back to monospace; a missing image draws nothing. Both log a warning.
 - **Mouse** (`x`, `y`, `button`, `shift`, `ctrl`, `alt`): `mouse_down`, `mouse_up`, `click`, `mouse_move` (`dragging`; only while a button is held unless `hover = true`), `scroll` (`dx`, `dy` in lines).
 - **Keyboard**, with `keyboard = true` in the canvas options: `key` (`key`, `pressed`, `repeat`, modifiers; names as in egui: `Enter`, `Backspace`, `Left`, `A`), `text` for typed characters, `paste`. Escape gives the keyboard back to the game unless `capture_escape = true`; the UI focus key (F8) always works.

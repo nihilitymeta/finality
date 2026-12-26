@@ -14,7 +14,7 @@ Policy: **no workflow runs unless the owner asks for one.** Every workflow in `.
 - **Newly added upstream workflows start enabled.** After each sync, disable any new workflow file: `gh api -X PUT repos/nihilitymeta/finality/actions/workflows/<id>/disable` (ids from `gh api repos/nihilitymeta/finality/actions/workflows`).
   An upstream workflow is only listed there once it is on `main` or has run. New with 26.4.1: `android-arm64.yml` and `published-mods.yml` (run on a push to `main`, the second on pull requests too), `daily-tests.yml` and `parity-catch-up.yml` (scheduled; they do nothing outside `horizon-rust/horizon`).
 - **To do a run when asked:** enable that one workflow (`.../enable`), run it (`gh workflow run` or the Actions tab; a disabled workflow cannot be dispatched), then disable it again.
-- **Finality's own workflows are the exception:** `finality-*.yml` (`finality-windows.yml`, `finality-linux.yml`) are owned by this repo, stay enabled, and run only by hand (`workflow_dispatch`; both call `finality-programs.yml`); see [`docs/installing.md`](docs/installing.md).
+- **Finality's own workflows are the exception:** `finality-*.yml` (`finality-windows.yml`, `finality-linux.yml`) are owned by this repo, stay enabled, and run only by hand (`workflow_dispatch`; both call `finality-programs.yml`); see [`installing.md`](docs/installing.md#publishing-a-release).
 - **Dependabot Updates** is a dynamic workflow driven by `.github/dependabot.yml` (monthly, `github-actions` ecosystem). It cannot be disabled through the workflows API; turn it off in the repo's Settings, Advanced Security, Dependabot version updates.
 
 ## Modified upstream files
@@ -104,3 +104,4 @@ After merging:
    cargo build --profile fast -p horizon-game
    ```
 5. Update **Current upstream base commit** at the top of this file and smoke-test `/inspect`, focus toggle, and your mod in-game.
+6. With a new Minecraft version, change it where Finality's own files name it: `git grep -nF '<old version>' -- finality packaging/flatpak AGENTS.md`. Keep test results and timings out of the docs; they are out of date with the next change.

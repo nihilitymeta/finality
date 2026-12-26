@@ -5,6 +5,7 @@ This repository is **Finality**, a standalone public engine repo (`nihilitymeta/
 Finality extends Horizon with:
 - **`crates/finality-lua/`** — headless sandboxed Luau scripting runtime (hot-reloadable mob AI goals, senses, events, commands, native NBT state, optional `horizon.inspect_entity` and `horizon.panel.*` bridges)
 - **`crates/finality-ui/`** — standalone `egui` overlay, dev tools (`/inspect` NBT inspector), and a generic mod-agnostic declarative panel schema (`src/panels.rs`) for floating windows and docked HUD overlays (independent of Lua)
+- **`crates/finality-nav/`** — bounded reachability, cover and ray queries for mob goals
 - **`crates/finality-computer/`, `crates/finality-vfs/`** — sandboxed in-game computers and their disks, which mods add to blocks of their own with `horizon.computer` (`finality/docs/computers.md`)
 - **Blank-AI mob templates** — `horizon:mob`, `horizon:flying_mob`, `horizon:swimming_mob`
 
@@ -44,6 +45,8 @@ Finality extends Horizon with:
 
 ## Verification commands
 
+Use the Rust in `tools/ci/rust-version`, as the release builds do. Wasmtime, for the in-game computers, needs 1.97 or later; upstream's `rust-version` in `Cargo.toml` is lower.
+
 ```sh
 cargo test -p finality-lua
 cargo check -p finality-ui
@@ -52,7 +55,9 @@ cargo test -p horizon-mod-package content::entity_type
 cargo build --profile fast -p horizon-game
 ```
 
-Live dedicated server check (with prepared 26.4.1 resources):
+Releases ship `-p horizon-official`, renamed to `horizon-client`. `-p horizon-game` lacks its `horizon_inventory` mod and refuses worlds saved by a release, so use a world of its own with it.
+
+Live dedicated server check (with prepared resources):
 
 ```sh
 ./target/fast/horizon-client --dedicated --nogui --port 25599 --resources <prepared-dir>
