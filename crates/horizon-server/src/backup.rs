@@ -165,6 +165,7 @@ fn stamped(time: SystemTime, name: &str) -> Result<String, String> {
 }
 
 /// The files of a folder, under `prefix`, skipping the game's session lock: each with its name in the zip.
+/// Also skips the lock of Finality's computers, which Windows lets nobody else read, and files they are still writing.
 /// Only regular files and folders are taken, and links are not followed: vanilla worlds hold no symlinks
 /// (vanilla refuses a world with one unless allow-listed), while a link in an extracted archive could pull a
 /// file from outside the server folder into the zip, and a FIFO or device would make the copy never finish.
@@ -188,7 +189,7 @@ fn list_files(dir: &Path, prefix: &str, files: &mut Vec<(PathBuf, String)>) -> R
                 "horizon-server: backup skips {}: not a regular file or folder",
                 path.display()
             );
-        } else if name != "session.lock" {
+        } else if name != "session.lock" && !inner.contains("/finality-volumes/.") {
             files.push((path, inner));
         }
     }

@@ -136,13 +136,15 @@ fn list(world: &World, disks: &[(VolumeId, Place)], page: usize) -> String {
 }
 /// Disks without a computer that hold nothing. Those of places that are not loaded may be in use.
 fn empty_ones<'a>(world: &'a World, disks: &'a [(VolumeId, Place)]) -> impl Iterator<Item = (VolumeId, Option<OwnerKey>)> + 'a {
-    disks.iter().filter_map(|&(id, place)| {
+    // Read once: a world may have thousands of disks.
+    let locked = world.store.locked().ok();
+    disks.iter().filter_map(move |&(id, place)| {
         let at = match place {
             Place::InUse(_) | Place::Unloaded(_) => return None,
             Place::Vanished(at) => Some(at),
             Place::Item => None,
         };
-        let kept = world.store.access(id).is_ok_and(|access| access.locked);
+        let kept = locked.as_ref().is_none_or(|locked| locked.contains(&id));
         (!kept && world.store.glance(id).is_ok_and(|(_, holds)| !holds)).then_some((id, at))
     })
 }
@@ -159,10 +161,10 @@ fn delete_empty(world: &mut World, disks: &[(VolumeId, Place)], confirm: bool) -
              To delete them for good: /recover delete {EMPTY} confirm"
         ));
     }
-    for (id, at) in empty {
-        world.power_off(id);
-        world.store.delete(id, at).map_err(|e| e.to_string())?;
+    for (id, _) in &empty {
+        world.power_off(*id);
     }
+    world.store.delete_all(&empty).map_err(|e| e.to_string())?;
     log::info!("[computer] deleted {count} empty disks");
     Ok(format!("Deleted {count} empty"))
 }
@@ -359,5 +361,21 @@ mod tests {
         assert_eq!(delete_empty(&mut world, &disks, true), Ok("Deleted 1 empty".into()));
         assert_eq!(world.store.owners().unwrap().len(), known - 1);
         assert!(delete_empty(&mut world, &disks[1..], true).is_err());
+    }
+
+    #[test]
+    fn locked_empty_disks_stay() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut world = new_world(tmp.path());
+        let mut disks = Vec::new();
+        for x in 0..3 {
+            let at = overworld([x, 0, 0]);
+            let (id, owner, _) = world.store.take_place_by(Some(1), at, None).unwrap();
+            world.store.set_locked(id, owner, x == 1).unwrap();
+            disks.push((id, Place::Vanished(at)));
+        }
+        assert_eq!(delete_empty(&mut world, &disks, true), Ok("Deleted 2 empty".into()));
+        let left: Vec<_> = world.store.owners().unwrap().iter().map(|(id, _)| *id).collect();
+        assert_eq!(left, [disks[1].0]);
     }
 }
