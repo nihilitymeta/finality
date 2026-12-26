@@ -31,7 +31,7 @@ Keep this table up to date whenever a Finality change edits a file outside `crat
 | `crates/horizon-client/src/mobs/nav.rs` | Constructs a read-only finder using the current mob's movement profile |
 | `crates/horizon-client/src/game/modding/native_goal_ticks/mod.rs` | Forwards area reads, bounded cover probes, rotation pose and standing body orders to goals; syncs applied body yaw |
 | `crates/horizon-mod-vocab/src/block/fluid_capability.rs`, `crates/horizon-mod-vocab/src/block/unresolved_fluid.rs` | Hashable fluid resources and identities for generic logistics maps |
-| `crates/horizon-mod-vocab/src/entity/goals.rs` | Adds Finality goal-backend reads for reachability, cover and rotation pose, and standing body orders |
+| `crates/horizon-mod-vocab/src/entity/goals.rs` | Adds Finality goal-backend reads for reachability, cover and rotation pose, standing body orders and straight walks |
 | `crates/horizon-mod-host/Cargo.toml` | Adds `finality-lua` dependency |
 | `crates/horizon-mod-host/src/lib.rs` | Re-exports `set_inspect_entity_handler`, `set_panel_op_handler`, `dispatch_panel_action_json`, and `read_package_asset` to bridge scripts to the UI, and `snapshot_entity_attachments` for saves |
 | `crates/horizon-mod-host/src/loading.rs` | Registers `finality_lua` as a built-in mod and calls `finality_lua::register_packages(...)` once a load attempt stands (upstream retries without a mod that fails) |
@@ -43,7 +43,7 @@ Keep this table up to date whenever a Finality change edits a file outside `crat
 | `crates/horizon-client-render/src/settings.rs` | Loads/keeps/saves `key.finality.ui_focus` alongside `key.fullbright` |
 | `crates/horizon-client-render/src/gfx.rs` | `Renderer::finality_overlay`, drawn on the HUD's target before present |
 | `crates/horizon-client/Cargo.toml` | Adds `finality-ui` dependency and `finality-nav` for bounded cover rays; `finality-lua` is a test dependency |
-| `crates/horizon-client/src/game/modding/native_goal_ticks/finality_navigation_tests.rs` | Integrated server tests of Luau goals selecting native paths and escaping to bounded cover, plus open/wall/gate/glass/unknown raycasts |
+| `crates/horizon-client/src/game/modding/native_goal_ticks/finality_navigation_tests.rs` | Integrated server tests of Luau goals selecting native paths and escaping to bounded cover, of straight walks, plus open/wall/gate/glass/unknown raycasts |
 | `crates/horizon-client/src/game/modding/native_goal_ticks/finality_navigation_bench.rs` | Opt-in group navigation and 100/500-mob cover-query benchmarks in the integrated server fixture |
 | `crates/horizon-client/src/game/modding/native_goal_ticks/finality_on_tick_tests.rs` | Integrated server test of `on_tick` on vanilla mobs and a mod's own, including same-tick save and unload |
 | `crates/horizon-client/src/game/modding/native_goal_ticks/finality_attack_tests.rs` | Integrated server test of `mob:attack` on a mob, a player and refused targets |
@@ -67,6 +67,7 @@ Keep this table up to date whenever a Finality change edits a file outside `crat
 | `crates/horizon-game/src/lib.rs` | Registers `request_inspect_entity`, the JSON panel bridges and the UI asset loader between `horizon_client` and `horizon_mod_host`, and the entity attachment snapshot bridge |
 | `crates/horizon-client/src/game/world/persist.rs` | Includes pending script state in entity snapshots and excludes transient body orders |
 | `crates/horizon-client/src/game/mobs/creatures/mod.rs` | Syncs ordered body yaw after positioning riders |
+| `crates/horizon-client/src/mobs/nav.rs` | `Mob::nav_move_straight`: follows a searched path in straight lines, for `mob:navigate_to(..., { straight = true })` |
 | `crates/horizon-client/src/mobs/control.rs` | Applies body orders to standing mobs with normal neck limits |
 | `crates/horizon-client/src/game/network/remote/tick_entities.rs` | Draws a mob with the server's body yaw while its order applies |
 | `crates/horizon-client/src/game/network/remote/attachment_query_tests.rs` | Client tick regression for a synced body order and its removal |

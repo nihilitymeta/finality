@@ -145,6 +145,21 @@ Return `true` from `on_interact` if that was all: the game then does nothing mor
 `on_tick` runs once in each tick of a living mob, vanilla's and your own alike, after the mob's own tick and its goals.
 It runs for every loaded mob of the type, so keep it cheap; a goal runs only while it is chosen.
 
+## Walking
+
+`mob:navigate_to(target, speed, options?)` searches a path and follows it, from the middle of one block to the middle of
+the next, as the game's own mobs do. In a direction that is neither along an axis nor diagonal, that is a zigzag, and
+calling it again while the mob walks starts a new one.
+
+```lua
+mob:navigate_to(target, 1.5, { straight = true })
+```
+
+With `straight`, a mob that walks on the ground goes straight past every block it need not turn at. It keeps its whole
+body clear of walls, water, drops of more than a block and anything else the search avoids, and goes over single steps.
+Asked while it jumps or falls, it keeps to the way it has until it lands; without `straight`, that call ends the walk.
+Use it for mobs that run, or whose target moves. `target` may also be three numbers: `mob:navigate_to(x, y, z, speed, options?)`.
+
 ## Reachable destinations
 
 See [Sight and hearing](perception.md) for directional vision, recent server events and a short-term memory example.

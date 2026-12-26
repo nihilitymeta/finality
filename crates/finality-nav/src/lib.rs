@@ -3,6 +3,9 @@
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap};
 
+mod straight;
+pub use straight::{Room, Walker, distance_to_block};
+
 pub const MAX_COST: f32 = 32.0;
 pub const MAX_NODES: usize = 1024;
 

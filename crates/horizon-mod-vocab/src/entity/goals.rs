@@ -261,6 +261,12 @@ impl<'a> GoalContext<'a> {
     pub fn move_to(&mut self, at: [f64; 3], speed: f64) -> bool {
         self.inner.move_to(at, speed)
     }
+    /// Finality: as [`GoalContext::move_to`], but walks in straight lines where it can, instead of from the middle of
+    /// one block to the middle of the next.
+    #[doc(hidden)]
+    pub fn move_straight(&mut self, at: [f64; 3], speed: f64) -> bool {
+        self.inner.move_straight(at, speed)
+    }
     /// `getNavigation().moveTo(path, speed)`: follow a path the mod computed,
     /// as [`MobRef::move_to_path`](crate::MobRef::move_to_path) does on the
     /// handle. The engine classifies each node's type on submit and trims the
@@ -375,6 +381,10 @@ pub trait GoalCxBackend {
     fn random(&mut self) -> &mut LegacyRandom;
     /// `GoalContext::move_to`.
     fn move_to(&mut self, at: [f64; 3], speed: f64) -> bool;
+    /// Finality: `GoalContext::move_straight`.
+    fn move_straight(&mut self, at: [f64; 3], speed: f64) -> bool {
+        self.move_to(at, speed)
+    }
     /// `GoalContext::move_to_path`.
     fn move_to_path(&mut self, path: Vec<PathNode>, speed: f64) -> Result<(), MoveToPathError>;
     /// `GoalContext::stop_navigation`.

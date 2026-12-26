@@ -64,6 +64,10 @@ pub struct Navigation {
     pub below_surface: bool,
     /// WallClimberNavigation.pathToPosition
     climb_to: Option<[i32; 3]>,
+    /// Finality: whether it follows its path in straight lines.
+    straight: bool,
+    /// Finality: where a mob that is in the air walks straight to once it lands, and how fast.
+    straight_to: Option<([f64; 3], f64)>,
 }
 /// A controlling passenger uses the vehicle's actual navigation, but the
 /// passenger's private navigation still ticks in Mob.serverAiStep.
@@ -105,6 +109,8 @@ impl Default for Navigation {
             avoid_sun: false,
             below_surface: false,
             climb_to: None,
+            straight: false,
+            straight_to: None,
         }
     }
 }
@@ -117,6 +123,7 @@ impl Navigation {
     }
     pub fn stop(&mut self) {
         self.path = None;
+        self.straight_to = None;
     }
     /// A mob whose AI step a mod paused (`mobs::ai_pause`) keeps its path,
     /// and `doStuckDetection`'s timeout clock does not count the pause: on
@@ -457,6 +464,7 @@ impl Mob {
         // `PathNavigation.moveTo(Path, speed)`: the stuck check restarts only
         // when the new path actually replaces the old one.
         let mut replaced = false;
+        (self.ai.nav.straight, self.ai.nav.straight_to) = (false, None);
         match found {
             FoundPath::None => {
                 self.ai.nav.path = None;
@@ -552,6 +560,64 @@ impl Mob {
         let found = self.create_path_to_found(w, p, 1);
         self.nav_apply_found_path(w, found, speed)
     }
+    /// Finality: as [`Mob::nav_move_to`], but in straight lines where the ground allows it. In the air, where no path can
+    /// be searched, a mob keeps the one it has until it lands.
+    pub fn nav_move_straight(&mut self, w: &MobWorld, at: [f64; 3], speed: f64) -> bool {
+        if !self.can_update_path() {
+            self.ai.nav.straight_to = Some((at, speed));
+            return true;
+        }
+        let mut found = self.create_path_to_found(w, at.map(|v| v.floor() as i32), 1);
+        if let FoundPath::New(path) = &mut found
+            && self.ai.nav.kind == NavKind::Ground
+            && self.ai.navigation_redirect.is_none()
+        {
+            let body = self.path_mob(w.attributes, w.difficulty.id);
+            let finder = Finder::new(w, &body, self.ai.nav.evaluator());
+            let room = |[x, y, z]: [i32; 3]| {
+                let kind = |y| finder.walk_path_type(x, y, z);
+                let fits = |kind| matches!(kind, PathType::Open | PathType::Walkable);
+                match kind(y) {
+                    feet if !fits(feet) || !(1..=self.height() as i32).all(|up| fits(kind(y + up))) => finality_nav::Room::No,
+                    PathType::Walkable => finality_nav::Room::Floor,
+                    _ => finality_nav::Room::Air,
+                }
+            };
+            let mut walker = finality_nav::Walker {
+                radius: f64::from(self.width()) * 0.5,
+                middle: f64::from((self.width() + 1.0) as i32) * 0.5,
+                room,
+            };
+            let at = self.position;
+            let nodes: Vec<_> = path.nodes.iter().map(|n| [n.x, n.y, n.z]).collect();
+            let way = walker.straighten([at.x, at.y, at.z], &nodes).into_iter().map(|[x, y, z]| {
+                let searched = path.nodes.iter().find(|n| [n.x, n.y, n.z] == [x, y, z]);
+                searched.copied().unwrap_or(PathNode { x, y, z, kind: PathType::Walkable })
+            });
+            path.nodes = way.collect();
+        }
+        let walks = self.nav_apply_found_path(w, found, speed);
+        self.ai.nav.straight = walks;
+        walks
+    }
+    /// Finality: `target`, or where the move control jumps toward it: a mob on a straight walk jumps up to a block just
+    /// before it touches it. Coming at an angle, it would else slide along the edge until it is near the block's middle.
+    fn leap_from(&self, w: &MobWorld, node: PathNode, target: Vec3, width: f32) -> Vec3 {
+        let way = [target.x - self.position.x, target.z - self.position.z];
+        let climbs = target.y - self.position.y > f64::from(self.max_up_step(w.attributes));
+        // A jump takes four ticks to rise by a block. Friction has left about half of the last tick's step.
+        let run = self.velocity.x.hypot(self.velocity.z) * 2.0 * 4.0;
+        let middle = f64::from((width + 1.0) as i32) * 0.5;
+        let at = [self.position.x, self.position.z];
+        if !self.ai.nav.straight
+            || !climbs
+            || finality_nav::distance_to_block(at, f64::from(width) * 0.5, middle, [node.x, node.y, node.z]) > run
+        {
+            return target;
+        }
+        let part = (0.9 / way[0].hypot(way[1])).min(1.0);
+        Vec3::new(at[0] + way[0] * part, target.y, at[1] + way[1] * part)
+    }
     pub fn nav_move_to_entity(
         &mut self,
         w: &MobWorld,
@@ -574,7 +640,7 @@ impl Mob {
         !matches!(found, FoundPath::None) && self.nav_apply_found_path(w, found, speed)
     }
     pub fn nav_stop(&mut self) {
-        self.ai.nav.path = None;
+        self.ai.nav.stop();
     }
     /// `PathNavigation.recomputePath`: only the cooldown or inability to
     /// update the path defers the search to a navigation tick.
@@ -671,6 +737,11 @@ impl Mob {
     /// PathNavigation.tick.
     fn tick_own_navigation(&mut self, w: &MobWorld) {
         self.ai.nav.tick += 1;
+        if self.can_update_path()
+            && let Some((at, speed)) = self.ai.nav.straight_to
+        {
+            self.nav_move_straight(w, at, speed);
+        }
         if self.ai.nav.delayed_recompute {
             self.recompute_path(w);
         }
@@ -760,7 +831,8 @@ impl Mob {
                 _ => target.y,
             };
             let speed = self.ai.nav.speed_modifier;
-            self.ai.mov.set_wanted(target.x, y, target.z, speed);
+            let target = self.leap_from(w, path.next_node(), Vec3::new(target.x, y, target.z), width);
+            self.ai.mov.set_wanted(target.x, target.y, target.z, speed);
         }
     }
     fn follow_the_path(&mut self, w: &MobWorld, width: f32) {

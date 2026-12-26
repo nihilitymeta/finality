@@ -607,6 +607,10 @@ impl GoalCxBackend for GoalCx<'_, '_> {
         self.m.nav_move_to(self.w, at, speed)
     }
 
+    fn move_straight(&mut self, at: [f64; 3], speed: f64) -> bool {
+        super::native_mob_navigation::navigation_move_accepts(at, speed) && self.m.nav_move_straight(self.w, at, speed)
+    }
+
     fn move_to_path(
         &mut self,
         path: Vec<mod_api::PathNode>,

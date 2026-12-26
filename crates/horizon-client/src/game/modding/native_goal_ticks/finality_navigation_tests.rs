@@ -129,6 +129,63 @@ fn finality_cover_visibility_distinguishes_open_wall_gate_glass_and_unknown() {
     });
 }
 
+/// `move_straight` over the game's own blocks: past everything it can walk past, and around the rest.
+#[test]
+#[ignore = "requires prepared vanilla data"]
+fn finality_walks_straight_where_the_ground_allows() {
+    with_game(|game| {
+        let state = |game: &super::super::Game<'_>, id: &str| game.pack.assets.registry.default_state(id).unwrap();
+        let (stone, lava) = (state(game, "minecraft:stone"), state(game, "minecraft:lava"));
+        game.world.chunks.insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+        let fill = |game: &mut super::super::Game<'_>, x: std::ops::Range<i32>, y: i32, z: std::ops::Range<i32>, block| {
+            for (x, z) in x.flat_map(|x| z.clone().map(move |z| (x, z))) {
+                game.world.set(x, y, z, block).unwrap();
+                game.world.path_type_block_updated(horizon_core::position::BlockPos::new(x, y, z));
+            }
+        };
+        fill(game, 0..16, 64, 0..16, stone);
+        let kind = game.res.mob_types().get("minecraft:cow").unwrap().clone();
+        let mut walk = |game: &super::super::Game<'_>, straight: bool| -> Vec<[i32; 3]> {
+            let mut cow = Mob::new(9001, kind.clone(), Vec3::new(1.7, 65.0, 1.2), 0.0);
+            cow.on_ground = true;
+            let world = game.mob_world_base(&[]);
+            let mut cx = GoalCx { blows: None, m: &mut cow, w: &world, host: game };
+            let to = [13.5, 65.0, 6.5];
+            assert!(if straight { cx.move_straight(to, 1.0) } else { cx.move_to(to, 1.0) });
+            cow.ai.nav.path.unwrap().nodes.iter().map(|n| [n.x, n.y, n.z]).collect()
+        };
+        assert!(walk(game, false).len() > 10);
+        assert_eq!(walk(game, true).len(), 1, "open ground");
+        // Asked in a jump, it goes on as it was until it lands. Told to stop, it stays.
+        let mut cow = Mob::new(9002, kind.clone(), Vec3::new(1.7, 65.0, 1.2), 0.0);
+        let world = game.mob_world_base(&[]);
+        let end = |cow: &Mob| cow.ai.nav.path.as_ref().and_then(|path| path.end()).map(|n| [n.x, n.z]);
+        for (on_ground, to, expected) in [(true, 13.5, 12..=13), (false, 5.5, 12..=13), (true, 5.5, 4..=5)] {
+            cow.on_ground = on_ground;
+            if !on_ground || to > 6.0 {
+                assert!(GoalCx { blows: None, m: &mut cow, w: &world, host: game }.move_straight([to, 65.0, 6.5], 1.0));
+            }
+            cow.nav_tick(&world);
+            assert!(end(&cow).is_some_and(|[x, _]| expected.contains(&x)), "{:?} on ground {on_ground}", end(&cow));
+        }
+        cow.on_ground = false;
+        let mut cx = GoalCx { blows: None, m: &mut cow, w: &world, host: game };
+        assert!(cx.move_straight([13.5, 65.0, 6.5], 1.0));
+        cx.stop_navigation();
+        cow.on_ground = true;
+        cow.nav_tick(&world);
+        assert_eq!(end(&cow), None);
+        // A step up across the way: it goes on beyond it in the same direction.
+        fill(game, 8..16, 65, 0..16, stone);
+        let climb = walk(game, true);
+        assert_eq!((climb.len(), climb[0]), (2, [8, 66, 4]), "{climb:?}");
+        // Lava is walked around, as the search does, with fewer turns.
+        fill(game, 4..6, 64, 0..7, lava);
+        let around = walk(game, true);
+        assert!(around.iter().any(|n| n[2] >= 7) && around.len() < walk(game, false).len(), "{around:?}");
+    });
+}
+
 #[test]
 #[ignore = "requires prepared vanilla data"]
 fn finality_luau_goal_escapes_to_reachable_cover() {
