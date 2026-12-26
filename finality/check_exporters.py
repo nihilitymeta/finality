@@ -21,7 +21,8 @@ def key():
     compiler = COMPILER.read_bytes().replace(b'\r', b'')
     digest = hashlib.sha256(re.search(rb'const SETTINGS: &str = "([^"]*)"', compiler)[1])
     digest.update(compiler)
-    for path in [*sorted(SOURCES.rglob('*.java')), ROOT / 'research-lock.json']:
+    # By name as text: Windows' own paths sort without regard to case.
+    for path in [*sorted(SOURCES.rglob('*.java'), key=Path.as_posix), ROOT / 'research-lock.json']:
         data = path.read_bytes().replace(b'\r', b'')
         digest.update(f'{path.relative_to(ROOT).as_posix()}\0{len(data)}\0'.encode() + data)
     return digest.hexdigest()
