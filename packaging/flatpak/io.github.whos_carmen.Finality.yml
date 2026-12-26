@@ -27,12 +27,10 @@ modules:
     buildsystem: simple
     build-commands:
       - install -Dm755 bin/horizon-launcher /app/bin/horizon-launcher
-      - install -Dm755 bin/horizon-client /app/bin/horizon-client
-      - install -Dm755 bin/horizon-ctl /app/bin/horizon-ctl
-      - install -Dm755 bin/horizon-prepare /app/bin/horizon-prepare
-      - install -Dm755 bin/horizon-server /app/bin/horizon-server
       - install -d /app/share/finality
-      - ln -s /app/bin/horizon-client /app/share/finality/horizon-finality-client
+      - cp -r game /app/share/finality/game
+      - ln -s ../share/finality/game/horizon-client ../share/finality/game/horizon-ctl ../share/finality/game/horizon-prepare ../share/finality/game/horizon-server /app/bin/
+      - ln -s game/horizon-client /app/share/finality/horizon-finality-client
       - install -Dm644 share/README.txt /app/share/finality/README.txt
       - install -Dm644 io.github.whos_carmen.Finality.desktop /app/share/applications/io.github.whos_carmen.Finality.desktop
       - install -Dm644 io.github.whos_carmen.Finality.metainfo.xml /app/share/metainfo/io.github.whos_carmen.Finality.metainfo.xml

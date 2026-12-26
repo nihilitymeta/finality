@@ -46,6 +46,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, 2026-11
         with:
           toolchain: ${{ steps.rust.outputs.version }}
+          # For horizon-wasm-std.wasm (finality/package.sh).
+          components: rust-src
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: finality-game-linux
@@ -79,9 +82,7 @@ jobs:
         run: |
           set -euo pipefail
           dir=horizon-finality-linux-x86_64
-          mkdir -p "dist/$dir"
-          for b in horizon-client horizon-ctl horizon-prepare horizon-server; do cp "target/release/$b" "dist/$dir/"; done
-          printf 'Finality game build for Linux x86_64 (unsigned), commit %s.\nImport it: horizon-launcher import-build --trust-unsigned %s.tar.gz\n' "$GITHUB_SHA" "$dir" > "dist/$dir/README.txt"
+          finality/package.sh target/release "dist/$dir"
           tar czf "dist/$dir.tar.gz" -C dist "$dir"
           ls -l dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -211,7 +212,8 @@ jobs:
               fi
             done
             test -L /app/share/finality/horizon-finality-client
-            test "$(readlink -f /app/share/finality/horizon-finality-client)" = "/app/bin/horizon-client"
+            test "$(readlink -f /app/share/finality/horizon-finality-client)" = "$(readlink -f /app/bin/horizon-client)"
+            /app/bin/horizon-launcher import-build --trust-unsigned /app/share/finality/horizon-finality-client
             /app/bin/horizon-launcher --version
             /app/bin/horizon-client --help > /tmp/help.txt 2>&1
             head -3 /tmp/help.txt
@@ -226,8 +228,8 @@ jobs:
 
   smoke:
     name: install and import (linux x86_64)
-    # Install the launcher, let it install upstream's signed base, import the Finality game over it: it must be listed,
-    # selected and start. Play itself needs a player's own Minecraft for the resources, so it is not run.
+    # Install the launcher and import the Finality game, which needs no base from upstream: it must be listed, selected
+    # and start. Play itself needs a player's own Minecraft for the resources, so it is not run.
     needs: [game, launcher]
     # Runs when the launcher job was skipped, not when one failed.
     if: ${{ !failure() && !cancelled() }}
@@ -252,7 +254,7 @@ jobs:
           gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern horizon-launcher-linux-x86_64.tar.gz --dir files
       - name: Runtime libraries for launcher and game
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon0 libxkbcommon-x11-0 libxcb1 libasound2 libudev1 libstdc++6
-      - name: Install a base, import Finality
+      - name: Import Finality with nothing else installed
         env:
           HORIZON_LAUNCHER_NO_SELF_UPDATE: '1'
           HORIZON_GITHUB_TOKEN: ${{ github.token }}
@@ -263,15 +265,13 @@ jobs:
           rm -rf "$HORIZON_LAUNCHER_HOME"
           tar xzf files/horizon-launcher-linux-x86_64.tar.gz -C files
           launcher="$PWD/files/horizon-launcher"
-          retry() { for i in 1 2 3 4; do "$@" && return 0; sleep $((i * 15)); done; return 1; }
-          retry "$launcher" install latest
           "$launcher" import-build --trust-unsigned files/horizon-finality-linux-x86_64.tar.gz
           "$launcher" --json versions --installed | tee installed.json
           python3 - <<'PY'
           import json
           d = json.load(open("installed.json"))
           imported = [t for t in d["installed"] if t.startswith("imported-")]
-          assert len(imported) == 1, f"expected one imported build, got {d}"
+          assert len(imported) == 1 and len(d["installed"]) == 1, f"expected one imported build and no base, got {d}"
           assert d["selected"] == imported[0], f"imported build is not selected: {d}"
           print("imported and selected:", imported[0])
           PY
