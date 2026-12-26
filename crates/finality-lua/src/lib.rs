@@ -34,7 +34,7 @@ pub use world_api::{NearbyEntitySnapshot, PlayerSnapshot, RaycastHit, SnapshotWo
 use mod_api::{
     self, AttachmentType, Command, CommandArgumentError, CommandArgumentKind, CommandArgumentType,
     CommandSender, CommandSuggestion, EntityJoinLevelEvent, EntityPart, EntityPartState,
-    GeneralEntityTickEvent, GoalRegistrar, Hooks, HostSide, LivingDeathEvent,
+    GoalRegistrar, Hooks, HostSide, LivingDeathEvent,
     LevelTickPostEvent, LivingIncomingDamageEvent, PlayerTickPostEvent, RegisterCommandsEvent, Registrar,
     RegistrationContext, RunModCommandEvent, ServerHost, ServerTickEvent, ServerTickPhase, Text,
 };
@@ -199,54 +199,6 @@ impl EntityPart for LuauEntityPart {
                 priority,
                 LuauGoal::new(self.runtime.clone(), mod_id, self.kind.clone(), name, flags),
             );
-        }
-    }
-
-    fn general_entity_tick(&self, host: &mut dyn ServerHost, event: &mut GeneralEntityTickEvent<'_>) {
-        let entity_id = event.entity.id();
-        // Only hydrate from NBT if not already loaded in memory (prevents clobbering
-        // writes made by a Luau `Goal` earlier in the same tick).
-        let already_loaded = {
-            let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-            let b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
-            b.entity_states.contains_key(&entity_id)
-        };
-        let initial = if already_loaded {
-            None
-        } else {
-            Some(LuauEntityPart::state(host, event.entity).unwrap_or_default())
-        };
-        let updated = {
-            let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-            let level = event.entity.level(host);
-            let now = level.and_then(|level| level.game_time(host));
-            {
-                let mut b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
-                b.scheduler.catch_up(now);
-                if let Some(init) = initial {
-                    b.social.restore(entity_id, &init);
-                    b.entity_states.insert(entity_id, init);
-                }
-            }
-            let callbacks = rt.callbacks(event.kind, |def| &def.on_tick);
-            if callbacks.is_empty() {
-                return;
-            }
-            let Ok(mob) = EventMob::new(&rt, entity_id, event.kind).and_then(|mob| mob.read(host, event.entity)) else {
-                return;
-            };
-            rt.with_world(host, level, || {
-                for (unit, func) in callbacks {
-                    rt.call_isolated(&unit, &format!("{}::on_tick", event.kind), func, &mob.table);
-                }
-            });
-            mob.keep(&rt);
-            let b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
-            b.entity_states.get(&entity_id).cloned().unwrap_or_default()
-        };
-        if LuauEntityPart::edit_state(host, event.entity, |_, s| *s = updated.clone()).is_ok() {
-            let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-            rt.bridge().lock().unwrap_or_else(|e| e.into_inner()).dirty_states.remove(&entity_id);
         }
     }
 }
@@ -423,6 +375,61 @@ impl Hooks for FinalityLua {
             b.level_entities.push((event.level, entities));
         }
         flush_dirty_states(host, &rt);
+    }
+
+    /// The game keeps no list of what ticks unless someone asks, so only while a script has an `on_tick`.
+    fn entity_tick_listened(&self, _: &mut dyn ServerHost, event: &mut mod_api::EntityTickListenedEvent) {
+        if let Ok(rt) = runtime() {
+            let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+            let b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
+            event.listened |= b.registry.entities.values().any(|def| !def.on_tick.is_empty());
+        }
+    }
+
+    /// `on_tick`, for vanilla's entities and those of mods alike: `general_entity_tick` leaves out vanilla's. What it
+    /// changes in `mob.data` is saved as the level's tick ends.
+    fn entity_tick_post(&self, host: &mut dyn ServerHost, event: &mut mod_api::EntityTickPostEvent<'_>) {
+        let Ok(rt) = runtime() else {
+            return;
+        };
+        let (callbacks, known) = {
+            let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+            let callbacks = rt.callbacks(event.kind, |def| &def.on_tick);
+            if callbacks.is_empty() {
+                return;
+            }
+            let b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
+            (callbacks, b.entity_states.contains_key(&event.entity))
+        };
+        // Gone in its own tick, or dying: `on_death` was the last scripts hear of it.
+        let Some(entity) = host.entity(event.entity) else {
+            return;
+        };
+        if host.living(entity).and_then(|living| living.health(host)).is_some_and(|health| health <= 0.0) {
+            return;
+        }
+        // Read only if not in memory, where a goal may have changed it earlier in this tick.
+        let saved = (!known).then(|| LuauEntityPart::state(host, entity).unwrap_or_default());
+        let level = entity.level(host);
+        let now = level.and_then(|level| level.game_time(host));
+        let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
+            b.scheduler.catch_up(now);
+            if let Some(saved) = saved {
+                b.social.restore(event.entity, &saved);
+                b.entity_states.insert(event.entity, saved);
+            }
+        }
+        let mob = EventMob::new(&rt, event.entity, event.kind).and_then(|mob| mob.read(host, entity));
+        if let Ok(mob) = mob {
+            rt.with_world(host, level, || {
+                for (unit, func) in callbacks {
+                    rt.call_isolated(&unit, &format!("{}::on_tick", event.kind), func, &mob.table);
+                }
+            });
+            mob.keep(&rt);
+        }
     }
 
     fn server_tick(&self, host: &mut dyn ServerHost, event: &mut ServerTickEvent<'_>) {
@@ -944,8 +951,7 @@ fn flush_actions(host: &mut dyn ServerHost, actions: Vec<PendingAction>) {
     }
 }
 
-/// Commits any in-memory `EntityAiState` mutations (including on vanilla mobs that do not
-/// fire `general_entity_tick`) back into each entity's native NBT attachment map.
+/// Commits any in-memory `EntityAiState` mutations back into each entity's native NBT attachment map.
 fn flush_dirty_states(host: &mut dyn ServerHost, rt: &Arc<Mutex<LuauRuntime>>) {
     let dirty: Vec<u32> = {
         let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
@@ -973,7 +979,10 @@ fn flush_dirty_states(host: &mut dyn ServerHost, rt: &Arc<Mutex<LuauRuntime>>) {
             Ok(()) => {}
             Err(mod_api::PartStateError::HolderBusy) => retry.push(id),
             Err(mod_api::PartStateError::Stale) => {}
-            Err(err) => log::warn!("[finality_lua] could not persist state for entity {id}: {err}"),
+            Err(err) => {
+                let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+                rt.warn_once(format!("could not save mob.data: {err}"));
+            }
         }
     }
     if !retry.is_empty() {

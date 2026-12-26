@@ -45,6 +45,7 @@ Keep this table up to date whenever a Finality change edits a file outside `crat
 | `crates/horizon-client/Cargo.toml` | Adds `finality-ui` dependency and `finality-nav` for bounded cover rays; `finality-lua` is a test dependency |
 | `crates/horizon-client/src/game/modding/native_goal_ticks/finality_navigation_tests.rs` | Integrated server tests of Luau goals selecting native paths and escaping to bounded cover, plus open/wall/gate/glass/unknown raycasts |
 | `crates/horizon-client/src/game/modding/native_goal_ticks/finality_navigation_bench.rs` | Opt-in group navigation and 100/500-mob cover-query benchmarks in the integrated server fixture |
+| `crates/horizon-client/src/game/modding/native_goal_ticks/finality_on_tick_tests.rs` | Integrated server test of `on_tick` on vanilla mobs and a mod's own |
 | `crates/horizon-client/src/game/modding/native_goal_ticks/finality_attack_tests.rs` | Integrated server test of `mob:attack` on a mob, a player and refused targets |
 | `crates/horizon-client/src/game/modding/native_goal_ticks/native_goal_ticks_tests.rs` | Test of the rotation pose; two helpers are visible to the Finality tests beside it |
 | `crates/horizon-client/src/game/modding/native_goal_ticks/finality_social_tests.rs` | Integrated server tests and timing of 100 Luau goals with populated social snapshots and line-of-sight rays |
