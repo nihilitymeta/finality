@@ -1140,7 +1140,10 @@ pub(crate) fn newest_installed(installed: &[String]) -> Option<&String> {
 pub fn base_for(current: Option<&str>, installed: &[String], update: bool) -> Option<String> {
     let imported = current.and_then(crate::build_import::about).map(|a| a.base);
     match imported.as_deref().or(current) {
-        Some(v) if !update && installed.iter().any(|t| t == v) => Some(v.to_owned()),
+        // Finality: nor is an imported build with its own game files.
+        Some(v) if !update && !crate::build_import::is_imported(v) && installed.iter().any(|t| t == v) => {
+            Some(v.to_owned())
+        }
         _ => newest_installed(installed).cloned(),
     }
 }

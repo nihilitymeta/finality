@@ -206,6 +206,15 @@ impl Launcher {
         })
         .detach();
     }
+    /// Finality: what the launcher installs without being asked. With nothing installed, the newest Finality build; who
+    /// plays one does not need upstream's versions.
+    pub(crate) fn install_newest(&mut self, cx: &mut Context<Self>) {
+        if self.installed.is_empty() {
+            self.get_finality(cx);
+        } else if !self.selected().is_some_and(|tag| build_import::is_finality(tag)) {
+            self.install_update();
+        }
+    }
     /// Downloads the newest Finality build from this repository's releases (`finality_build`) and asks the player to
     /// trust it, as a picked file is (`start_build_import`). The import then selects it for the instance.
     pub(crate) fn get_finality(&mut self, cx: &mut Context<Self>) {

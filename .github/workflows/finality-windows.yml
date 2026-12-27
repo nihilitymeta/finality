@@ -5,8 +5,7 @@ run-name: finality windows (${{ inputs.tag || 'build only' }})
 # GitHub-hosted runners, and optionally publishes them to a GitHub release of this repository.
 #   gh workflow run finality-windows.yml --ref <branch> -f tag=finality-2026-12-21
 # Without `tag` it only builds and uploads workflow artifacts (3 days).
-# The launcher still installs upstream's signed Nightly as its base; the Finality game is imported over it
-# (finality/docs/installing.md).
+# The game comes with all the files a launcher needs, so nothing from upstream is installed (finality/package.sh).
 # The launcher is only built with `-f launcher=true`. Otherwise the checks use the newest released one, and the
 # release holds no launcher files: launchers update to the newest release that has them, so they stay as they are.
 on:
@@ -52,6 +51,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, 2026-11
         with:
           toolchain: ${{ steps.rust.outputs.version }}
+          # For horizon-wasm-std.wasm (finality/package.sh).
+          components: rust-src
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: finality-game-windows
@@ -87,9 +89,7 @@ jobs:
         run: |
           set -euo pipefail
           dir=horizon-finality-windows-x64
-          mkdir -p "dist/$dir"
-          for b in horizon-client horizon-ctl horizon-prepare horizon-server; do cp "target/release/$b.exe" "dist/$dir/"; done
-          printf 'Finality game build for Windows x64 (unsigned), commit %s.\nImport it: horizon-launcher import-build --trust-unsigned horizon-finality-windows-x64.zip\n' "$GITHUB_SHA" > "dist/$dir/README.txt"
+          finality/package.sh target/release "dist/$dir"
           (cd dist && 7z a -tzip "$dir.zip" "$dir" > /dev/null)
           ls -l dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -153,8 +153,8 @@ jobs:
 
   smoke:
     name: install and import (windows x64)
-    # What a developer does: install the launcher, let it install upstream's signed base, import the Finality game over
-    # it. Checks the build is listed, selected and starts. The game's resources are prepared from a player's own
+    # What a player does: install the launcher and import the Finality game, which needs no base from upstream. Checks the
+    # build is listed, selected and starts. The game's resources are prepared from a player's own
     # Minecraft, which CI has none of, so Play itself is not run here.
     needs: [game, launcher]
     # Runs when the launcher job was skipped, not when one failed.
@@ -181,7 +181,7 @@ jobs:
           [[ -n "$tag" ]] || { echo "::error::no release has horizon-launcher-windows-x64.zip: run this workflow with launcher=true"; exit 1; }
           echo "launcher from $tag"
           gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern horizon-launcher-windows-x64.zip --dir files
-      - name: Install a base, import Finality
+      - name: Import Finality with nothing else installed
         env:
           HORIZON_LAUNCHER_NO_SELF_UPDATE: '1'
           HORIZON_GITHUB_TOKEN: ${{ github.token }}
@@ -192,15 +192,13 @@ jobs:
           rm -rf "$HORIZON_LAUNCHER_HOME"
           (cd files && 7z x -y horizon-launcher-windows-x64.zip > /dev/null)
           launcher="$PWD/files/horizon-launcher.exe"
-          retry() { for i in 1 2 3 4; do "$@" && return 0; sleep $((i * 15)); done; return 1; }
-          retry "$launcher" install latest
           "$launcher" import-build --trust-unsigned files/horizon-finality-windows-x64.zip
           "$launcher" --json versions --installed | tee installed.json
           python - <<'PY'
           import json, sys
           d = json.load(open("installed.json"))
           imported = [t for t in d["installed"] if t.startswith("imported-")]
-          assert len(imported) == 1, f"expected one imported build, got {d}"
+          assert len(imported) == 1 and len(d["installed"]) == 1, f"expected one imported build and no base, got {d}"
           assert d["selected"] == imported[0], f"imported build is not selected: {d}"
           print("imported and selected:", imported[0])
           PY

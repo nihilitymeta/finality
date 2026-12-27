@@ -1,7 +1,7 @@
 //! Finality-owned: fetches the newest Finality game build from this repository's GitHub releases, so the Versions
 //! page can offer it (the player still has to trust it, as for any imported build: `build_import`).
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The repository whose releases hold Finality builds.
 pub const REPO: &str = "nihilitymeta/finality";
@@ -118,6 +118,63 @@ pub fn download_latest() -> Result<PathBuf, String> {
     let path = dir.join(ASSET);
     std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(path)
+}
+
+/// The most a build with all its game files may unpack to.
+const MAX_UNPACKED: u64 = 2 << 30;
+
+/// The folder of the build at `path` that holds all its game files, so that it needs no installed base: a Finality
+/// release brings along what a Nightly has beside the game. An archive is unpacked into `scratch`; a program is looked
+/// at where it lies. None when there are only programs, or files for another Minecraft version than the program's.
+pub fn own_files(path: &Path, scratch: &Path, minecraft: Option<&str>) -> Result<Option<PathBuf>, String> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+    let error = |e: &dyn std::fmt::Display| format!("{name}: {e}");
+    let folders: Vec<PathBuf> = if [".zip", ".tar.gz", ".tgz"].iter().any(|end| name.ends_with(end)) {
+        let file = std::fs::File::open(path).map_err(|e| error(&e))?;
+        if name.ends_with(".zip") {
+            unzip(file, scratch).map_err(|e| error(&e))?;
+        } else {
+            let unpacked = flate2::read::GzDecoder::new(file).take(MAX_UNPACKED);
+            // Keeps to `scratch`, whatever the entries are called.
+            tar::Archive::new(unpacked).unpack(scratch).map_err(|e| error(&e))?;
+        }
+        let inside = std::fs::read_dir(scratch).map_err(|e| error(&e))?.flatten().map(|entry| entry.path());
+        std::iter::once(scratch.to_owned()).chain(inside).collect()
+    } else {
+        // The Flatpak names its game by a link.
+        let program = path.canonicalize().map_err(|e| error(&e))?;
+        program.parent().map(Path::to_owned).into_iter().collect()
+    };
+    let version = |folder: &Path| -> Option<String> {
+        let lock = std::fs::read(folder.join("research-lock.json")).ok()?;
+        let lock: serde_json::Value = serde_json::from_slice(&lock).ok()?;
+        lock["minecraft"]["version"].as_str().map(str::to_owned)
+    };
+    let prepare = format!("horizon-prepare{}", std::env::consts::EXE_SUFFIX);
+    Ok(folders.into_iter().find(|folder| {
+        folder.join(crate::backend::CLIENT).is_file()
+            && folder.join(&prepare).is_file()
+            && folder.join("exporters/manifest.json").is_file()
+            && version(folder).is_some_and(|version| minecraft.is_none_or(|minecraft| minecraft == version))
+    }))
+}
+
+fn unzip(file: std::fs::File, to: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let mut zip = horizon_port_pack::zip_intake::open(file)?;
+    let mut left = MAX_UNPACKED;
+    for i in 0..zip.len() {
+        let entry = zip.by_index(i)?;
+        let Some(path) = entry.enclosed_name().map(|name| to.join(name)).filter(|_| entry.is_file()) else {
+            continue;
+        };
+        std::fs::create_dir_all(path.parent().unwrap_or(to))?;
+        let copied = std::io::copy(&mut entry.take(left), &mut std::fs::File::create(&path)?)?;
+        left -= copied;
+        if left == 0 {
+            return Err("it is larger than expected".into());
+        }
+    }
+    Ok(())
 }
 
 /// The Minecraft version the game program `bytes` plays, as it says itself (`--launch-api`); None when it does not

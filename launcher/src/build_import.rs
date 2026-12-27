@@ -54,7 +54,8 @@ pub fn label(version: &str) -> Option<String> {
 /// What an imported build was made from: its `imported.json`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct About {
-    /// The installed base whose game files it plays with; a developer base remains unsigned.
+    /// The installed base whose game files it plays with; a developer base remains unsigned. Finality: the build itself
+    /// when it brought its own.
     pub base: String,
     /// The file the player picked.
     pub file: String,
@@ -148,6 +149,19 @@ pub fn import_for(
         .filter(|tag| instance.version.is_some() || !crate::developer_install::is_developer(tag));
     // Finality: the game files must be of the Minecraft version this program plays.
     let minecraft = crate::finality_build::minecraft_of(&program);
+    if requested.is_none() {
+        // Finality: a build that brings its own game files needs no base.
+        let importing = backend::version_dir("").join(".importing");
+        fs::create_dir_all(&importing).map_err(|e| e.to_string())?;
+        let scratch = tempfile::tempdir_in(&importing).map_err(|e| e.to_string())?;
+        if let Some(own) = crate::finality_build::own_files(path, scratch.path(), minecraft.as_deref())? {
+            let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+            let tag = install_from(&backend::version_dir(""), None, &own, &program, &file, &date)?;
+            backend::reuse_prepared_for(&tag);
+            crate::instances::use_version_for(&instance.id, &tag)?;
+            return Ok(tag);
+        }
+    }
     let installed = backend::installed();
     let any = !installed.is_empty();
     let installed =
@@ -323,6 +337,18 @@ pub(crate) fn install_in(
     file: &str,
     date: &str,
 ) -> Result<String, String> {
+    install_from(versions, Some(base), &versions.join(base), program, file, date)
+}
+
+/// [`install_in`] with the game files of the folder `from`: installed version `base`, or (Finality) the build's own.
+fn install_from(
+    versions: &Path,
+    base: Option<&str>,
+    from: &Path,
+    program: &[u8],
+    file: &str,
+    date: &str,
+) -> Result<String, String> {
     let _publication =
         crate::run_leases::installation().map_err(crate::native_mods::cache_error)?;
     let sha256: String = Sha256::digest(program)
@@ -354,13 +380,13 @@ pub(crate) fn install_in(
     let partial = versions
         .join(".importing")
         .join(format!("{tag}-{}-{n}", std::process::id()));
-    let record = serde_json::json!({ "base": base, "file": file, "sha256": sha256 });
+    let record = serde_json::json!({ "base": base.unwrap_or(&tag), "file": file, "sha256": sha256 });
     let made = fs::create_dir_all(&partial)
         .map_err(|e| e.to_string())
         .and_then(|()| {
             // The base whole: an install of the same tag meanwhile waits for the copy.
-            let _copying = crate::backend::version_lock_in(versions, base, false)?;
-            native_mods::copy_base(&versions.join(base), &partial, Target::Client, false)
+            let _copying = base.map(|base| crate::backend::version_lock_in(versions, base, false)).transpose()?;
+            native_mods::copy_base(from, &partial, Target::Client, false)
         })
         .and_then(|()| finish(&partial, &dir, program, &record).map_err(|e| e.to_string()));
     let _ = retried(|| fs::remove_dir_all(&partial).or_else(|_| gone(&partial)));
@@ -676,6 +702,57 @@ mod tests {
             body
         );
         let _ = fs::remove_dir_all(d);
+    }
+
+    /// Finality: a release that holds all the game files is a version of its own, from an archive or beside its program.
+    #[test]
+    fn a_whole_build_needs_no_base() {
+        let root = dir("whole");
+        let game = program(b"whole");
+        let exe = std::env::consts::EXE_SUFFIX;
+        let files = [
+            (CLIENT.to_owned(), game.clone()),
+            (format!("horizon-prepare{exe}"), b"prepare".to_vec()),
+            ("exporters/manifest.json".to_owned(), b"{}".to_vec()),
+            ("tools/a.py".to_owned(), b"tool".to_vec()),
+            ("research-lock.json".to_owned(), br#"{"minecraft":{"version":"26.4.1"}}"#.to_vec()),
+        ];
+        let zipped = |name: &str, folder: &str, left_out: &str| {
+            let path = root.join(name);
+            let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+            for (file, data) in files.iter().filter(|(file, _)| file != left_out) {
+                zip.start_file(format!("{folder}{file}"), zip::write::SimpleFileOptions::default()).unwrap();
+                std::io::Write::write_all(&mut zip, data).unwrap();
+            }
+            zip.finish().unwrap();
+            path
+        };
+        let own = |path: &Path, minecraft| {
+            let scratch = tempfile::tempdir_in(&root).unwrap();
+            let own = crate::finality_build::own_files(path, scratch.path(), minecraft).unwrap()?;
+            let tag = install_from(&root.join("versions"), None, &own, &game, "horizon-finality.zip", "2026-12-26");
+            Some(tag.unwrap())
+        };
+        fs::create_dir_all(root.join("versions")).unwrap();
+        let whole = zipped("whole.zip", "horizon-finality/", "");
+        assert_eq!(own(&whole, Some("26.5")), None, "files for another Minecraft version");
+        assert_eq!(own(&zipped("part.zip", "", "exporters/manifest.json"), None), None);
+        let tag = own(&whole, Some("26.4.1")).unwrap();
+        let version = root.join("versions").join(&tag);
+        assert_eq!(fs::read(version.join(CLIENT)).unwrap(), game);
+        assert_eq!(fs::read(version.join("tools/a.py")).unwrap(), b"tool");
+        assert!(version.join(".installed").exists());
+        let record: serde_json::Value = serde_json::from_slice(&fs::read(version.join(RECORD)).unwrap()).unwrap();
+        assert_eq!(record["base"], tag.as_str());
+        // As in the Flatpak: a link to the program among its files.
+        #[cfg(unix)]
+        {
+            let link = root.join("horizon-finality-client");
+            std::os::unix::fs::symlink(version.join(CLIENT), &link).unwrap();
+            let found = crate::finality_build::own_files(&link, &root, Some("26.4.1")).unwrap().unwrap();
+            assert_eq!(found, version.canonicalize().unwrap());
+        }
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

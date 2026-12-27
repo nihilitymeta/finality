@@ -30,18 +30,16 @@ chmod 755 "$stage/bin/horizon-launcher"
 game_unpack=$work/game
 mkdir -p "$game_unpack"
 tar xzf "$game_tar" -C "$game_unpack"
+# Whole: the launcher imports the game with the files beside it.
+mv "$game_unpack"/horizon-finality-* "$stage/game"
 for b in horizon-client horizon-ctl horizon-prepare horizon-server; do
-  src=$(find "$game_unpack" -maxdepth 2 -type f -name "$b" | head -n 1)
-  [[ -n "$src" ]] || { echo "error: $b not found in $game_tar" >&2; exit 1; }
-  cp "$src" "$stage/bin/$b"
-  chmod 755 "$stage/bin/$b"
+  [[ -x "$stage/game/$b" ]] || { echo "error: $b not found in $game_tar" >&2; exit 1; }
 done
 
 cat > "$stage/share/README.txt" <<EOF
 Finality Flatpak build for Linux x86_64 (unsigned), commit ${commit}.
 
-After installing upstream Horizon's signed Nightly base in the launcher, import the
-bundled Finality game build with:
+Import the bundled Finality game build with:
 
   flatpak run --command=horizon-launcher ${app_id} \\
     import-build --trust-unsigned /app/share/finality/horizon-finality-client

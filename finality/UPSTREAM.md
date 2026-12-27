@@ -74,13 +74,15 @@ Keep this table up to date whenever a Finality change edits a file outside `crat
 | `crates/horizon-client/src/game/modding/native_goal_ticks/finality_body_tests.rs` | Server tick regression for Luau body orders and their synced pose |
 | `crates/horizon-server/src/backup.rs`, `crates/horizon-server/src/backup/tests.rs` | Backups leave out the lock and unfinished files in `finality-volumes` |
 | `launcher/src/backend.rs` | `self_update_allowed()` also honours the compile-time `FINALITY_NO_SELF_UPDATE`, so Finality launchers never replace themselves with upstream's |
-| `launcher/src/build_import.rs` | `label()` shows Finality imports as `Finality · <date>`; adds `is_finality()`; an import only takes a base for the Minecraft version its program plays |
+| `launcher/src/build_import.rs` | `label()` shows Finality imports as `Finality · <date>`; adds `is_finality()`; an import only takes a base for the Minecraft version its program plays. A build with its own game files needs no base (`install_from`, `finality_build::own_files`) |
 | `launcher/src/developer_offline.rs` | `enabled()` also treats imported Finality builds as offline single-player (no sign-in); `FINALITY_ONLINE` opts out. `require_capability()` also refuses a build on another Minecraft version's game files |
 | `launcher/src/lib.rs` | Registers the Finality-owned `finality_build` and `finality_update` modules |
-| `launcher/src/launcher_play.rs` | `get_finality()`: downloads the newest Finality release and starts the normal import consent |
+| `launcher/src/launcher_play.rs` | `get_finality()`: downloads the newest Finality release and starts the normal import consent. `install_newest()`: installs Finality when nothing is installed, and leaves upstream's versions alone while it is played |
 | `launcher/src/launcher_setup.rs` | Starts the Finality launcher update check (`finality_update::start_background_update`) beside the startup cleanup |
 | `launcher/src/frame.rs`, `launcher/src/glass_settings.rs`, `launcher/src/blocks_chrome.rs` | The launcher version line shows `finality_update::version_label()` (the Finality release tag) |
-| `launcher/src/glass_versions.rs`, `launcher/src/blocks_versions.rs` | A **Get Finality** button beside **Import a game build…** |
+| `launcher/src/glass_versions.rs`, `launcher/src/blocks_versions.rs` | A **Get Finality** button beside **Import a game build…**; no base named for a build that has none |
+| `launcher/src/launcher_messages.rs` | What is installed after a check for updates is up to `install_newest()` |
+| `launcher/src/native_mods.rs` | `base_for` never builds on an imported version |
 
 New Finality-only paths (not present upstream):
 - `crates/finality-lua/`
@@ -113,4 +115,5 @@ After merging:
    cargo build --profile fast -p horizon-game
    ```
 5. Update **Current upstream base commit** at the top of this file and smoke-test `/inspect`, focus toggle, and your mod in-game.
-6. With a new Minecraft version, change it where Finality's own files name it: `git grep -nF '<old version>' -- finality packaging/flatpak AGENTS.md`. Keep test results and timings out of the docs; they are out of date with the next change.
+6. Run `python3 finality/check_exporters.py` on the unpacked `finality/exporters.tar.gz`. If they are for other sources, compile them again ([Publishing a release](docs/installing.md#publishing-a-release)).
+7. With a new Minecraft version, change it where Finality's own files name it: `git grep -nF '<old version>' -- finality packaging/flatpak AGENTS.md`. Keep test results and timings out of the docs; they are out of date with the next change.

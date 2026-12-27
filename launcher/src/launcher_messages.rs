@@ -405,7 +405,7 @@ impl Launcher {
                         self.check_held();
                     }
                     if self.settings.auto_install() {
-                        self.install_update();
+                        self.install_newest(cx);
                     }
                     if let Some(release) = self.updates.launcher.clone() {
                         self.update_launcher(release);
@@ -414,6 +414,9 @@ impl Launcher {
                 Msg::Updates(Err(e)) => {
                     self.checking_updates = false;
                     self.update_error = Some(e);
+                    if self.settings.auto_install() && self.installed.is_empty() {
+                        self.install_newest(cx);
+                    }
                 }
                 Msg::Held(waiting) => self.held_checked(waiting),
                 Msg::HeldStep(step) => self.held_step(step),
