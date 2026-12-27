@@ -130,8 +130,9 @@ Everything is in `<world>/finality-volumes`:
 | `dimensions-v1` | Numbers of the dimensions that are not vanilla's; only there if one has had a computer |
 | `.lock` | Keeps a second server out |
 
-- Back up and restore the whole world together, with the server stopped. A restored ledger does not fit a newer world,
-  and nothing detects that.
+- Back up and restore the whole world together. A restored ledger does not fit a newer world, and nothing detects that.
+- `horizon-server backup` and its automatic backups may run while people play: they take all disks and the ledger as they
+  are at one moment. For a copy made any other way, stop the server.
 - If the ledger or the list of dimensions is damaged or missing, computers stay off for the whole world and the log
   says `[computer] disabled`. Disks are never guessed or replaced: restore the files from a backup.
 - **Older builds:** builds from before locks cannot read a ledger that a newer build has changed. They keep computers off
