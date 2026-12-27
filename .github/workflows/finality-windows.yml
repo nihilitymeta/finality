@@ -20,6 +20,10 @@ on:
         description: Also build and publish the launcher (only needed when launcher/ or a crate it uses changed)
         type: boolean
         default: false
+      computer_tests:
+        description: Also test in-game computers, their disks and scripts on Windows (worth it after changing them; takes long)
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -63,6 +67,7 @@ jobs:
           name: computer-programs
           path: .local/computer/out
       - name: Computers, their disks and scripts work on Windows
+        if: inputs.computer_tests
         env:
           FINALITY_REQUIRE_PROGRAMS: '1'
         run: |

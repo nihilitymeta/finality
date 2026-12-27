@@ -119,6 +119,9 @@ gh workflow run finality-linux.yml --ref main -f tag=finality-2026-12-22
 gh workflow run finality-windows.yml --ref main -f tag=finality-2026-12-22
 ```
 
+`-f computer_tests=true` makes the Windows run test in-game computers, their disks and scripts as well. Use it after changing
+them.
+
 Without a new launcher the release has no launcher files, and installed launchers stay on the version they have. The
 Flatpak bundle holds both, so it is rebuilt around the newest released launcher.
 
