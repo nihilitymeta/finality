@@ -4,6 +4,8 @@
 //! (`save-on`), so players stay online. A restore puts the backup's world in place of the current one,
 //! which is moved aside, never deleted, also when the backup folder is on another filesystem.
 
+mod finality_volumes;
+
 use horizon_platform::world::{session_lock::SessionLock, world_storage};
 use horizon_server_launch::config::Config;
 use std::{
@@ -165,7 +167,6 @@ fn stamped(time: SystemTime, name: &str) -> Result<String, String> {
 }
 
 /// The files of a folder, under `prefix`, skipping the game's session lock: each with its name in the zip.
-/// Also skips the lock of Finality's computers, which Windows lets nobody else read, and files they are still writing.
 /// Only regular files and folders are taken, and links are not followed: vanilla worlds hold no symlinks
 /// (vanilla refuses a world with one unless allow-listed), while a link in an extracted archive could pull a
 /// file from outside the server folder into the zip, and a FIFO or device would make the copy never finish.
@@ -189,7 +190,7 @@ fn list_files(dir: &Path, prefix: &str, files: &mut Vec<(PathBuf, String)>) -> R
                 "horizon-server: backup skips {}: not a regular file or folder",
                 path.display()
             );
-        } else if name != "session.lock" && !inner.contains("/finality-volumes/.") {
+        } else if name != "session.lock" {
             files.push((path, inner));
         }
     }
@@ -400,6 +401,11 @@ fn create_archive(
         if include_world {
             let mut files = Vec::new();
             list_files(&world, &config.world.name, &mut files)?;
+            // Finality: computers write their disks in a running game all the time.
+            let disks = finality_volumes::Snapshot::take(&world, &dir.join(".horizon"))?;
+            if let Some(disks) = &disks {
+                disks.put_into(&mut files, &config.world.name);
+            }
             add_files(&mut zip, &files, threads, IN_FLIGHT)?;
         }
         let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);

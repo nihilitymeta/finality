@@ -65,7 +65,9 @@ jobs:
       - name: Computers, their disks and scripts work on Windows
         env:
           FINALITY_REQUIRE_PROGRAMS: '1'
-        run: cargo test --release --locked -p finality-vfs -p finality-computer -p finality-lua
+        run: |
+          cargo test --release --locked -p finality-vfs -p finality-computer -p finality-lua
+          cargo test --release --locked -p horizon-server --lib finality_volumes
       - name: Build the game (horizon-official links horizon-game, which holds Finality), ctl, prepare and server
         env:
           # Fail rather than ship computers without programs.
