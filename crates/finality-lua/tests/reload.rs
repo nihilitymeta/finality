@@ -236,3 +236,50 @@ fn a_mod_broken_at_launch_stops_only_itself() {
     assert_eq!(report.reloaded, ["a"]);
     assert_eq!(names(&rt), 2);
 }
+
+fn write_archive(path: &Path, source: &str) {
+    use std::io::Write;
+    let file = fs::File::create(path).unwrap();
+    let mut zip = zip::ZipWriter::new(file);
+    zip.start_file("scripts/init.luau", zip::write::SimpleFileOptions::default()).unwrap();
+    zip.write_all(source.as_bytes()).unwrap();
+    zip.finish().unwrap();
+}
+
+#[test]
+fn archives_reload_when_added_replaced_or_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("demo.hmod");
+    let mut rt = LuauRuntime::new(vec![ScriptPackage { mod_id: "demo".into(), path: path.clone() }]).unwrap();
+    assert!(ok(rt.reload_if_changed()).is_empty());
+
+    write_archive(&path, "horizon.log('one')");
+    assert_eq!(ok(rt.reload_if_changed()), ["demo"]);
+    assert_eq!(logs(&rt), ["one"]);
+    assert!(ok(rt.reload_if_changed()).is_empty());
+
+    let metadata = fs::metadata(&path).unwrap();
+    let replacement = dir.path().join("replacement.hmod");
+    write_archive(&replacement, "horizon.log('two')");
+    assert_eq!(fs::metadata(&replacement).unwrap().len(), metadata.len());
+    fs::File::options().write(true).open(&replacement).unwrap()
+        .set_times(fs::FileTimes::new().set_modified(metadata.modified().unwrap())).unwrap();
+    // Removing first also works on Windows, where rename cannot overwrite an open file.
+    fs::remove_file(&path).unwrap();
+    fs::rename(&replacement, &path).unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), metadata.modified().unwrap());
+    assert_eq!(ok(rt.reload_if_changed()), ["demo"]);
+    assert_eq!(logs(&rt), ["two"]);
+    assert!(ok(rt.reload_if_changed()).is_empty());
+
+    fs::remove_file(&path).unwrap();
+    let generation = rt.generation();
+    let removed = rt.reload_if_changed().unwrap();
+    assert!(removed.errors.is_empty());
+    assert_eq!(removed.generation, generation + 1);
+    assert!(rt.reload_targets().is_empty());
+    assert!(ok(rt.reload_if_changed()).is_empty());
+    write_archive(&path, "horizon.log('new')");
+    assert_eq!(ok(rt.reload_if_changed()), ["demo"]);
+    assert_eq!(logs(&rt), ["new"]);
+}

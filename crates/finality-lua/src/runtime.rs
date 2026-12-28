@@ -5,7 +5,7 @@
 use crate::commands::CommandSpec;
 use crate::scheduler::{PendingAction, Scheduler};
 use crate::reload::{ScriptSet, mod_of, unit_of, validate_set};
-use crate::scripts::{LoadedScript, ScriptBundle, ScriptPackage, load_bundle};
+use crate::scripts::{ArchiveCache, LoadedScript, ScriptBundle, ScriptPackage, load_bundle_cached};
 use crate::state::EntityAiState;
 use crate::ui_players::UiPlayers;
 use crate::watchdog::Watchdog;
@@ -143,6 +143,7 @@ pub struct LuauRuntime {
     pub(crate) modules: ModuleCache,
     /// The scripts on disk when they were last tried.
     pub(crate) seen: ScriptBundle,
+    pub(crate) archive_cache: ArchiveCache,
 }
 
 /// The modules scripts have loaded, and what they run in.
@@ -172,7 +173,8 @@ impl LuauRuntime {
         let mob_data = lua.create_table().map_err(|e| e.to_string())?;
         let saved_data = crate::mob_data::Saved::new(&lua).map_err(|e| e.to_string())?;
 
-        let bundle = load_bundle(&packages);
+        let mut archive_cache = ArchiveCache::default();
+        let bundle = load_bundle_cached(&packages, &mut archive_cache);
         let order = bundle.package_order.clone();
         let seen = bundle.clone();
         let bridge = Arc::new(Mutex::new(SharedBridge { bundle, ..Default::default() }));
@@ -182,7 +184,7 @@ impl LuauRuntime {
             globals: lua.globals(),
         };
 
-        let runtime = Self { lua, watchdog, live, goal_mob, mob_data, saved_data, bridge, packages, modules, seen };
+        let runtime = Self { lua, watchdog, live, goal_mob, mob_data, saved_data, bridge, packages, modules, seen, archive_cache };
         runtime.install_globals()?;
         runtime.lua.sandbox(true).map_err(|e| format!("luau sandbox: {e}"))?;
         for mod_id in order {
