@@ -72,6 +72,7 @@ Keep this table up to date whenever a Finality change edits a file outside `crat
 | `crates/horizon-client/src/game/network/remote/tick_entities.rs` | Draws a mob with the server's body yaw while its order applies |
 | `crates/horizon-client/src/game/network/remote/attachment_query_tests.rs` | Client tick regression for a synced body order and its removal |
 | `crates/horizon-client/src/game/modding/native_goal_ticks/finality_body_tests.rs` | Server tick regression for Luau body orders and their synced pose |
+| `crates/horizon-mod-wasm/src/runtime.rs`, `crates/horizon-mod-wasm/src/runtime_tests.rs` | A call that waits for a wasm mod another thread is in wakes when that thread is done, instead of looking every millisecond (tests in `runtime_tests/store_wait.rs`, a benchmark in `store_wait_bench.rs`, both listed in `tools/ci/ignored-tests/*-store-wait.txt`) |
 | `crates/horizon-server/src/backup.rs`, `crates/horizon-server/src/backup/tests.rs` | Backups take `finality-volumes` as it is at one moment (`backup/finality_volumes.rs`) |
 | `launcher/src/backend.rs` | `self_update_allowed()` also honours the compile-time `FINALITY_NO_SELF_UPDATE`, so Finality launchers never replace themselves with upstream's |
 | `launcher/src/build_import.rs` | `label()` shows Finality imports as `Finality · <date>`; adds `is_finality()`; an import only takes a base for the Minecraft version its program plays. A build with its own game files needs no base (`install_from`, `finality_build::own_files`) |
