@@ -1559,6 +1559,9 @@ impl Game<'_> {
     pub(super) fn send_creative_slots_since(&mut self, before: &[Option<ItemStack>]) {
         self.send_creative_slots_since_body(before)
     }
+    pub(in crate::game) fn send_creative_slots_set(&mut self, entries: std::ops::Range<usize>) {
+        self.send_creative_slots_set_body(entries)
+    }
     fn remote_synced(&mut self) {
         self.remote_synced_body()
     }

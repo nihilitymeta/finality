@@ -74,13 +74,13 @@ impl Game<'_> {
         self.creative_screen.set_saved_hotbars(items);
     }
     /// `CreativeModeInventoryScreen.handleHotbarLoadOrSave` for the hotbar key
-    /// `index`: load puts the saved row in the hotbar (the creative slot
-    /// packets follow from the inventory change), save stores the hotbar and
-    /// says so on the action bar.
+    /// `index`: load puts the saved row in the hotbar and sends its slots,
+    /// save stores the hotbar and says so on the action bar.
     pub(super) fn hotbar_load_or_save(&mut self, index: usize, load: bool) {
         let path = Self::options_path().with_file_name("hotbar.nbt");
         if load {
             self.load_hotbar_row(&path, index);
+            self.send_creative_slots_set(0..hotbar::SIZE);
             return;
         }
         if let Err(e) = self.save_hotbar_row(&path, index) {
