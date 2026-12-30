@@ -3,21 +3,23 @@
 //! hands immutable `Arc` snapshots to workers; results carry a sequence number
 //! so stale work is dropped.
 use crate::fast_hash::{FxHashMap, FxHashSet};
+use crate::ghost_blocks::DrawnRegion;
 use crate::mod_chunk_tickets::{ModTicket, ModTickets};
+use crate::section_map::SectionMap;
 use crate::section_mask::SectionMask;
 use crate::{
     chunk::Chunk,
     chunk::block_entity::BlockEntity,
     chunk_map::ChunkMembershipDelta,
     graphics::LeafCullingMode,
-    light::{LightChanges, LightScratch, LightTables, light_chunk_with_scratch},
+    light::{LightChanges, LightTables, light_chunk},
     mesher::{MeshScratch, MeshTables, ModelData, Region, SectionMesh, borrow},
     world::World,
 };
 use horizon_core::biome::BiomeZoom;
 use horizon_core::chunk_alias::LevelAlias;
 use horizon_threads::jobs::{Class, PerWorker, Rank, Registration, Source};
-use horizon_world::worldgen::decoration_order::DecorationOrder;
+use horizon_world::worldgen::decoration_order::{DecorationOrder, PlayerChunks};
 use smallvec::SmallVec;
 use std::{
     collections::{BinaryHeap, HashSet, VecDeque},
@@ -38,6 +40,8 @@ const CRASH_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 pub mod job_stats;
 /// A chunk under generation, opaque to the streamer.
 pub type Proto = Box<dyn std::any::Any + Send>;
+/// `ChunkGenerator::forget_starts_of` of a streamer's generator.
+type ForgetStartsOf = dyn Fn(&dyn Fn(i32, i32) -> bool) + Send + Sync;
 
 /// A proto checked out for saving, before its worker takes ownership.
 pub struct ProtoSave {
@@ -98,6 +102,11 @@ pub trait ChunkGenerator: Send + Sync + 'static {
     fn load(&self, _x: i32, _z: i32) -> Option<Chunk> {
         None
     }
+    /// `load` for a chunk that is generated already, and whether one may be saved that did not
+    /// read: the generated one is then a stand-in for it ([`Chunk::stand_in`]).
+    fn load_again(&self, x: i32, z: i32) -> (Option<Chunk>, bool) {
+        (self.load(x, z), false)
+    }
     /// The entities saved for a chunk apart from its terrain, for one that is generated: `load`
     /// returns a saved chunk's with it.
     fn read_entities(&self, _chunk: &mut Chunk) {}
@@ -116,6 +125,11 @@ pub trait ChunkGenerator: Send + Sync + 'static {
     /// kept for them, which later chunks next to them would otherwise read again. Their own
     /// chunks saved them, and a start is read back from there when it is needed.
     fn forget_kept_starts(&self) {}
+    /// [`Self::forget_kept_starts`] for the chunks `which` names.
+    fn forget_starts_of(&self, _which: &dyn Fn(i32, i32) -> bool) {}
+    /// The chunks around those `which` names are generated: drop what the workers share only to
+    /// sample their biomes less often. Results do not change.
+    fn forget_samples_of(&self, _which: &dyn Fn(i32, i32) -> bool) {}
     fn proto(&self, worker: &mut Self::Worker, x: i32, z: i32) -> Proto;
     fn decorates(&self) -> bool {
         false
@@ -205,6 +219,13 @@ pub trait ChunkGenerator: Send + Sync + 'static {
     }
     /// Put a saved proto chunk's state back onto `proto`.
     fn restore_proto(&self, _proto: &mut Proto, _saved: crate::chunk::SavedProto) {}
+    /// Marks `proto` as made because its saved chunk did not read ([`Chunk::stand_in`]): the chunk
+    /// it finishes as, and what is saved of it before, keep the mark.
+    fn mark_stand_in(&self, proto: &mut Proto) {
+        if let Some(chunk) = proto.downcast_mut::<Chunk>() {
+            chunk.stand_in = true;
+        }
+    }
     /// Save proto chunks decoration wrote to, so that they come back as they
     /// were: generating them again would lose those writes.
     fn save_protos(&self, _protos: &[&Proto]) {}
@@ -342,6 +363,7 @@ struct MeshSettings {
     separate_ao: bool,
     shader_pack: bool,
     looks: bool,
+    ray_looks: bool,
     zoom: BiomeZoom,
     blend_radius: i32,
     smooth_lighting: bool,
@@ -355,9 +377,10 @@ struct MeshSettings {
     defer: bool,
     /// Meshed with less detail ([`DistantDetail`]).
     distant: bool,
-    /// Distant sections may be flat-lit and merged: every reader of the mesh takes merged
-    /// quads.
+    /// Distant sections may be merged: every reader of the mesh takes merged quads.
     merge_distant: bool,
+    /// Lit flat and merged (Simplify Lighting Past).
+    flat_light: bool,
 }
 enum Job {
     /// A chunk to read or generate, and the [`Tenure::since`] it is read under.
@@ -374,11 +397,13 @@ enum Job {
     /// for in the save under: the saved one is taken instead, if there is one.
     Recheck(Chunk, Option<u64>),
     Light(i32, i32, Box<Region>, u64, bool),
+    /// Four columns to light, each with its sequence, and the square around them.
+    LightFour([((i32, i32), u64); 4], Box<light_four::Square>, bool),
     Mesh(
         i32,
         i32,
         i32,
-        Arc<Region>,
+        Arc<DrawnRegion>,
         Arc<ModelData>,
         u64,
         MeshSettings,
@@ -407,6 +432,8 @@ pub enum Done {
     /// decoration wrote into them.
     Decorated(i32, i32, Box<[Proto; 9]>, Vec<usize>, FinalWrites),
     Lit(i32, i32, Vec<crate::chunk::Light>, u64),
+    /// `Job::LightFour`'s columns and the light of each.
+    LitFour([((i32, i32), u64); 4], Box<light_four::LitFour>),
     Meshed(i32, i32, i32, SectionMesh, u64),
     Saved(Vec<((i32, i32), Proto)>),
     /// A proto chunk back from `Job::LightView`, with its view.
@@ -441,8 +468,37 @@ impl Ord for Queued {
             .then(o.order.cmp(&self.order))
     }
 }
+#[derive(Default)]
+struct JobQueue {
+    pending: BinaryHeap<Queued>,
+    /// Superseded sequences that may still be queued. Removed when a worker
+    /// takes the job, the queue drops it, or an already-running job reports back.
+    cancelled_meshes: FxHashSet<u64>,
+}
+
+impl JobQueue {
+    fn pop(&mut self) -> Option<(Queued, bool)> {
+        let job = self.pending.pop()?;
+        let cancelled = !self.cancelled_meshes.is_empty()
+            && matches!(&job.job, Job::Mesh(.., seq, _) if self.cancelled_meshes.remove(seq));
+        Some((job, cancelled))
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&Queued) -> bool) {
+        self.pending.retain(|job| {
+            if keep(job) {
+                return true;
+            }
+            if let Job::Mesh(.., seq, _) = &job.job {
+                self.cancelled_meshes.remove(seq);
+            }
+            false
+        });
+    }
+}
+
 struct Shared {
-    queue: Mutex<BinaryHeap<Queued>>,
+    queue: Mutex<JobQueue>,
     /// What meshing reads (block models and sprites), swapped when resource
     /// packs reload; each mesh job takes the current one.
     context: RwLock<Arc<WorkerContext>>,
@@ -459,6 +515,21 @@ struct Shared {
     /// worker panic does not leave them blocked until the server notices.
     emergency: std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>>,
 }
+
+impl Shared {
+    fn new(context: Arc<WorkerContext>) -> Self {
+        Self {
+            queue: Mutex::default(),
+            context: RwLock::new(context),
+            done: Mailbox::default(),
+            meshes: Mutex::default(),
+            aborted: std::sync::atomic::AtomicBool::new(false),
+            crashed: std::sync::atomic::AtomicBool::new(false),
+            emergency: std::sync::OnceLock::new(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct MeshPool {
     meshes: Vec<SectionMesh>,
@@ -648,6 +719,8 @@ impl MeshSlab {
     }
 }
 
+type UploadPriority = std::cmp::Reverse<(u32, (i32, i32, i32))>;
+
 /// Section meshes queued for budgeted or frame-paced GPU upload, indexed by a
 /// compact 16-byte `(key, slot)` hash map backed by a swap-free chunked slab
 /// (`O(1)` dedup/membership without copying large `SectionMesh` values during
@@ -658,7 +731,7 @@ impl MeshSlab {
 pub struct PendingUploads {
     index: FxHashMap<(i32, i32, i32), u32>,
     slots: MeshSlab,
-    heap: BinaryHeap<std::cmp::Reverse<(u32, (i32, i32, i32))>>,
+    heap: BinaryHeap<UploadPriority>,
     origin: Option<((i32, i32), i32)>,
     chunks_revision: u64,
 }
@@ -820,60 +893,17 @@ impl PendingUploads {
         prune_existing: bool,
         spent: &mut Vec<((i32, i32, i32), SectionMesh)>,
     ) {
-        let origin_changed = self.origin != Some(origin);
-        if origin_changed {
-            // Pruning and rebuilding both scan every queued key; collect the
-            // survivors' heap entries during the prune scan (and the batch's
-            // new keys as they land) instead of scanning the map a second
-            // time to rebuild the heap.
-            let mut entries = std::mem::take(&mut self.heap).into_vec();
-            entries.clear();
-            let needed = self.index.len().saturating_add(uploads.len());
-            if entries.capacity() > 4096 && entries.capacity() > needed.saturating_mul(4) {
-                entries.shrink_to(needed.max(256));
-            }
-            entries.reserve(needed);
-            if !self.index.is_empty() {
-                let slots = &mut self.slots;
-                self.index.retain(|&k, &mut slot| {
-                    if loaded(&k) {
-                        entries.push(std::cmp::Reverse((section_distance_sq(origin, k), k)));
-                        true
-                    } else {
-                        if let Some(mesh) = slots.take(slot) {
-                            spent.push((k, mesh));
-                        }
-                        false
-                    }
-                });
-            }
-            for (key, mesh) in uploads {
-                if loaded(&key) {
-                    match self.index.entry(key) {
-                        std::collections::hash_map::Entry::Occupied(entry) => {
-                            if let Some(old) = self.slots.replace(*entry.get(), mesh) {
-                                spent.push((key, old));
-                            }
-                        }
-                        std::collections::hash_map::Entry::Vacant(entry) => {
-                            let slot = self.slots.insert(mesh);
-                            entry.insert(slot);
-                            entries
-                                .push(std::cmp::Reverse((section_distance_sq(origin, key), key)));
-                        }
-                    }
-                } else {
-                    spent.push((key, mesh));
-                }
-            }
-            self.origin = Some(origin);
-            self.heap = BinaryHeap::from(entries);
-            return;
-        }
-        if prune_existing && !self.index.is_empty() {
+        // When the origin moves, build the new heap during the prune and
+        // insert passes so we never have to scan the surviving keys again.
+        let mut rebuild = (self.origin != Some(origin))
+            .then(|| self.take_heap_storage(self.index.len().saturating_add(uploads.len())));
+        if (rebuild.is_some() || prune_existing) && !self.index.is_empty() {
             let slots = &mut self.slots;
             self.index.retain(|&k, &mut slot| {
                 if loaded(&k) {
+                    if let Some(entries) = &mut rebuild {
+                        entries.push(std::cmp::Reverse((section_distance_sq(origin, k), k)));
+                    }
                     true
                 } else {
                     if let Some(mesh) = slots.take(slot) {
@@ -884,25 +914,34 @@ impl PendingUploads {
             });
         }
         for (key, mesh) in uploads {
-            if loaded(&key) {
-                match self.index.entry(key) {
-                    std::collections::hash_map::Entry::Occupied(entry) => {
-                        if let Some(old) = self.slots.replace(*entry.get(), mesh) {
-                            spent.push((key, old));
-                        }
-                    }
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        let slot = self.slots.insert(mesh);
-                        entry.insert(slot);
-                        self.heap
-                            .push(std::cmp::Reverse((section_distance_sq(origin, key), key)));
+            if !loaded(&key) {
+                spent.push((key, mesh));
+                continue;
+            }
+            match self.index.entry(key) {
+                std::collections::hash_map::Entry::Occupied(entry) => {
+                    if let Some(old) = self.slots.replace(*entry.get(), mesh) {
+                        spent.push((key, old));
                     }
                 }
-            } else {
-                spent.push((key, mesh));
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let slot = self.slots.insert(mesh);
+                    entry.insert(slot);
+                    let priority = std::cmp::Reverse((section_distance_sq(origin, key), key));
+                    if let Some(entries) = &mut rebuild {
+                        entries.push(priority);
+                    } else {
+                        self.heap.push(priority);
+                    }
+                }
             }
         }
-        self.maybe_compact_heap();
+        if let Some(entries) = rebuild {
+            self.origin = Some(origin);
+            self.heap = BinaryHeap::from(entries);
+        } else {
+            self.maybe_compact_heap();
+        }
     }
 
     /// Return the nearest live queued section and its mesh without removing it,
@@ -934,14 +973,19 @@ impl PendingUploads {
         None
     }
 
-    fn rebuild_heap(&mut self, origin: ((i32, i32), i32)) {
-        self.origin = Some(origin);
+    fn take_heap_storage(&mut self, needed: usize) -> Vec<UploadPriority> {
         let mut entries = std::mem::take(&mut self.heap).into_vec();
         entries.clear();
-        if entries.capacity() > 4096 && entries.capacity() > self.index.len().saturating_mul(4) {
-            entries.shrink_to(self.index.len().max(256));
+        if entries.capacity() > 4096 && entries.capacity() > needed.saturating_mul(4) {
+            entries.shrink_to(needed.max(256));
         }
-        entries.reserve(self.index.len());
+        entries.reserve(needed);
+        entries
+    }
+
+    fn rebuild_heap(&mut self, origin: ((i32, i32), i32)) {
+        self.origin = Some(origin);
+        let mut entries = self.take_heap_storage(self.index.len());
         entries.extend(
             self.index
                 .keys()
@@ -1018,6 +1062,14 @@ struct DecorationWait<'a> {
 }
 
 impl DecorationWait<'_> {
+    // Generation requests the full 3x3 of a decoration target. Tickets
+    // and bands have an extra ring, and near_finished(_, _, 2) includes
+    // the corners of the player view. Keep the explicit checks across
+    // alias seams and wherever a final or failed neighbour could block.
+    fn needs_neighbour_checks(&self) -> bool {
+        self.ranges.alias.is_some() || !self.saves_beside_final || !self.failed.is_empty()
+    }
+
     fn wants(&self, x: i32, z: i32) -> bool {
         !self.decorated.contains(&(x, z))
             && !self.world.chunks.contains_key(&(x, z))
@@ -1025,6 +1077,9 @@ impl DecorationWait<'_> {
     }
 
     fn waits_for(&self, x: i32, z: i32) -> bool {
+        if !self.needs_neighbour_checks() {
+            return self.wants(x, z);
+        }
         let (x, z) = self.ranges.stored(x, z);
         self.wants(x, z)
             && (-1..=1).all(|dz| {
@@ -1245,6 +1300,7 @@ pub struct PlanResume {
     sweep: bool,
     uploads: Vec<((i32, i32, i32), SectionMesh)>,
     stale: Vec<((i32, i32, i32), SectionMesh)>,
+    stale_sequences: SmallVec<[u64; 8]>,
     deferred: std::vec::IntoIter<Done>,
     received: VecDeque<Done>,
 }
@@ -1341,9 +1397,15 @@ pub struct Streaming {
     caches: Arc<dyn Fn() -> Vec<(&'static str, usize, Option<usize>)> + Send + Sync>,
     /// `ChunkGenerator::forget_kept_starts`.
     forget_starts: Arc<dyn Fn() + Send + Sync>,
+    /// `ChunkGenerator::forget_starts_of`.
+    forget_starts_of: Arc<ForgetStartsOf>,
+    /// `ChunkGenerator::forget_samples_of`.
+    forget_samples_of: Arc<ForgetStartsOf>,
     /// This streamer's place in the shared pool (`horizon_threads::jobs`);
     /// dropping it waits for its running jobs.
     jobs: Registration,
+    /// Declared after `jobs`, so dropped once those jobs gave their light scratch back.
+    _light_scratch: ReleaseLightScratch,
     /// The workers its in-flight work is sized for.
     workers: usize,
     /// When the last update scheduled jobs: the next one keeps as many
@@ -1388,9 +1450,13 @@ pub struct Streaming {
     /// radius it was last ranked for.
     decoration_order: DecorationOrder,
     order_area: Option<((i32, i32), i32)>,
+    /// The chunk a thread waits for ([`Self::pump_generation`]).
+    pumping: Option<(i32, i32)>,
     /// What the queued jobs' priorities were computed from (`requeue`): the
     /// centre, the band, the extra areas, and the forced chunks.
     queue_basis: forced_ring::Basis,
+    /// Re-rank any extra mesh jobs still waiting on the next update.
+    restore_mesh_priority: bool,
     finishing: FxHashSet<(i32, i32)>,
     decorates: bool,
     /// `ChunkGenerator::decorates_beside_final`.
@@ -1399,9 +1465,9 @@ pub struct Streaming {
     meshing: FxHashMap<(i32, i32, i32), u64>,
     /// The sequence each section's latest accepted mesh was dispatched at
     /// (`CompiledSectionMesh.compileTaskStartTimeNs`).
-    compile_started: FxHashMap<(i32, i32, i32), u64>,
+    compile_started: SectionMap<u64>,
     /// Chunks whose light is current.
-    lit: FxHashSet<(i32, i32)>,
+    lit: LitColumns,
     /// Columns whose sections have been meshed at least once.
     meshed: FxHashSet<(i32, i32)>,
     deferral: deferred::Deferral,
@@ -1423,9 +1489,10 @@ pub struct Streaming {
     light_scratch: Vec<(i64, i32, i32)>,
     gone_scratch: Vec<(i32, i32)>,
     mesh_candidates_scratch: Vec<(i64, i32, i32, SectionMask)>,
-    mesh_columns_scratch: Vec<((i32, i32), SectionMask)>,
     /// The mesh jobs an update makes, queued together (`submit_mesh_candidates`).
     mesh_jobs_scratch: Vec<Queued>,
+    /// The last ghost region split over the section budget. At most one is kept between batches.
+    split_mesh_region: Option<((i32, i32), Arc<DrawnRegion>)>,
     sequence: u64,
     pub center: (i32, i32),
     /// The level's chunk alias (`horizon_core::chunk_alias`), taken from its chunk map at each
@@ -1493,8 +1560,10 @@ pub struct Streaming {
     pub block_layers: Arc<crate::mesher::BlockLayerTable>,
     /// What the mesher does with leaf faces inside a canopy (`LeafCullingMode`).
     pub leaf_culling: LeafCullingMode,
-    /// The Simple Distant Chunks setting and the columns it applies to.
+    /// The Simplify Chunks Past setting and the columns it applies to.
     pub distant_detail: DistantDetail,
+    /// The Simplify Lighting Past setting and the columns it applies to.
+    pub distant_light: DistantDetail,
     /// Incremental relighting of block edits on lit chunks (see `light::relight`).
     light_tables: Arc<LightTables>,
     /// Applied edits by sequence: a light job snapshotted before one near it is out of date.
@@ -1878,24 +1947,18 @@ struct WorkerLocal {
     faces: Faces,
     mesh_scratch: MeshScratch,
 }
-/// What a pool worker keeps between its jobs for every streamer sharing it (one, and its forks):
-/// the generator's worker and the chunk lighting scratch. A server's regions are each a fork, so
-/// one of these per streamer would be one per region.
-struct PoolWorker<W> {
-    generator: W,
-    light_scratch: Option<LightScratch>,
-}
 /// A streamer's jobs, run by the process's shared pool (`horizon_threads::jobs`).
 struct Jobs<G: ChunkGenerator> {
     shared: Arc<Shared>,
     generator: Arc<G>,
     light: Arc<LightTables>,
     locals: PerWorker<WorkerLocal>,
-    workers: Arc<GeneratorWorkers<PoolWorker<G::Worker>>>,
+    workers: Arc<GeneratorWorkers<G::Worker>>,
 }
 impl<G: ChunkGenerator> Source for Jobs<G> {
     fn next(&self) -> Option<Rank> {
-        let queue = self.shared.queue.lock().unwrap();
+        let guard = self.shared.queue.lock().unwrap();
+        let queue = &guard.pending;
         if self
             .shared
             .aborted
@@ -1932,22 +1995,26 @@ impl<G: ChunkGenerator> Source for Jobs<G> {
                 .queue
                 .lock()
                 .unwrap()
+                .pending
                 .iter()
                 .filter(|q| matches!(q.job, Job::Save(..)))
                 .take(2)
                 .count();
         }
-        self.shared.queue.lock().unwrap().len()
+        self.shared.queue.lock().unwrap().pending.len()
     }
     fn run(&self, worker: usize) -> bool {
-        let Some(job) = self.shared.queue.lock().unwrap().pop() else {
+        let Some((job, cancelled)) = self.shared.queue.lock().unwrap().pop() else {
             return false;
         };
-        if self
-            .shared
-            .aborted
-            .load(std::sync::atomic::Ordering::Relaxed)
-            && !matches!(job.job, Job::Save(..))
+        // A cancelled job spends no mesh worker time. Return to the pool so
+        // the next job is ranked against every other source as usual.
+        if cancelled
+            || (self
+                .shared
+                .aborted
+                .load(std::sync::atomic::Ordering::Relaxed)
+                && !matches!(job.job, Job::Save(..)))
         {
             return true;
         }
@@ -1956,7 +2023,7 @@ impl<G: ChunkGenerator> Source for Jobs<G> {
                 Job::Generate(..) => 1,
                 Job::Decorate(..) => 2,
                 Job::Finish(..) | Job::Recheck(..) => 3,
-                Job::Light(..) => 4,
+                Job::Light(..) | Job::LightFour(..) => 4,
                 Job::Mesh(..) => 5,
                 _ => 6,
             };
@@ -1973,7 +2040,7 @@ impl<G: ChunkGenerator> Source for Jobs<G> {
             Job::Generate(..) => "stream.generate",
             Job::Decorate(..) => "stream.decorate",
             Job::Finish(..) | Job::Recheck(..) => "stream.finish",
-            Job::Light(..) => "stream.light",
+            Job::Light(..) | Job::LightFour(..) => "stream.light",
             Job::Mesh(..) => "stream.mesh",
             _ => "stream.other",
         });
@@ -1989,10 +2056,7 @@ impl<G: ChunkGenerator> Source for Jobs<G> {
             |local| {
                 self.workers.with(
                     worker,
-                    || PoolWorker {
-                        generator: self.generator.worker(),
-                        light_scratch: None,
-                    },
+                    || self.generator.worker(),
                     |shared| self.run_job(job.job, shared, local),
                 )
             },
@@ -2019,12 +2083,10 @@ impl<G: ChunkGenerator> Source for Jobs<G> {
     }
     fn idle(&self, worker: usize) {
         // A server nobody is on, a client standing still: free the
-        // generator's buffers and the lighting scratch (and the mesher's
-        // face cache and scratch) until the next job needs them.
-        self.workers.release_idle(worker, |shared| {
-            self.generator.idle(&mut shared.generator);
-            shared.light_scratch = None;
-        });
+        // generator's buffers (and the mesher's face cache and scratch) until
+        // the next job needs them. `all_idle` frees the lighting scratch.
+        self.workers
+            .release_idle(worker, |generator| self.generator.idle(generator));
         self.locals.with_existing(worker, |local| {
             local.faces = None;
             local.mesh_scratch = MeshScratch::default();
@@ -2039,17 +2101,8 @@ impl<G: ChunkGenerator> Source for Jobs<G> {
     }
 }
 impl<G: ChunkGenerator> Jobs<G> {
-    fn run_job(
-        &self,
-        job: Job,
-        shared_worker: &mut PoolWorker<G::Worker>,
-        local: &mut WorkerLocal,
-    ) -> Option<Done> {
+    fn run_job(&self, job: Job, worker: &mut G::Worker, local: &mut WorkerLocal) -> Option<Done> {
         let (generator, shared, light) = (&self.generator, &self.shared, &self.light);
-        let PoolWorker {
-            generator: worker,
-            light_scratch,
-        } = shared_worker;
         let WorkerLocal {
             faces,
             mesh_scratch,
@@ -2095,7 +2148,11 @@ impl<G: ChunkGenerator> Jobs<G> {
                 Done::Decorated(x, z, region, finals, writes)
             }
             Job::Finish(proto, (x, z), read, shared) => {
-                let saved = shared.then(|| generator.load(x, z)).flatten();
+                let (saved, unread) = if shared {
+                    generator.load_again(x, z)
+                } else {
+                    (None, false)
+                };
                 let chunk = if let Some(chunk) = saved {
                     generator.prepare_loaded(&mut *worker, &chunk);
                     chunk
@@ -2103,16 +2160,19 @@ impl<G: ChunkGenerator> Jobs<G> {
                     let mut chunk = generator.finish(proto);
                     chunk.generated = true;
                     chunk.generated_entities = chunk.entities.len();
+                    chunk.stand_in |= unread;
                     add_stored_entities(generator.as_ref(), &mut chunk);
                     chunk
                 };
                 Done::Generated(chunk, read)
             }
             Job::Recheck(mut chunk, read) => {
-                let chunk = if let Some(saved) = generator.load(chunk.x, chunk.z) {
+                let (saved, unread) = generator.load_again(chunk.x, chunk.z);
+                let chunk = if let Some(saved) = saved {
                     generator.prepare_loaded(&mut *worker, &saved);
                     saved
                 } else {
+                    chunk.stand_in |= unread;
                     // Another holder may have saved entities here without the terrain.
                     add_stored_entities(generator.as_ref(), &mut chunk);
                     chunk
@@ -2133,19 +2193,10 @@ impl<G: ChunkGenerator> Jobs<G> {
                 return None;
             }
             Job::Light(x, z, region, seq, sky) => {
-                let scratch = light_scratch.get_or_insert_with(LightScratch::new);
-                Done::Lit(
-                    x,
-                    z,
-                    light_chunk_with_scratch(
-                        &borrow(&region),
-                        light,
-                        sky,
-                        scratch,
-                        horizon_simd::Isa::detect(),
-                    ),
-                    seq,
-                )
+                Done::Lit(x, z, light_chunk(&borrow(&region), light, sky), seq)
+            }
+            Job::LightFour(columns, region, sky) => {
+                Done::LitFour(columns, light_four::light_four(&region, light, sky))
             }
             Job::Mesh(x, sy, z, region, model_data, seq, settings) => {
                 let context = shared.context.read().unwrap().clone();
@@ -2155,7 +2206,7 @@ impl<G: ChunkGenerator> Jobs<G> {
                     &settings,
                     faces,
                     mesh_scratch,
-                    &region,
+                    region.drawn(),
                     &model_data,
                     sy,
                     recycled,
@@ -2170,7 +2221,13 @@ impl<G: ChunkGenerator> Jobs<G> {
 /// place of any an earlier read gave it. `PersistentEntitySectionManager.updateChunkStatus` asks
 /// for the stored entities of every chunk that becomes accessible, whether its terrain was read
 /// or generated: an entity can be saved in a chunk that has never been generated.
+///
+/// A stand-in ([`Chunk::stand_in`]) places none of its own: the saved chunk's are stored already, and
+/// these would be saved beside them on every visit.
 fn add_stored_entities<G: ChunkGenerator>(generator: &G, chunk: &mut Chunk) {
+    if chunk.stand_in {
+        chunk.generated_entities = 0;
+    }
     chunk.entities.truncate(chunk.generated_entities);
     generator.read_entities(chunk);
 }
@@ -2202,6 +2259,8 @@ pub mod immediate_mesh;
 pub use deferred::NEAR_CHUNKS;
 mod job_order;
 mod light_backlog;
+mod light_four;
+mod lit_columns;
 mod mesh_job;
 mod ready_columns;
 mod regenerate;
@@ -2213,6 +2272,7 @@ use dynamic_emission::light_region_ready;
 use forced_cover::ForcedCover;
 pub use immediate_mesh::IMMEDIATE_MESH_LIMIT;
 use job_order::{AFTER_PLAYERS, queued_priority};
+use lit_columns::LitColumns;
 use mesh_job::{Faces, mesh_section};
 use ready_columns::{ReadyColumns, present_protos};
 pub use viewed_meshing::{
@@ -2253,17 +2313,9 @@ impl Streaming {
         generator: Arc<G>,
         context: Arc<WorkerContext>,
         threads: usize,
-        generator_workers: Arc<GeneratorWorkers<PoolWorker<G::Worker>>>,
+        generator_workers: Arc<GeneratorWorkers<G::Worker>>,
     ) -> Self {
-        let shared = Arc::new(Shared {
-            queue: Mutex::new(BinaryHeap::new()),
-            context: RwLock::new(context.clone()),
-            done: Mailbox::default(),
-            meshes: Mutex::new(MeshPool::default()),
-            aborted: std::sync::atomic::AtomicBool::new(false),
-            crashed: std::sync::atomic::AtomicBool::new(false),
-            emergency: std::sync::OnceLock::new(),
-        });
+        let shared = Arc::new(Shared::new(context.clone()));
         let light_tables = context.light.clone();
         let saves: Arc<dyn Saves> = generator.clone();
         let pool = horizon_threads::jobs::pool();
@@ -2309,6 +2361,14 @@ impl Streaming {
             let generator = generator.clone();
             Arc::new(move || generator.forget_kept_starts())
         };
+        let forget_starts_of = {
+            let generator = generator.clone();
+            Arc::new(move |which: &dyn Fn(i32, i32) -> bool| generator.forget_starts_of(which))
+        };
+        let forget_samples_of = {
+            let generator = generator.clone();
+            Arc::new(move |which: &dyn Fn(i32, i32) -> bool| generator.forget_samples_of(which))
+        };
         Self {
             shared,
             forker,
@@ -2320,7 +2380,10 @@ impl Streaming {
             proto_bytes,
             caches,
             forget_starts,
+            forget_starts_of,
+            forget_samples_of,
             jobs,
+            _light_scratch: ReleaseLightScratch,
             workers,
             scheduled_at: None,
             order: 0,
@@ -2342,7 +2405,9 @@ impl Streaming {
             viewing: Default::default(),
             decoration_order: DecorationOrder::default(),
             order_area: None,
+            pumping: None,
             queue_basis: Default::default(),
+            restore_mesh_priority: false,
             finishing: Default::default(),
             decorates: generator.decorates(),
             saves_beside_final: generator.decorates_beside_final(),
@@ -2363,8 +2428,8 @@ impl Streaming {
             light_scratch: Vec::new(),
             gone_scratch: Vec::new(),
             mesh_candidates_scratch: Vec::new(),
-            mesh_columns_scratch: Vec::new(),
             mesh_jobs_scratch: Vec::new(),
+            split_mesh_region: None,
             sequence: 0,
             center: (0, 0),
             alias: LevelAlias::default(),
@@ -2395,6 +2460,7 @@ impl Streaming {
             block_layers: Arc::default(),
             leaf_culling: LeafCullingMode::Off,
             distant_detail: DistantDetail::default(),
+            distant_light: DistantDetail::default(),
             light_tables,
             light_log: Vec::new(),
             light_edit_sequence: 0,
@@ -2483,11 +2549,13 @@ impl Streaming {
         s.opaque_ice = self.opaque_ice;
         s.leaf_culling = self.leaf_culling;
         s.distant_detail.from = self.distant_detail.from;
+        s.distant_light.from = self.distant_light.from;
         s.mesh = self.mesh;
         s.remote = self.remote;
         // A region's streamer keeps its columns by the level's alias, as this one does.
         s.alias = self.alias.clone();
         s.lod_alias = self.lod_alias.clone();
+        s.decoration_order = self.decoration_order.fork();
         s
     }
     /// A lightweight paused placeholder streamer with no generator worker state, proto chunks, or light views:
@@ -2586,7 +2654,7 @@ impl Streaming {
             .retain(|job| !matches!(job.job, Job::Mesh(..)));
         self.meshing.clear();
         self.compile_started.clear();
-        Self::mark_loaded_sections_dirty(world, &self.lit);
+        Self::mark_loaded_sections_dirty(world, self.lit.columns());
     }
     /// The resident sections `LevelExtractor.allChanged` queues again. An
     /// unlit column will queue itself when its light job completes.
@@ -2604,6 +2672,7 @@ impl Streaming {
     /// relit, and it and its neighbours remesh (`enableChunkLight`).
     pub fn insert_remote(&mut self, world: &mut World, chunk: Chunk) {
         let key = (chunk.x, chunk.z);
+        world.end_column_ghosts(key);
         // A column not here yet has no light to overwrite.
         if world.chunks.contains_key(&key) {
             self.light_backlog_first(world, [key]);
@@ -2641,6 +2710,7 @@ impl Streaming {
         if !self.lit.contains(&key) {
             return self.insert_remote(world, chunk);
         }
+        world.end_column_ghosts(key);
         self.light_backlog_first(world, [key]);
         take_resent_column(world, key, &old, chunk, self.relight_resent);
     }
@@ -2649,6 +2719,7 @@ impl Streaming {
     /// (`setSectionDirtyWithNeighbors`). A resent column's sections with new
     /// biomes remesh the same way.
     pub fn light_updated(world: &mut World, x: i32, z: i32, sections: &[usize]) {
+        world.light_changed_near_ghosts(sections.iter().map(|&sy| (x, sy as i32, z)));
         for &sy in sections {
             for dz in -1..=1 {
                 for dy in -1..=1 {
@@ -2677,6 +2748,7 @@ impl Streaming {
     pub fn take_remote_columns(world: &mut World, gone: &FxHashSet<(i32, i32)>) -> Vec<Arc<Chunk>> {
         let mut chunks = Vec::with_capacity(gone.len());
         for key in gone {
+            world.end_column_ghosts(*key);
             chunks.extend(world.chunks.remove(key));
         }
         chunks
@@ -2700,6 +2772,7 @@ impl Streaming {
                 &mut self.waiting,
                 gone,
                 world.layout().sections() as i32,
+                |_| {}, // The queue releases all of these columns below.
             );
         }
         // `ChunkTaskPriorityQueue.release` for each of them (`ChunkTaskDispatcher`'s
@@ -2727,7 +2800,7 @@ impl Streaming {
         let priority = at.map_or(i64::MIN, |(x, z)| {
             queued_priority(self.distance(x, z), bias, &job)
         });
-        self.shared.queue.lock().unwrap().push(Queued {
+        self.shared.queue.lock().unwrap().pending.push(Queued {
             priority,
             at,
             bias,
@@ -2746,7 +2819,8 @@ impl Streaming {
     /// render distance 32 nothing was decorated until every proto chunk had
     /// been generated.
     fn requeue(&mut self) {
-        if !forced_ring::basis_changed(self) {
+        let restore = std::mem::take(&mut self.restore_mesh_priority);
+        if !forced_ring::basis_changed(self) && !restore {
             return;
         }
         // Take the heap under the lock, but do the O(n) distance pass without it. Workers can
@@ -2755,13 +2829,13 @@ impl Streaming {
         // `submit`; merge them into the rebuilt heap before waking the workers again.
         let mut queue = {
             let mut guard = self.shared.queue.lock().unwrap();
-            std::mem::take(&mut *guard)
+            std::mem::take(&mut guard.pending)
         };
         rank_again(&mut queue, |x, z| self.distance(x, z));
         let mut guard = self.shared.queue.lock().unwrap();
-        queue.append(&mut *guard);
-        *guard = queue;
-        let wake_workers = !guard.is_empty();
+        queue.append(&mut guard.pending);
+        let wake_workers = !queue.is_empty();
+        guard.pending = queue;
         drop(guard);
         if wake_workers {
             self.jobs.notify_all();
@@ -2988,9 +3062,25 @@ impl Streaming {
             .block_names
             .extend(std::mem::take(&mut chunk.block_names));
         let entities = std::mem::take(&mut chunk.entities);
+        let data = chunk.take_entity_data();
         world.entities_pending.insert((chunk.x, chunk.z));
         if !entities.is_empty() {
-            world.queue_entity_nbt((chunk.x, chunk.z), entities);
+            // Structure placements precede the trees read from storage, even
+            // when both arrive together in a newly generated column.
+            let mut cursor = 0;
+            let pending = entities
+                .into_iter()
+                .enumerate()
+                .map(|(i, tag)| {
+                    if i < chunk.generated_entities {
+                        crate::world::PendingEntity::generated(tag)
+                    } else {
+                        let payloads = data.for_pending(&tag, &mut cursor);
+                        crate::world::PendingEntity::with_data(tag, payloads)
+                    }
+                })
+                .collect();
+            world.loaded_entities.push(((chunk.x, chunk.z), pending));
         }
         self.generated_total += 1;
         // A chunk saved with its light needs no light job; its unlit
@@ -3033,11 +3123,17 @@ impl Streaming {
     /// A proto neighbour without its view yet is checked out to a worker,
     /// which builds the view off the server thread (`Job::LightView`); the
     /// region is asked for again once it is back.
-    fn light_region(&mut self, world: &World, x: i32, z: i32) -> Option<Box<Region>> {
-        let mut region: Region = Default::default();
+    /// With `N` past 3, the columns of the larger square whose second row and column (`x`, `z`) is.
+    fn light_region<const N: usize>(
+        &mut self,
+        world: &World,
+        x: i32,
+        z: i32,
+    ) -> Option<Box<[[Option<Arc<Chunk>>; N]; N]>> {
+        let mut region = [const { [const { None }; N] }; N];
         let mut complete = true;
-        for dz in 0..3 {
-            for dx in 0..3 {
+        for dz in 0..N {
+            for dx in 0..N {
                 let n = world
                     .chunks
                     .canonical((x + dx as i32 - 1, z + dz as i32 - 1));
@@ -3102,7 +3198,8 @@ impl Streaming {
             z,
         )
     }
-    fn region(world: &World, x: i32, z: i32) -> Option<Arc<Region>> {
+    /// What the mesh jobs of column (`x`, `z`) draw: the world's blocks with the ghosts over them.
+    pub(crate) fn region(world: &World, x: i32, z: i32) -> Option<Arc<DrawnRegion>> {
         let mut region: Region = Default::default();
         for dz in 0..3 {
             for dx in 0..3 {
@@ -3114,7 +3211,7 @@ impl Streaming {
                 );
             }
         }
-        Some(Arc::new(region))
+        Some(Arc::new(DrawnRegion::new(world, x, z, region)))
     }
     /// The stored chunk chunk (`x`, `z`) names on an aliased level (`ChunkMap::canonical`): the
     /// columns this keeps are stored ones, whatever alias a caller names.
@@ -3174,7 +3271,7 @@ impl Streaming {
         self.meshing.keys().map(|&(x, _, z)| (x, z))
     }
     pub fn pending(&self) -> usize {
-        self.shared.queue.lock().unwrap().len()
+        self.shared.queue.lock().unwrap().pending.len()
     }
     /// Whether any section is being meshed.
     pub fn is_meshing_any(&self) -> bool {
@@ -3247,6 +3344,22 @@ impl Streaming {
     /// [`ChunkGenerator::forget_kept_starts`].
     pub fn forget_kept_starts(&self) {
         (self.forget_starts)();
+    }
+    /// The columns under generation, which hold the structure starts they reach, and the generated
+    /// ones still loaded: a start that reaches one may be placed in part.
+    pub fn columns_begun(&self) -> impl Iterator<Item = (i32, i32)> + '_ {
+        (self.generating.iter())
+            .chain(self.protos.keys())
+            .chain(&self.decorated)
+            .copied()
+    }
+    /// [`ChunkGenerator::forget_starts_of`].
+    pub fn forget_starts_of(&self, which: &dyn Fn(i32, i32) -> bool) {
+        (self.forget_starts_of)(which);
+    }
+    /// [`ChunkGenerator::forget_samples_of`].
+    pub fn forget_samples_of(&self, which: &dyn Fn(i32, i32) -> bool) {
+        (self.forget_samples_of)(which);
     }
     /// How much work each stage holds: queued jobs, then what is in flight or
     /// waiting at each step from generation to meshing.
@@ -3372,6 +3485,7 @@ impl Streaming {
                 sweep,
                 uploads: Vec::new(),
                 stale: Vec::new(),
+                stale_sequences: SmallVec::new(),
                 deferred,
                 received,
             },
@@ -3430,9 +3544,18 @@ impl Streaming {
                     self.lighting.remove(&(x, z));
                     self.apply_lit(world, x, z, sections);
                 }
+                Done::LitFour(columns, lights) => {
+                    for (((x, z), seq), sections) in columns.into_iter().zip(*lights) {
+                        if self.lighting.get(&(x, z)) == Some(&seq) {
+                            self.lighting.remove(&(x, z));
+                            self.apply_lit(world, x, z, sections);
+                        }
+                    }
+                }
                 Done::Meshed(x, sy, z, mesh, seq) => {
                     if self.meshing.get(&(x, sy, z)) != Some(&seq) {
                         resume.stale.push(((x, sy, z), mesh));
+                        resume.stale_sequences.push(seq);
                         continue;
                     }
                     // Its column unloaded while it was meshed: nothing would
@@ -3458,6 +3581,12 @@ impl Streaming {
             resume.received.shrink_to(256);
         }
         self.received_scratch = resume.received;
+        if !resume.stale_sequences.is_empty() {
+            let mut queue = self.shared.queue.lock().unwrap();
+            for seq in resume.stale_sequences {
+                queue.cancelled_meshes.remove(&seq);
+            }
+        }
         self.free(resume.stale);
         let far = if resume.sweep && !self.remote {
             let ranges = self.ranges();
@@ -3542,13 +3671,23 @@ impl Streaming {
                     world.dirty_sections.take_column(key.0, key.1);
                 }
                 let far_set: FxHashSet<(i32, i32)> = far.iter().copied().collect();
+                let mut cancelled = SmallVec::<[u64; 8]>::new();
                 forget_pending_sections(
                     &mut self.meshing,
                     &mut self.compile_started,
                     &mut self.waiting,
                     &far_set,
                     world.layout().sections() as i32,
+                    |seq| cancelled.push(seq),
                 );
+                if !cancelled.is_empty() {
+                    self.shared
+                        .queue
+                        .lock()
+                        .unwrap()
+                        .cancelled_meshes
+                        .extend(cancelled);
+                }
             }
             // A column whose generation failed is asked for again only once it
             // is wanted again: the sweep drops the mark when neither the area
@@ -3649,8 +3788,6 @@ impl Streaming {
         gone.clear();
         let mut candidates = std::mem::take(&mut self.mesh_candidates_scratch);
         candidates.clear();
-        let mut columns = std::mem::take(&mut self.mesh_columns_scratch);
-        columns.clear();
         let mut hz_laps = crate::spans::laps();
         // The marks only lose a column when what keeps it (a proto, a finishing job, a resident or lent
         // chunk) goes: while those only come, the pass finds nothing.
@@ -3722,14 +3859,19 @@ impl Streaming {
         // vanilla's order: decoration is order dependent where write regions
         // overlap (see `DecorationOrder`).
         let workers = self.workers;
-        if self.decorates && self.order_area != Some((self.center, self.radius)) {
+        let area = Some((self.center, self.radius));
+        if self.decorates
+            && (self.order_area != area || self.decoration_order.outgrown(&self.alias))
+        {
             let (decorated, chunks) = (&self.decorated, &world.chunks);
             // The render distance is the server view distance in singleplayer.
             self.decoration_order
-                .reassign(self.center, self.radius, |x, z| {
+                .reassign(self.center, self.radius, &self.alias, |x, z| {
                     decorated.contains(&(x, z)) || chunks.contains_key(&(x, z))
                 });
-            self.order_area = Some((self.center, self.radius));
+            self.order_area = area;
+            // A chunk that was held back may be free to go now.
+            self.ready.reset();
             let ranges = Ranges {
                 center: self.center,
                 radius: self.radius,
@@ -3742,30 +3884,23 @@ impl Streaming {
             };
             retain_decoration_order(&mut self.decoration_order, &ranges, &self.protos);
         }
-        if self.decorates && self.decorating < workers * 2 * scale && !self.protos.is_empty() {
-            // A wanted chunk holds back higher-ranked ones only if it can be
-            // decorated: its 3x3 neighbourhood is (or will be) generated as
-            // protos, none of them already final. A failed neighbour is none
-            // of those: still requested, it is not retried until the sweep
-            // drops its mark, so it can never come — counting it as
-            // forthcoming held every higher-ranked chunk back forever
-            // (#18403). A sweep may still drop the mark and the column
-            // generate on the retry: its decoration then goes out of
-            // vanilla's order, a path vanilla never reaches (a failed
-            // generation throws there).
-            let waits_for = |s: &Self, x: i32, z: i32| {
-                let ranges = s.ranges();
-                DecorationWait {
-                    ranges: &ranges,
-                    world,
-                    decorated: &s.decorated,
-                    protos: &s.protos,
-                    generating: &s.generating,
-                    failed: &s.failed,
-                    saves_beside_final: s.saves_beside_final,
-                }
-                .waits_for(x, z)
-            };
+        // Its features cannot be taken back, so nothing is decorated until the ranks are final:
+        // in a region, until the server has counted the move that led to them. A thread that waits
+        // for a chunk now cannot wait for the server's tick too: what that chunk and its light
+        // need, those within two of it, is decorated, and nothing else.
+        let unsettled = |_: &(i32, i32)| !self.decoration_order.settled(&self.alias);
+        let needed: Option<FxHashSet<(i32, i32)>> = self.pumping.filter(unsettled).map(|(x, z)| {
+            (-2..=2)
+                .flat_map(|dz| (-2..=2).map(move |dx| (x + dx, z + dz)))
+                .map(|(x, z)| self.stored(x, z))
+                .collect()
+        });
+        if self.decorates
+            && self.decorating < workers * 2 * scale
+            && !self.protos.is_empty()
+            && (needed.is_some() || self.decoration_order.settled(&self.alias))
+        {
+            let columns = needed.as_ref().or(self.ready.columns());
             // Out for the call: ranking reads the streamer's ranges.
             let mut order = std::mem::take(&mut self.decoration_order);
             let mut wanted = {
@@ -3781,7 +3916,7 @@ impl Streaming {
                 };
                 decoration_queue(
                     &mut order,
-                    present_protos(&self.protos, self.ready.columns()).filter(|&(x, z)| {
+                    present_protos(&self.protos, columns).filter(|&(x, z)| {
                         !self.decorated.contains(&(x, z))
                             && !world.chunks.contains_key(&(x, z))
                             && (ranges.in_range(x, z, 2) || ranges.near_finished(x, z, 1))
@@ -3790,13 +3925,12 @@ impl Streaming {
                 )
             };
             self.decoration_order = order;
-            self.ready.looked_at();
+            if needed.is_none() {
+                self.ready.looked_at();
+            }
             if !wanted.is_empty() {
-                // Most wanted chunks are blocked, and the same neighbours are
-                // asked about for each of them: what `waits_for` says is kept for
-                // the pass (nothing it reads changes in it but `decorated`, which
-                // updates the entry). Without it, scheduling at render distance 32
-                // took most of the thread that runs it while the world loaded.
+                // Cache expensive neighbourhood checks for this pass (#18403).
+                // For ordinary terrain the target check is cheaper than filling a map.
                 let waiting: std::cell::RefCell<FxHashMap<(i32, i32), bool>> = Default::default();
                 while let Some(std::cmp::Reverse((_, x, z))) = wanted.pop() {
                     if self.decorating >= workers * 2 * scale {
@@ -3808,15 +3942,28 @@ impl Streaming {
                     }
                     let alias = self.alias.clone();
                     let stored = move |x: i32, z: i32| alias.chunk(x, z);
+                    let wait = DecorationWait {
+                        ranges: &self.ranges(),
+                        world,
+                        decorated: &self.decorated,
+                        protos: &self.protos,
+                        generating: &self.generating,
+                        failed: &self.failed,
+                        saves_beside_final: self.saves_beside_final,
+                    };
                     if self
                         .decoration_order
                         .blocked_stored(x, z, stored, |nx, nz| {
-                            if let Some(&known) = waiting.borrow().get(&(nx, nz)) {
-                                return known;
+                            if needed.as_ref().is_some_and(|n| !n.contains(&(nx, nz))) {
+                                return false;
                             }
-                            let known = waits_for(self, nx, nz);
-                            waiting.borrow_mut().insert((nx, nz), known);
-                            known
+                            if wait.needs_neighbour_checks() {
+                                return *waiting
+                                    .borrow_mut()
+                                    .entry((nx, nz))
+                                    .or_insert_with(|| wait.waits_for(nx, nz));
+                            }
+                            wait.waits_for(nx, nz)
                         })
                     {
                         continue;
@@ -3893,7 +4040,10 @@ impl Streaming {
                 for &(x, z) in world.dirty_light.iter() {
                     if !world.chunks.contains_key(&(x, z)) {
                         gone.push((x, z));
-                    } else if room > 0 && self.light_region_ready(world, x, z) {
+                    } else if room > 0
+                        && self.light_region_ready(world, x, z)
+                        && self.lighting_of(world, x, z) != light_four::Lighting::Held
+                    {
                         light.push((ranges.job_priority(x, z), x, z));
                     }
                 }
@@ -3903,8 +4053,19 @@ impl Streaming {
             }
             if room > 0 && !light.is_empty() {
                 nearest_first(&mut light, room);
+                let full = self.lighting.len() + room;
                 for (_, x, z) in light.drain(..) {
-                    let Some(region) = self.light_region(world, x, z) else {
+                    let lighting = self.lighting_of(world, x, z);
+                    // The room is in columns. What finds none stays in `dirty_light`, and so does
+                    // all that is ranked after it.
+                    if !lighting.fits(full - self.lighting.len()) {
+                        break;
+                    }
+                    if lighting == light_four::Lighting::Four {
+                        self.light_four(world, x, z);
+                        continue;
+                    }
+                    let Some(region) = self.light_region::<3>(world, x, z) else {
                         continue;
                     };
                     world.dirty_light.remove(&(x, z));
@@ -3936,7 +4097,6 @@ impl Streaming {
             self.light_scratch = light;
             self.gone_scratch = gone;
             self.mesh_candidates_scratch = candidates;
-            self.mesh_columns_scratch = columns;
             return (uploads, removed);
         }
         // Meshing once the column and its neighbours are lit, and the column
@@ -3970,6 +4130,8 @@ impl Streaming {
         hz_laps.lap("st_waiting");
         self.distant_detail
             .requeue_near(self.center, &self.alias, world);
+        self.distant_light
+            .requeue_near(self.center, &self.alias, world);
         // Nearest first, and only as many sections as the workers can chew.
         // Every ready column used to be submitted at once, so at a wide
         // render distance the queue — and `meshing`, and each job's 3x3
@@ -3980,11 +4142,34 @@ impl Streaming {
         // Meshes waiting for upload count too: when uploads fall behind (a
         // low frame rate at a wide distance), meshing on held gigabytes of
         // them until the system swapped.
-        let room = (self.workers * 32).saturating_sub(self.meshing.len() + self.upload_backlog);
+        const MESHES_PER_WORKER: usize = 32;
+        const REFILL_LIMIT: usize = 4 * MESHES_PER_WORKER;
+        let usual = workers * MESHES_PER_WORKER;
+        let held = self.meshing.len() + self.upload_backlog;
+        let mut room = usual.saturating_sub(held);
+        // A single worker can finish 32 cheap meshes long before the next
+        // frame (#25102). When the last batch drained, allow up to a normal
+        // four-worker batch. Budget half a frame per worker, at most 8 ms.
+        // Check the queue too, since a replaced job can still be waiting.
+        if self.remote
+            && usual < REFILL_LIMIT
+            && held == 0
+            && !world.dirty_sections.is_empty()
+            && let Some(gap) = gap
+            && let Some(cost) = job_stats::ewma_nanos(5).filter(|&n| n > 0)
+            && self
+                .shared
+                .queue
+                .try_lock()
+                .is_ok_and(|q| q.pending.is_empty())
+        {
+            let budget = (gap.as_nanos() / 2).min(8_000_000) as u64;
+            let fit = budget * workers as u64 / cost;
+            room = room.max(fit.min(REFILL_LIMIT as u64) as usize);
+        }
         // Column by column: skip scanning dirty columns entirely when no mesh
         // room is available or nothing is dirty.
         if room > 0 && !world.dirty_sections.is_empty() {
-            columns.extend(world.dirty_sections.columns());
             let ranges = Ranges {
                 center: self.center,
                 radius: self.radius,
@@ -3995,15 +4180,14 @@ impl Streaming {
                 band: self.band.as_ref(),
                 alias: &self.alias,
             };
-            for ((x, z), sections) in columns.iter().copied() {
+            let ready = self.lit.mesh_ready(&self.lighting, world.chunks.alias());
+            world.dirty_sections.retain_masks(|(x, z), sections| {
                 if !world.chunks.contains_key(&(x, z)) {
-                    world.dirty_sections.take_column(x, z);
-                    continue;
+                    return false;
                 }
                 if !ranges.in_view(x, z) {
-                    world.dirty_sections.take_column(x, z);
                     *self.waiting.entry((x, z)).or_default() |= sections;
-                    continue;
+                    return false;
                 }
                 // A neighbour being lit dirties this column again when its light
                 // job finishes (new chunks relight their eight neighbours), so
@@ -4011,22 +4195,13 @@ impl Streaming {
                 // in `dirty_light` here can't be lit yet (a neighbour of theirs is
                 // missing): waiting for them could last until the player comes
                 // back.
-                // Nor mesh light that block changes left for a later frame will
-                // still move (`relight_arrivals`).
-                if self.light_backlog.holds((x, z)) {
-                    continue;
+                // Block edits may also have deferred light changes (relight_arrivals).
+                if !self.light_backlog.holds((x, z)) && ready((x, z)) {
+                    candidates.push((ranges.priority(x, z), x, z, sections));
                 }
-                let ready = (-1..=1).all(|dz| {
-                    (-1..=1).all(|dx| {
-                        let n = world.chunks.canonical((x + dx, z + dz));
-                        self.lit.contains(&n) && !self.lighting.contains_key(&n)
-                    })
-                });
-                if !ready {
-                    continue;
-                }
-                candidates.push((ranges.priority(x, z), x, z, sections));
-            }
+                // Only submission consumes a ready column's dirty sections.
+                true
+            });
         }
         hz_laps.lap("st_candidates");
         let edge_since = if room > 0 || world.dirty_sections.is_empty() {
@@ -4081,6 +4256,7 @@ impl Streaming {
             // `self.meshing.len()` is the in-flight job proxy for admission: a
             // resubmitted section replaces its pending job but keeps one
             // `meshing` entry, so this is a section count, not a job count.
+            let mut cancelled = SmallVec::<[u64; 8]>::new();
             let (submitted, resolved) = submit_mesh_candidates(
                 world,
                 &mut candidates,
@@ -4091,11 +4267,13 @@ impl Streaming {
                 &mut self.meshed,
                 &mut self.deferral,
                 &mut self.meshing,
+                |seq| cancelled.push(seq),
                 skip_all_air,
                 &mut self.compile_started,
                 &mut uploads,
                 &mut self.sequence,
                 &mut self.order,
+                &mut self.split_mesh_region,
                 &mut batch,
             );
             self.meshed_total += resolved as u64;
@@ -4104,10 +4282,18 @@ impl Streaming {
                     settings.distant =
                         self.distant_detail
                             .assign(self.center, &self.alias, (*x, *z));
+                    settings.flat_light =
+                        self.distant_light
+                            .assign(self.center, &self.alias, (*x, *z));
                 }
             }
-            if !batch.is_empty() {
-                self.shared.queue.lock().unwrap().extend(batch.drain(..));
+            self.restore_mesh_priority = lower_extra_mesh_priority(&mut batch, usual);
+            if !batch.is_empty() || !cancelled.is_empty() {
+                let mut queue = self.shared.queue.lock().unwrap();
+                if !cancelled.is_empty() {
+                    queue.cancelled_meshes.extend(cancelled);
+                }
+                queue.pending.extend(batch.drain(..));
             }
             self.mesh_jobs_scratch = batch;
             candidates.clear();
@@ -4117,11 +4303,12 @@ impl Streaming {
                 self.jobs.notify();
             }
         }
+        self.split_mesh_region
+            .take_if(|((x, z), _)| world.dirty_sections.column(*x, *z).is_empty());
         self.cover_current = false;
         self.light_scratch = light;
         self.gone_scratch = gone;
         self.mesh_candidates_scratch = candidates;
-        self.mesh_columns_scratch = columns;
         (uploads, removed)
     }
     /// Generation, closest first, up to `capacity` jobs in flight.
@@ -4249,6 +4436,7 @@ impl Streaming {
     /// Queued directly, not through `World::mark_dirty`: a light spread can
     /// reach a column with no resident data, and the save pass skips those.
     fn mark_light_changes(world: &mut World, changed: &LightChanges) {
+        world.light_changed_near_ghosts(changed.sections());
         for (x, sy, z) in changed.sections() {
             world.modified.insert((x, z));
             if let Some(log) = &mut world.light_log {
@@ -4286,13 +4474,13 @@ impl Streaming {
             .aborted
             .store(true, std::sync::atomic::Ordering::SeqCst);
         if let Ok(mut queue) = self.shared.queue.lock() {
-            let mut saves = Vec::new();
-            for item in std::mem::take(&mut *queue).into_vec() {
-                if matches!(item.job, Job::Save(..)) {
-                    saves.push(item);
-                }
-            }
-            *queue = std::collections::BinaryHeap::from(saves);
+            let saves: Vec<_> = std::mem::take(&mut queue.pending)
+                .into_vec()
+                .into_iter()
+                .filter(|item| matches!(item.job, Job::Save(..)))
+                .collect();
+            queue.pending = BinaryHeap::from(saves);
+            queue.cancelled_meshes.clear();
         }
         self.generating.clear();
         self.failed.clear();
@@ -4308,6 +4496,13 @@ impl Streaming {
         self.meshing.clear();
         // `lighting` stays: a save must know whose light is out of date (`owed_light`).
         self.jobs.notify_all();
+    }
+    /// `abort_generation` for a process that ends before its world opened: a
+    /// generation job that is running may never return, so dropping this does
+    /// not wait for one either. Saves in flight are still waited for.
+    pub fn abandon_generation(&mut self) {
+        self.abort_generation();
+        self.jobs.leave_running();
     }
     /// `abort_generation` for a crash stop: a worker that panicked cannot
     /// answer the job it was running, and the save must not wait for it (the
@@ -4349,7 +4544,6 @@ impl Streaming {
         self.light_scratch.shrink_to_fit();
         self.gone_scratch.shrink_to_fit();
         self.mesh_candidates_scratch.shrink_to_fit();
-        self.mesh_columns_scratch.shrink_to_fit();
         self.mesh_jobs_scratch.shrink_to_fit();
         self.light_log.shrink_to_fit();
         self.foreign.shrink_to_fit();
@@ -4557,6 +4751,25 @@ impl Streaming {
     fn in_range(&self, x: i32, z: i32, margin: i32) -> bool {
         self.ranges().in_range(x, z, margin)
     }
+    /// See [`DecorationOrder::move_players`].
+    pub fn move_players(
+        &mut self,
+        here: impl Iterator<Item = (u32, Option<impl Into<PlayerChunks>>)>,
+    ) {
+        self.decoration_order.move_players(here);
+    }
+    /// See [`DecorationOrder::count_moves`].
+    pub fn count_moves(
+        &mut self,
+        here: impl Iterator<Item = (u32, Option<impl Into<PlayerChunks>>)>,
+        gone: impl Fn(u32) -> bool,
+    ) {
+        self.decoration_order.count_moves(here, gone);
+    }
+    /// See [`DecorationOrder::ticket_slots`].
+    pub fn ticket_slots(&self) -> u64 {
+        self.decoration_order.ticket_slots()
+    }
     /// Rank the 3x3 a chunk loaded to FULL decorates, in one generation
     /// task's order (`ChunkGenerationTask`: x-outer, z-inner), after every
     /// chunk ranked before.
@@ -4638,14 +4851,17 @@ impl Streaming {
                 .get()
                 .is_some_and(|e| e.load(std::sync::atomic::Ordering::Relaxed))
     }
-    /// Begin a synchronous `FULL` load of `key` (`ServerChunkCache.getChunk(FULL, true)`).
-    /// A column in the 4-slot recent lookup cache answers `Ready` with no ticket; any other
-    /// lookup places/resets an `UNKNOWN` ticket (timeout 1). If the column is not yet resident
+    /// Begin a mod's synchronous `FULL` load of `key`. Even a recent command lookup
+    /// needs an `UNKNOWN` ticket (timeout 1) for the mod's hold. If the column is not yet resident
     /// and lit, clears the recent cache and pushes a temporary 3x3 wait area so its light job
     /// can complete; pair every `Loading` return with [`Self::end_full_column`].
     pub fn begin_full_column(&mut self, world: &mut World, key: (i32, i32)) -> FullColumnStart {
         if self.full_column_ready(world, key) {
-            self.record_full_column_access(world, key);
+            let key = world.chunks.canonical(key);
+            self.unknown_tickets.add(key);
+            if !self.unknown_tickets.is_recent(key) {
+                self.unknown_tickets.touch_recent(key);
+            }
             return FullColumnStart::Ready;
         }
         if self.paused || self.aborted_or_emergency() {
@@ -4660,6 +4876,18 @@ impl Streaming {
         self.extra.push((key, FULL_WAIT_RADIUS));
         FullColumnStart::Loading
     }
+    // Pump the existing generation queue. Keep unloads for the
+    // normal owner update, which saves entities and notifies mods.
+    fn pump_generation(&mut self, world: &mut World, key: (i32, i32)) {
+        let mut plan = self.plan_update(world);
+        plan.sweep = false;
+        plan.far.clear();
+        self.pumping = Some(key);
+        let (meshes, unloaded) = self.finish_update(world, plan);
+        self.pumping = None;
+        debug_assert!(unloaded.is_empty());
+        self.free(meshes);
+    }
     /// One turn of pumping generation and light for a synchronous `FULL` load started by
     /// [`Self::begin_full_column`]. Leaves unloads for normal `update_world`.
     pub fn pump_column(&mut self, world: &mut World, key: (i32, i32)) -> PumpColumn {
@@ -4669,12 +4897,7 @@ impl Streaming {
         if self.paused || self.aborted_or_emergency() {
             return PumpColumn::Failed;
         }
-        let mut plan = self.plan_update(world);
-        plan.sweep = false;
-        plan.far.clear();
-        let (meshes, unloaded) = self.finish_update(world, plan);
-        debug_assert!(unloaded.is_empty());
-        self.free(meshes);
+        self.pump_generation(world, key);
         if self.full_column_ready(world, key) {
             return PumpColumn::Ready;
         }
@@ -4729,7 +4952,7 @@ impl Streaming {
         self.rank_full_task(key.0, key.1);
         // Full columns finish out to radius + 1. This request is for one column.
         self.extra.push((key, -1));
-        let loaded = self.wait_for_full_chunk(world, key);
+        let loaded = self.wait_for_full_chunk(world, key, false);
         self.extra.pop();
         loaded
     }
@@ -4750,66 +4973,7 @@ impl Streaming {
         let (x, z) = self.stored(x, z);
         let changed = self.set_forced(x, z, forced);
         if forced && changed {
-            while !world.chunks.contains_key(&(x, z)) {
-                assert!(!self.paused, "forced chunk load before streaming started");
-                if self
-                    .shared
-                    .aborted
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                    || self
-                        .shared
-                        .emergency
-                        .get()
-                        .is_some_and(|e| e.load(std::sync::atomic::Ordering::Relaxed))
-                {
-                    break;
-                }
-                // Pump the existing generation queue. Keep unloads for the
-                // normal owner update, which saves entities and notifies mods.
-                let mut plan = self.plan_update(world);
-                plan.sweep = false;
-                plan.far.clear();
-                let (meshes, unloaded) = self.finish_update(world, plan);
-                debug_assert!(unloaded.is_empty());
-                self.free(meshes);
-                if world.chunks.contains_key(&(x, z)) {
-                    break;
-                }
-                // Once nothing is in flight, waiting again cannot change
-                // either: a column the save holds was loaded by the pump
-                // above, so the column stays unloaded, and forced, until its
-                // failure mark clears.
-                if !self.chunks_in_flight()
-                    && blocked_by_a_failed_generation(&self.failed, world, self.decorates, x, z)
-                {
-                    log::warn!(
-                        "Horizon: the forced chunk ({x}, {z}) did not generate; it stays unloaded"
-                    );
-                    break;
-                }
-                // Nothing can change the next pass's plan: no chunk is in
-                // flight, no save is out, nothing is queued, and the pump
-                // above took every finished job. A stage the column needs can
-                // no longer progress (a failed predecessor past the reach of
-                // the check above, for one), so waiting again would never end.
-                // A mailbox a worker holds is not read: wait for the next pass
-                // rather than call it empty.
-                if !self.chunks_in_flight()
-                    && self.saving == 0
-                    && self.pending() == 0
-                    && self
-                        .shared
-                        .done
-                        .try_lock()
-                        .is_some_and(|done| done.is_empty())
-                {
-                    log::warn!(
-                        "Horizon: the forced chunk ({x}, {z}) cannot progress; it stays unloaded"
-                    );
-                    break;
-                }
-                self.wait(std::time::Duration::from_millis(5));
-            }
+            self.wait_for_full_chunk(world, (x, z), true);
         }
         changed
     }
@@ -4819,40 +4983,39 @@ impl Streaming {
     /// or whose dependencies cannot progress returns false: the caller may
     /// select another candidate. The wait exits when generation is aborted so
     /// the server can reach its emergency save.
-    fn wait_for_full_chunk(&mut self, world: &mut World, key: (i32, i32)) -> bool {
+    fn wait_for_full_chunk(&mut self, world: &mut World, key: (i32, i32), forced: bool) -> bool {
+        let (x, z) = key;
         while !world.chunks.contains_key(&key) {
-            assert!(!self.paused, "chunk load before streaming started");
-            if self
-                .shared
-                .aborted
-                .load(std::sync::atomic::Ordering::Relaxed)
-                || self
-                    .shared
-                    .emergency
-                    .get()
-                    .is_some_and(|e| e.load(std::sync::atomic::Ordering::Relaxed))
-            {
+            assert!(
+                !self.paused,
+                "{}chunk load before streaming started",
+                if forced { "forced " } else { "" }
+            );
+            if self.aborted_or_emergency() {
                 break;
             }
-            // Pump the existing generation queue. Keep unloads for the
-            // normal owner update, which saves entities and notifies mods.
-            let mut plan = self.plan_update(world);
-            plan.sweep = false;
-            plan.far.clear();
-            let (meshes, unloaded) = self.finish_update(world, plan);
-            debug_assert!(unloaded.is_empty());
-            self.free(meshes);
+            self.pump_generation(world, key);
             if world.chunks.contains_key(&key) {
                 return true;
             }
-            // A generation failure or a column that can no longer progress
-            // (a failed predecessor past the reach of the check above, for
-            // one): waiting again would never load the column.
+            // A failed column stays unloaded (and forced, if requested) until its mark clears.
             if !self.chunks_in_flight()
-                && blocked_by_a_failed_generation(&self.failed, world, self.decorates, key.0, key.1)
+                && blocked_by_a_failed_generation(&self.failed, world, self.decorates, x, z)
             {
+                if forced {
+                    log::warn!(
+                        "Horizon: the forced chunk ({x}, {z}) did not generate; it stays unloaded"
+                    );
+                }
                 break;
             }
+            // Nothing can change the next pass's plan: no chunk is in
+            // flight, no save is out, nothing is queued, and the pump
+            // above took every finished job. A stage the column needs can
+            // no longer progress (a failed predecessor past the reach of
+            // the check above, for one), so waiting again would never end.
+            // A mailbox a worker holds is not read: wait for the next pass
+            // rather than call it empty.
             if !self.chunks_in_flight()
                 && self.saving == 0
                 && self.pending() == 0
@@ -4862,6 +5025,11 @@ impl Streaming {
                     .try_lock()
                     .is_some_and(|done| done.is_empty())
             {
+                if forced {
+                    log::warn!(
+                        "Horizon: the forced chunk ({x}, {z}) cannot progress; it stays unloaded"
+                    );
+                }
                 break;
             }
             self.wait(std::time::Duration::from_millis(5));
@@ -5095,7 +5263,7 @@ impl Streaming {
                 counts[1] += 1;
             } else {
                 counts[2] += 1;
-                if self.light_region(world, key.0, key.1).is_some()
+                if self.light_region::<3>(world, key.0, key.1).is_some()
                     || (-1..=1).any(|dz| {
                         (-1..=1).any(|dx| self.viewing.contains(&(key.0 + dx, key.1 + dz)))
                     })
@@ -5706,18 +5874,42 @@ impl Drop for Streaming {
                 break;
             }
             let left = deadline.saturating_duration_since(now);
-            if let Some(Done::Saved(_)) = self.shared.done.recv_timeout(left.min(CRASH_POLL)) {
+            // `wait` may already have taken a save completion out of the mailbox.
+            // No update will adopt it after this, and the worker won't send it twice.
+            let done = self
+                .deferred
+                .pop()
+                .or_else(|| self.shared.done.recv_timeout(left.min(CRASH_POLL)));
+            if let Some(Done::Saved(_)) = done {
                 self.saving -= 1;
             }
         }
         // `jobs` leaves the pool after this, once its running jobs are
-        // done; the jobs still queued go with the queue. With the source
-        // gone nobody calls `all_idle` again, so the shared light scratch
-        // pool would keep its full height buffers into the title screen
-        // (#19332); free them here, the next world's jobs build them again.
+        // done; the jobs still queued go with the queue.
+    }
+}
+/// Frees the shared light scratch pool when a streamer is gone. Nobody calls
+/// `all_idle` for it again, so the pool would keep its full height buffers
+/// into the title screen (#19332); the next world's jobs build them again.
+struct ReleaseLightScratch;
+impl Drop for ReleaseLightScratch {
+    fn drop(&mut self) {
         crate::light::release_scratch();
     }
 }
+/// Let the integrated server generate and light the view's edge before the
+/// extra meshes on the shared workers. Keep each job's original bias and ask
+/// for a re-rank next update so the extra work cannot starve while stationary.
+fn lower_extra_mesh_priority(batch: &mut [Queued], usual: usize) -> bool {
+    if batch.len() <= usual {
+        return false;
+    }
+    for job in &mut batch[usual..] {
+        job.priority = job.priority.saturating_add(AFTER_PLAYERS);
+    }
+    true
+}
+
 /// The queued jobs' priorities computed again from each one's column
 /// `distance` (`Streaming::submit`).
 fn rank_again(queue: &mut BinaryHeap<Queued>, distance: impl Fn(i32, i32) -> i64) {
@@ -5726,8 +5918,8 @@ fn rank_again(queue: &mut BinaryHeap<Queued>, distance: impl Fn(i32, i32) -> i64
     }
     let mut jobs = std::mem::take(queue).into_vec();
     for job in &mut jobs {
-        if let Some((x, z)) = job.at {
-            job.priority = queued_priority(distance(x, z), job.bias, &job.job);
+        if let Some(nearest) = job.columns().map(|(x, z)| distance(x, z)).min() {
+            job.priority = queued_priority(nearest, job.bias, &job.job);
         }
     }
     *queue = BinaryHeap::from(jobs);
@@ -5737,19 +5929,13 @@ fn rank_again(queue: &mut BinaryHeap<Queued>, distance: impl Fn(i32, i32) -> i64
 /// generation of the chunks it left. A job without a column (a save, meshes to free)
 /// stays, as vanilla keeps the tasks of a chunk that is still loaded. Returns how many
 /// jobs went.
-fn release_columns(queue: &mut BinaryHeap<Queued>, gone: &FxHashSet<(i32, i32)>) -> usize {
-    if queue.is_empty() || gone.is_empty() {
+fn release_columns(queue: &mut JobQueue, gone: &FxHashSet<(i32, i32)>) -> usize {
+    if gone.is_empty() {
         return 0;
     }
-    let queued = std::mem::take(queue).into_vec();
-    let before = queued.len();
-    let kept: Vec<Queued> = queued
-        .into_iter()
-        .filter(|job| !job.at.is_some_and(|at| gone.contains(&at)))
-        .collect();
-    let released = before - kept.len();
-    *queue = BinaryHeap::from(kept);
-    released
+    let before = queue.pending.len();
+    queue.retain(|job| job.at.is_none() || job.columns().any(|at| !gone.contains(&at)));
+    before - queue.pending.len()
 }
 /// What `keep_unchanged_sections` found changed.
 #[derive(Debug, Default, PartialEq)]
@@ -5965,24 +6151,37 @@ fn whole_relight_columns(
 /// forgets ~3,700 columns, 1.7 ms of lookups), else by key.
 fn forget_pending_sections(
     meshing: &mut FxHashMap<(i32, i32, i32), u64>,
-    compile_started: &mut FxHashMap<(i32, i32, i32), u64>,
+    compile_started: &mut SectionMap<u64>,
     waiting: &mut FxHashMap<(i32, i32), SectionMask>,
     gone: &FxHashSet<(i32, i32)>,
     sections: i32,
+    mut cancel: impl FnMut(u64),
 ) {
-    let lookups = gone.len().saturating_mul(sections.max(0) as usize);
-    if lookups > meshing.len() + compile_started.len() + waiting.len() {
-        let kept = |&(x, _, z): &(i32, i32, i32)| !gone.contains(&(x, z));
-        meshing.retain(|k, _| kept(k));
-        compile_started.retain(|k, _| kept(k));
-        waiting.retain(|key, _| !gone.contains(key));
+    // One pass over a store, or a lookup in it for each key: whichever is shorter.
+    if gone.len().saturating_mul(sections.max(0) as usize) > meshing.len() {
+        meshing.retain(|&(x, _, z), seq| {
+            let keep = !gone.contains(&(x, z));
+            if !keep {
+                cancel(*seq);
+            }
+            keep
+        });
     } else {
         for &(x, z) in gone {
-            waiting.remove(&(x, z));
             for sy in 0..sections {
-                meshing.remove(&(x, sy, z));
-                compile_started.remove(&(x, sy, z));
+                if let Some(seq) = meshing.remove(&(x, sy, z)) {
+                    cancel(seq);
+                }
             }
+        }
+    }
+    if gone.len() > compile_started.column_count() + waiting.len() {
+        compile_started.retain_columns(|column| !gone.contains(&column));
+        waiting.retain(|key, _| !gone.contains(key));
+    } else {
+        for &column in gone {
+            compile_started.remove_column(column);
+            waiting.remove(&column);
         }
     }
 }
@@ -6121,8 +6320,8 @@ pub(super) fn model_data_snapshot(world: &World, x: i32, z: i32) -> Arc<ModelDat
 /// empty mesh is appended to `uploads` like a finished job's: uploading it
 /// is what releases a section's previously uploaded mesh, so a section that
 /// became all-air loses its stale geometry instead of keeping it. Resolving
-/// also takes the section out of `meshing` (an in-flight job's result is then
-/// stale and dropped, never resurrecting the old mesh) and records its
+/// also takes the section out of `meshing` (a queued job is then skipped, and
+/// an already-running job's result is dropped) and records its
 /// compile start, as a finished job's acceptance does. Resolved sections
 /// spend none of `room`: no worker slot, queue lock or wake-up is spent on a
 /// mesh that draws nothing (#17408).
@@ -6136,11 +6335,13 @@ fn submit_mesh_candidates(
     meshed: &mut FxHashSet<(i32, i32)>,
     deferral: &mut deferred::Deferral,
     meshing: &mut FxHashMap<(i32, i32, i32), u64>,
+    mut cancel: impl FnMut(u64),
     skip_all_air: bool,
-    compile_started: &mut FxHashMap<(i32, i32, i32), u64>,
+    compile_started: &mut SectionMap<u64>,
     uploads: &mut Vec<((i32, i32, i32), SectionMesh)>,
     sequence: &mut u64,
     order: &mut u64,
+    split_region: &mut Option<((i32, i32), Arc<DrawnRegion>)>,
     jobs: &mut Vec<Queued>,
 ) -> (usize, usize) {
     if room == 0 || candidates.is_empty() {
@@ -6162,21 +6363,27 @@ fn submit_mesh_candidates(
         if remaining == 0 {
             break;
         }
-        let Some(region) = Streaming::region(world, x, z) else {
+        let region = split_region
+            .take_if(|(column, _)| *column == (x, z))
+            .map(|(_, region)| region)
+            .filter(|region| region.still_current(world, x, z));
+        let Some(region) = region.or_else(|| Streaming::region(world, x, z)) else {
             continue;
         };
         let model_data = model_data_snapshot(world, x, z);
         world.dirty_sections.take_column(x, z);
-        let count = order_column_sections(sections, region[1][1].as_deref(), air, &mut order_buf);
+        let count = order_column_sections(sections, region.stored_center(), air, &mut order_buf);
         if count == 0 {
             continue;
         }
         // The centre sections a worker would mesh in full: uniform air is
         // resolved below instead, so it neither spends `room` nor keeps the
         // column from counting as meshed once the rest is submitted.
-        let center = region[1][1].as_deref();
+        let center = region.stored_center();
+        let bottom = world.bottom_y();
         let is_air = |sy: i32| {
             skip_all_air
+                && !region.has_ghosts_at(bottom + sy * 16)
                 && center.is_some_and(|c| {
                     c.sections
                         .get(sy as usize)
@@ -6196,7 +6403,8 @@ fn submit_mesh_candidates(
                 continue;
             }
             if is_air(sy) {
-                if meshing.remove(&(x, sy, z)).is_some() {
+                if let Some(seq) = meshing.remove(&(x, sy, z)) {
+                    cancel(seq);
                     in_flight = in_flight.saturating_sub(1);
                 }
                 *sequence += 1;
@@ -6216,7 +6424,9 @@ fn submit_mesh_candidates(
             }
             *sequence += 1;
             *order += 1;
-            meshing.insert((x, sy, z), *sequence);
+            if let Some(seq) = meshing.insert((x, sy, z), *sequence) {
+                cancel(seq);
+            }
             jobs.push(Queued {
                 priority,
                 at: Some((x, z)),
@@ -6243,6 +6453,9 @@ fn submit_mesh_candidates(
         }
         if !leftover.is_empty() {
             world.dirty_sections.insert_column_mask((x, z), leftover);
+            if region.has_ghosts() {
+                *split_region = Some(((x, z), region));
+            }
         }
         if gated {
             break;
@@ -6307,8 +6520,24 @@ fn checkout_protos(
 }
 
 #[cfg(test)]
+fn worker_fixture() -> (crate::mesher::source_tests::Scratch, Arc<WorkerContext>) {
+    let (scratch, assets, render, tables, biomes) = crate::mesher::source_tests::fixture();
+    let context = Arc::new(WorkerContext {
+        assets: Arc::new(assets),
+        render: Arc::new(render),
+        tables: Arc::new(tables),
+        biomes: Arc::new(biomes),
+        light: Arc::new(crate::light::tests::tables()),
+        hidden_states: Arc::from([]),
+        part_tables: Default::default(),
+    });
+    (scratch, context)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use horizon_world::registry::BlockStateId;
 
     /// A save while a light view holds a written proto chunk leaves that chunk out and keeps its
     /// mark, so the save after the chunk is back has it; marks of chunks that are gone go.
@@ -6342,11 +6571,11 @@ mod tests {
         let empty_protos: FxHashMap<(i32, i32), Option<Proto>> = Default::default();
         let mut order = DecorationOrder::default();
         // Speculative or pre-teleport ranks around (0, 0).
-        order.reassign((0, 0), 4, |_, _| false);
+        order.reassign((0, 0), 4, &LevelAlias::NONE, |_, _| false);
 
         // Centre moves far away to (-33, 4); (0, 0) jobs still in flight are
         // dropped on arrival, so retain must not preserve their stale ranks.
-        order.reassign((-33, 4), 4, |_, _| false);
+        order.reassign((-33, 4), 4, &LevelAlias::NONE, |_, _| false);
         let spawn_ranges = Ranges {
             center: (-33, 4),
             radius: 4,
@@ -6389,7 +6618,7 @@ mod tests {
 
     #[test]
     fn waits_for_blocks_overlapping_neighbours_beside_final_chunks_without_deadlock() {
-        let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+        let mut world = World::new(BlockStateId(0), 0);
         // Existing final chunks along a seam (e.g. spawn border or prior pregen strip).
         for x in -35..=-31 {
             world.chunks.insert((x, -2), Arc::new(Chunk::empty(x, -2)));
@@ -6458,6 +6687,16 @@ mod tests {
         assert!(wait_with.waits_for(-33, -3));
         assert!(order.blocked(-32, -3, |nx, nz| wait_with.waits_for(nx, nz)));
 
+        // A failed neighbour cannot arrive until the next sweep. A failed
+        // column that has since become resident no longer blocks decoration.
+        let failures = FxHashSet::from_iter([(-32, -3), (-33, -2)]);
+        let wait_failed = DecorationWait {
+            failed: &failures,
+            ..wait_with
+        };
+        assert!(!wait_failed.waits_for(-33, -3));
+        assert!(wait_failed.waits_for(-33, -1));
+
         // Deadlock-freedom: every remaining wanted chunk (including all chunks beside
         // the final seam) makes progress to completion in strictly non-decreasing rank order.
         let mut remaining: Vec<(i32, i32)> = (-7..=-1)
@@ -6508,7 +6747,9 @@ mod tests {
             w.into_iter().map(|w| (w.2, w.3)).collect::<Vec<_>>()
         };
         let ranked = |order: &mut DecorationOrder| {
-            order.reassign((0, 0), 6, |x, z| (x + z).rem_euclid(5) == 0);
+            order.reassign((0, 0), 6, &LevelAlias::NONE, |x, z| {
+                (x + z).rem_euclid(5) == 0
+            });
         };
         let (mut fast, mut full) = (DecorationOrder::default(), DecorationOrder::default());
         ranked(&mut fast);
@@ -6547,7 +6788,7 @@ mod tests {
 
     #[test]
     fn taking_remote_columns_keeps_their_data_until_cleanup() {
-        let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+        let mut world = World::new(BlockStateId(0), 0);
         world.chunks.insert((0, 0), Arc::new(Chunk::empty(0, 0)));
         world.chunks.insert((1, 0), Arc::new(Chunk::empty(1, 0)));
         world
@@ -6566,11 +6807,8 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn late_generated_saves_yield_before_writing_in_all_receive_loops() {
-        use crate::{
-            assets::Assets, biome::Biomes, light::LightTables, mesher::MeshTables, models,
-        };
+        use crate::{assets::Assets, biome::Biomes, models};
         use horizon_items::blocks::BlockFacts;
-        use horizon_world::registry::BlockStateId;
         use std::path::PathBuf;
 
         #[derive(Default)]
@@ -6687,9 +6925,7 @@ mod tests {
 
     /// The tables a streamer's workers need, from the prepared game files.
     fn resources_context() -> Arc<WorkerContext> {
-        use crate::{
-            assets::Assets, biome::Biomes, light::LightTables, mesher::MeshTables, models,
-        };
+        use crate::{assets::Assets, biome::Biomes, models};
         use horizon_items::blocks::BlockFacts;
         use std::path::PathBuf;
         let root = PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
@@ -6722,7 +6958,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_streamer_reads_a_saved_column_it_does_not_own_once() {
-        use horizon_world::registry::BlockStateId;
         /// Every column is saved; how often each was read.
         #[derive(Default)]
         struct Saved(std::sync::Mutex<FxHashMap<(i32, i32), u32>>);
@@ -6771,7 +7006,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_region_lights_the_chunks_at_its_edge() {
-        use horizon_world::registry::BlockStateId;
         struct Saved;
         impl ChunkGenerator for Saved {
             type Worker = ();
@@ -6827,7 +7061,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn passes_between_ticks_do_not_bring_the_unload_sweep_forward() {
-        use horizon_world::registry::BlockStateId;
         struct Unused;
         impl ChunkGenerator for Unused {
             type Worker = ();
@@ -6898,7 +7131,7 @@ mod tests {
 
     #[test]
     fn unload_plan_keeps_dirty_chunks_live_until_the_snapshot() {
-        let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+        let mut world = World::new(BlockStateId(0), 0);
         world.chunks.insert((10, 0), Arc::new(Chunk::empty(10, 0)));
         world.chunks.insert((11, 0), Arc::new(Chunk::empty(11, 0)));
         world.chunks.insert((0, 0), Arc::new(Chunk::empty(0, 0)));
@@ -7229,14 +7462,6 @@ mod tests {
             visibility: tag,
             ..SectionMesh::default()
         }
-    }
-
-    #[test]
-    fn pending_uploads_heap_entry_is_16_bytes() {
-        assert_eq!(
-            std::mem::size_of::<std::cmp::Reverse<(u32, (i32, i32, i32))>>(),
-            16
-        );
     }
 
     #[test]
@@ -7716,6 +7941,121 @@ mod tests {
         assert_eq!(scratch.capacity(), cap);
     }
 
+    /// A section of nothing but the server's air that a mod draws a ghost block in goes to a
+    /// worker; only the others are resolved as empty.
+    #[test]
+    fn an_all_air_section_with_a_ghost_block_is_meshed() {
+        let mut world = World::new(BlockStateId(0), 0);
+        for z in -1..=1 {
+            for x in -1..=1 {
+                world.chunks.insert((x, z), Arc::new(Chunk::empty(x, z)));
+            }
+        }
+        assert!(world.set_ghost([8, 72, 8], horizon_world::registry::BlockStateId(1), |_| 0));
+        let ghosts = (72 - world.bottom_y()) >> 4;
+        let mask = SectionMask::below(24);
+        world.dirty_sections.insert_column_mask((0, 0), mask);
+        let (mut jobs, mut uploads) = (Vec::new(), Vec::new());
+        submit_mesh_candidates(
+            &mut world,
+            &mut vec![(0, 0, 0, mask)],
+            64,
+            7,
+            0,
+            &air_mesh_settings(),
+            &mut Default::default(),
+            &mut Default::default(),
+            &mut Default::default(),
+            |_| {},
+            true,
+            &mut Default::default(),
+            &mut uploads,
+            &mut 0,
+            &mut 0,
+            &mut None,
+            &mut jobs,
+        );
+        let meshed: Vec<_> = jobs
+            .iter()
+            .map(|job| match job.job {
+                Job::Mesh(x, sy, z, ..) => (x, sy, z),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(meshed, [(0, ghosts, 0)]);
+        assert_eq!(uploads.len(), 23);
+    }
+
+    #[test]
+    fn split_mesh_batches_reuse_a_drawn_region_until_its_inputs_change() {
+        let mut world = World::new(BlockStateId(0), 0);
+        for z in -1..=1 {
+            for x in -1..=1 {
+                world.chunks.insert((x, z), Arc::new(Chunk::empty(x, z)));
+            }
+        }
+        assert!(world.set_ghost([8, 72, 8], BlockStateId(1), |_| 0));
+        world
+            .dirty_sections
+            .insert_column_mask((0, 0), SectionMask::below(24));
+        let mut split_region = None;
+        let mut submit = |world: &mut World| {
+            let sections = world.dirty_sections.column(0, 0);
+            let mut jobs = Vec::new();
+            let (submitted, _) = submit_mesh_candidates(
+                world,
+                &mut vec![(0, 0, 0, sections)],
+                1,
+                7,
+                0,
+                &air_mesh_settings(),
+                &mut Default::default(),
+                &mut Default::default(),
+                &mut Default::default(),
+                |_| {},
+                false,
+                &mut Default::default(),
+                &mut Vec::new(),
+                &mut 0,
+                &mut 0,
+                &mut split_region,
+                &mut jobs,
+            );
+            assert_eq!(submitted, 1);
+            let Job::Mesh(.., region, _, _, _) = jobs.pop().unwrap().job else {
+                unreachable!();
+            };
+            region
+        };
+        let first = submit(&mut world);
+        assert_eq!(first.drawn()[1][1].as_ref().unwrap().block(8, 72, 8).0, 1);
+        assert!(std::ptr::eq(first.drawn(), submit(&mut world).drawn()));
+
+        assert!(world.set_ghost([8, 72, 8], BlockStateId(2), |_| 0));
+        let ghost_changed = submit(&mut world);
+        assert_eq!(
+            ghost_changed.drawn()[1][1]
+                .as_ref()
+                .unwrap()
+                .block(8, 72, 8)
+                .0,
+            2
+        );
+        assert!(Arc::ptr_eq(&ghost_changed, &submit(&mut world)));
+
+        let neighbour = Arc::make_mut(world.chunks.get_mut(&(-1, 0)).unwrap());
+        neighbour.set(8, 72, 8, 3);
+        let chunk_changed = submit(&mut world);
+        assert_eq!(
+            chunk_changed.drawn()[1][0]
+                .as_ref()
+                .unwrap()
+                .block(8, 72, 8)
+                .0,
+            3
+        );
+    }
+
     #[test]
     fn order_column_sections_prioritizes_surface_section_first() {
         let mut chunk = Chunk::empty(0, 0);
@@ -7735,7 +8075,7 @@ mod tests {
 
     #[test]
     fn dropping_unsaved_far_protos_clears_decorated_markers() {
-        let world = World::new(horizon_world::registry::BlockStateId(0), 0);
+        let world = World::new(BlockStateId(0), 0);
         let mut written = FxHashSet::from_iter([(11, 0)]);
         let mut protos: FxHashMap<(i32, i32), Option<Proto>> = FxHashMap::from_iter([
             ((10, 0), Some(Box::new(()) as Proto)),
@@ -7766,9 +8106,50 @@ mod tests {
         assert!(decorated.contains(&(12, 0)));
     }
 
+    #[derive(Default)]
+    struct MeshPass {
+        meshed: FxHashSet<(i32, i32)>,
+        meshing: FxHashMap<(i32, i32, i32), u64>,
+        compile_started: SectionMap<u64>,
+        uploads: Vec<((i32, i32, i32), SectionMesh)>,
+        sequence: u64,
+        order: u64,
+        jobs: Vec<Queued>,
+        cancelled: Vec<u64>,
+    }
+
+    impl MeshPass {
+        fn submit(&mut self, world: &mut World, room: usize, skip_all_air: bool) -> (usize, usize) {
+            let mut candidates: Vec<_> = world
+                .dirty_sections
+                .columns()
+                .map(|((x, z), mask)| (i64::from(x * x + z * z), x, z, mask))
+                .collect();
+            submit_mesh_candidates(
+                world,
+                &mut candidates,
+                room,
+                usize::MAX, // Isolate the section budget from shared mesh timings.
+                0,
+                &air_mesh_settings(),
+                &mut self.meshed,
+                &mut Default::default(),
+                &mut self.meshing,
+                |seq| self.cancelled.push(seq),
+                skip_all_air,
+                &mut self.compile_started,
+                &mut self.uploads,
+                &mut self.sequence,
+                &mut self.order,
+                &mut None,
+                &mut self.jobs,
+            )
+        }
+    }
+
     #[test]
     fn submit_mesh_candidates_respects_section_budget_and_keeps_unsubmitted_dirty() {
-        let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+        let mut world = World::new(BlockStateId(0), 0);
         for z in -1..=1 {
             for x in -1..=2 {
                 let mut chunk = Chunk::empty(x, z);
@@ -7786,32 +8167,7 @@ mod tests {
             .dirty_sections
             .insert_column_mask((1, 0), SectionMask::below(4));
 
-        let settings = MeshSettings {
-            nether: false,
-            shader_pack_lighting: false,
-            separate_ao: false,
-            shader_pack: false,
-            looks: false,
-            zoom: BiomeZoom::new(0),
-            blend_radius: 0,
-            smooth_lighting: true,
-            cutout_leaves: true,
-            better_grass_mode: Default::default(),
-            opaque_ice: false,
-            translucent_layers: Arc::from([]),
-            block_layers: Arc::default(),
-            leaf_culling: LeafCullingMode::Off,
-            defer: false,
-            distant: false,
-            merge_distant: false,
-        };
-        let mut meshed = FxHashSet::default();
-        let mut meshing = FxHashMap::default();
-        let mut compile_started: FxHashMap<(i32, i32, i32), u64> = FxHashMap::default();
-        let mut resolved_uploads = Vec::new();
-        let mut sequence = 0u64;
-        let mut order = 0u64;
-        let mut jobs = Vec::new();
+        let mut pass = MeshPass::default();
 
         // A pass's jobs in the order the queue runs them once they are in it.
         let drain_sections = |jobs: &mut Vec<Queued>| -> Vec<(i32, i32, i32)> {
@@ -7826,36 +8182,15 @@ mod tests {
         };
 
         // Pass 1: room (3) < column (0, 0)'s 24 dirty sections.
-        let mut candidates: Vec<_> = world
-            .dirty_sections
-            .columns()
-            .map(|((x, z), mask)| (i64::from(x * x + z * z), x, z, mask))
-            .collect();
-        let (submitted, resolved) = submit_mesh_candidates(
-            &mut world,
-            &mut candidates,
-            3,
-            7,
-            0,
-            &settings,
-            &mut meshed,
-            &mut Default::default(),
-            &mut meshing,
-            false,
-            &mut compile_started,
-            &mut resolved_uploads,
-            &mut sequence,
-            &mut order,
-            &mut jobs,
-        );
+        let (submitted, resolved) = pass.submit(&mut world, 3, false);
         assert_eq!(submitted, 3);
         assert_eq!(
             resolved, 0,
             "skipping off: even all-air sections queue jobs"
         );
-        let first_batch = drain_sections(&mut jobs);
+        let first_batch = drain_sections(&mut pass.jobs);
         assert_eq!(first_batch, vec![(0, 7, 0), (0, 6, 0), (0, 8, 0)]);
-        assert!(!meshed.contains(&(0, 0)));
+        assert!(!pass.meshed.contains(&(0, 0)));
         assert_eq!(world.dirty_sections.len(), 21 + 4);
         for sy in [6, 7, 8] {
             assert!(!world.dirty_sections.contains(&(0, sy, 0)));
@@ -7868,33 +8203,12 @@ mod tests {
         }
 
         // Pass 2: room (22) finishes column (0, 0)'s remaining 21 sections plus 1 from (1, 0).
-        let mut candidates: Vec<_> = world
-            .dirty_sections
-            .columns()
-            .map(|((x, z), mask)| (i64::from(x * x + z * z), x, z, mask))
-            .collect();
-        let (submitted, resolved) = submit_mesh_candidates(
-            &mut world,
-            &mut candidates,
-            22,
-            7,
-            0,
-            &settings,
-            &mut meshed,
-            &mut Default::default(),
-            &mut meshing,
-            false,
-            &mut compile_started,
-            &mut resolved_uploads,
-            &mut sequence,
-            &mut order,
-            &mut jobs,
-        );
+        let (submitted, resolved) = pass.submit(&mut world, 22, false);
         assert_eq!(submitted, 22);
         assert_eq!(resolved, 0);
-        let second_batch = drain_sections(&mut jobs);
-        assert!(meshed.contains(&(0, 0)));
-        assert!(!meshed.contains(&(1, 0)));
+        let second_batch = drain_sections(&mut pass.jobs);
+        assert!(pass.meshed.contains(&(0, 0)));
+        assert!(!pass.meshed.contains(&(1, 0)));
         assert_eq!(world.dirty_sections.len(), 3);
         assert!(!world.dirty_sections.contains(&(1, 0, 0)));
         for sy in 1..4 {
@@ -7902,34 +8216,13 @@ mod tests {
         }
 
         // Pass 3: room (10) drains the remaining 3 sections of (1, 0).
-        let mut candidates: Vec<_> = world
-            .dirty_sections
-            .columns()
-            .map(|((x, z), mask)| (i64::from(x * x + z * z), x, z, mask))
-            .collect();
-        let (submitted, resolved) = submit_mesh_candidates(
-            &mut world,
-            &mut candidates,
-            10,
-            7,
-            0,
-            &settings,
-            &mut meshed,
-            &mut Default::default(),
-            &mut meshing,
-            false,
-            &mut compile_started,
-            &mut resolved_uploads,
-            &mut sequence,
-            &mut order,
-            &mut jobs,
-        );
+        let (submitted, resolved) = pass.submit(&mut world, 10, false);
         assert_eq!(submitted, 3);
         assert_eq!(resolved, 0);
-        assert!(resolved_uploads.is_empty());
-        assert!(compile_started.is_empty());
-        let third_batch = drain_sections(&mut jobs);
-        assert!(meshed.contains(&(1, 0)));
+        assert!(pass.uploads.is_empty());
+        assert!(pass.compile_started.is_empty());
+        let third_batch = drain_sections(&mut pass.jobs);
+        assert!(pass.meshed.contains(&(1, 0)));
         assert!(world.dirty_sections.is_empty());
 
         let all: FxHashSet<_> = first_batch
@@ -7938,14 +8231,14 @@ mod tests {
             .chain(third_batch)
             .collect();
         assert_eq!(all.len(), 28);
-        assert_eq!(meshing.len(), 28);
+        assert_eq!(pass.meshing.len(), 28);
     }
 
     /// A world whose centre column `(0, 0)` and eight neighbours are empty,
     /// for `submit_mesh_candidates` tests: the centre chunk is replaced by
     /// the test when it needs blocks.
     fn air_mesh_world() -> World {
-        let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+        let mut world = World::new(BlockStateId(0), 0);
         for z in -1..=1 {
             for x in -1..=1 {
                 world.chunks.insert((x, z), Arc::new(Chunk::empty(x, z)));
@@ -7961,6 +8254,7 @@ mod tests {
             separate_ao: false,
             shader_pack: false,
             looks: false,
+            ray_looks: false,
             zoom: BiomeZoom::new(0),
             blend_radius: 0,
             smooth_lighting: true,
@@ -7973,7 +8267,99 @@ mod tests {
             defer: false,
             distant: false,
             merge_distant: false,
+            flat_light: false,
         }
+    }
+
+    #[test]
+    fn superseded_queued_meshes_are_skipped_before_compilation() {
+        struct MeshOnly;
+        impl ChunkGenerator for MeshOnly {
+            type Worker = ();
+            fn worker(&self) {}
+            fn proto(&self, _: &mut (), _: i32, _: i32) -> Proto {
+                unreachable!()
+            }
+            fn finish(&self, _: Proto) -> Chunk {
+                unreachable!()
+            }
+        }
+        let (_scratch, context) = worker_fixture();
+        let generator = Arc::new(MeshOnly);
+        let mut streaming = Streaming::new(generator.clone(), context.clone(), 1);
+        // Drive this source by hand. The registered workers have a separate, empty queue.
+        streaming.shared = Arc::new(Shared::new(context.clone()));
+        let source = Jobs {
+            shared: streaming.shared.clone(),
+            generator,
+            light: context.light.clone(),
+            locals: PerWorker::new(1),
+            workers: Arc::new(GeneratorWorkers::new(1)),
+        };
+        let mut world = air_mesh_world();
+        Arc::make_mut(world.chunks.get_mut(&(0, 0)).unwrap()).set(8, 62, 8, 1);
+        let mut pass = MeshPass::default();
+        let submit = |pass: &mut MeshPass, world: &mut World, sections: &[i32]| {
+            for &sy in sections {
+                world.dirty_sections.insert((0, sy, 0));
+            }
+            assert_eq!(pass.submit(world, 4, false), (sections.len(), 0));
+            let mut queue = source.shared.queue.lock().unwrap();
+            queue.cancelled_meshes.extend(pass.cancelled.drain(..));
+            queue.pending.extend(pass.jobs.drain(..));
+        };
+
+        submit(&mut pass, &mut world, &[7]);
+        assert!(source.run(0)); // The first result is still in the mailbox.
+        submit(&mut pass, &mut world, &[7]);
+        submit(&mut pass, &mut world, &[7, 8]); // Supersede the queued job for section 7.
+        while source.run(0) {}
+        let mut finished = VecDeque::new();
+        source.shared.done.take_into(&mut finished);
+        assert!(matches!(
+            finished.make_contiguous(),
+            [
+                Done::Meshed(0, 7, 0, _, 1),
+                Done::Meshed(0, 7, 0, _, 3),
+                Done::Meshed(0, 8, 0, _, 4)
+            ]
+        ));
+
+        streaming.meshing = pass.meshing;
+        let plan = streaming.resume_plan_update(
+            &mut world,
+            PlanResume {
+                sweep: false,
+                uploads: Vec::new(),
+                stale: Vec::new(),
+                stale_sequences: SmallVec::new(),
+                deferred: Vec::new().into_iter(),
+                received: finished,
+            },
+        );
+        let PlanStep::Ready(update) = plan else {
+            panic!("meshes do not ask for a save");
+        };
+        assert_eq!(
+            update
+                .uploads
+                .iter()
+                .map(|(key, _)| *key)
+                .collect::<Vec<_>>(),
+            [(0, 7, 0), (0, 8, 0)]
+        );
+        assert_eq!(streaming.compile_started.get(&(0, 7, 0)), Some(&3));
+        assert_eq!(streaming.compile_started.get(&(0, 8, 0)), Some(&4));
+        assert!(streaming.meshing.is_empty());
+        assert!(
+            source
+                .shared
+                .queue
+                .lock()
+                .unwrap()
+                .cancelled_meshes
+                .is_empty()
+        );
     }
 
     /// The mesh a worker sends for uniform air when no mod section geometry
@@ -7996,50 +8382,27 @@ mod tests {
         world
             .dirty_sections
             .insert_column_mask((0, 0), SectionMask::below(4));
-        let settings = air_mesh_settings();
-        let mut meshed = FxHashSet::default();
-        let mut meshing = FxHashMap::default();
-        let mut compile_started: FxHashMap<(i32, i32, i32), u64> = FxHashMap::default();
-        let mut uploads = Vec::new();
-        let mut sequence = 0u64;
-        let mut order = 0u64;
-        let mut jobs = Vec::new();
-        let mut candidates: Vec<_> = world
-            .dirty_sections
-            .columns()
-            .map(|((x, z), mask)| (0, x, z, mask))
-            .collect();
-
-        let (submitted, resolved) = submit_mesh_candidates(
-            &mut world,
-            &mut candidates,
-            10,
-            7,
-            0,
-            &settings,
-            &mut meshed,
-            &mut Default::default(),
-            &mut meshing,
-            true,
-            &mut compile_started,
-            &mut uploads,
-            &mut sequence,
-            &mut order,
-            &mut jobs,
-        );
+        let mut pass = MeshPass::default();
+        let (submitted, resolved) = pass.submit(&mut world, 10, true);
 
         assert_eq!((submitted, resolved), (0, 4));
-        assert!(jobs.is_empty(), "no mesh job for an all-air section");
-        let keys: Vec<_> = uploads.iter().map(|(key, _)| *key).collect();
+        assert!(pass.jobs.is_empty(), "no mesh job for an all-air section");
+        let keys: Vec<_> = pass.uploads.iter().map(|(key, _)| *key).collect();
         assert_eq!(keys, vec![(0, 0, 0), (0, 1, 0), (0, 2, 0), (0, 3, 0)]);
-        for (_, mesh) in &uploads {
+        for (_, mesh) in &pass.uploads {
             assert_empty_section_mesh(mesh);
         }
-        assert!(meshing.is_empty(), "resolved sections are not in flight");
+        assert!(
+            pass.meshing.is_empty(),
+            "resolved sections are not in flight"
+        );
         for sy in 0..4i32 {
-            assert_eq!(compile_started[&(0, sy, 0)], sy as u64 + 1);
+            assert_eq!(
+                pass.compile_started.get(&(0, sy, 0)),
+                Some(&(sy as u64 + 1))
+            );
         }
-        assert!(meshed.contains(&(0, 0)), "the column counts as meshed");
+        assert!(pass.meshed.contains(&(0, 0)), "the column counts as meshed");
         assert!(world.dirty_sections.is_empty());
     }
 
@@ -8052,44 +8415,15 @@ mod tests {
         world
             .dirty_sections
             .insert_column_mask((0, 0), SectionMask::below(2));
-        let settings = air_mesh_settings();
-        let mut meshed = FxHashSet::default();
-        let mut meshing = FxHashMap::default();
-        let mut compile_started: FxHashMap<(i32, i32, i32), u64> = FxHashMap::default();
-        let mut uploads = Vec::new();
-        let mut sequence = 0u64;
-        let mut order = 0u64;
-        let mut jobs = Vec::new();
-        let mut candidates: Vec<_> = world
-            .dirty_sections
-            .columns()
-            .map(|((x, z), mask)| (0, x, z, mask))
-            .collect();
-
-        let (submitted, resolved) = submit_mesh_candidates(
-            &mut world,
-            &mut candidates,
-            10,
-            7,
-            0,
-            &settings,
-            &mut meshed,
-            &mut Default::default(),
-            &mut meshing,
-            false,
-            &mut compile_started,
-            &mut uploads,
-            &mut sequence,
-            &mut order,
-            &mut jobs,
-        );
+        let mut pass = MeshPass::default();
+        let (submitted, resolved) = pass.submit(&mut world, 10, false);
 
         assert_eq!((submitted, resolved), (2, 0));
-        assert_eq!(jobs.len(), 2);
-        assert!(uploads.is_empty());
-        assert_eq!(meshing.len(), 2);
-        assert!(compile_started.is_empty());
-        assert!(meshed.contains(&(0, 0)));
+        assert_eq!(pass.jobs.len(), 2);
+        assert!(pass.uploads.is_empty());
+        assert_eq!(pass.meshing.len(), 2);
+        assert!(pass.compile_started.is_empty());
+        assert!(pass.meshed.contains(&(0, 0)));
         assert!(world.dirty_sections.is_empty());
     }
 
@@ -8107,53 +8441,29 @@ mod tests {
         center.set(0, 62, 0, 0);
         world.chunks.insert((0, 0), Arc::new(center));
         world.dirty_sections.insert((0, 7, 0));
-        let settings = air_mesh_settings();
-        let mut meshed = FxHashSet::default();
         // A mesh of the section was accepted earlier (compile start 40) and
         // a remesh dispatched at 41 is still in flight.
-        let mut meshing: FxHashMap<(i32, i32, i32), u64> = FxHashMap::from_iter([((0, 7, 0), 41)]);
-        let mut compile_started: FxHashMap<(i32, i32, i32), u64> =
-            FxHashMap::from_iter([((0, 7, 0), 40)]);
-        let mut uploads = Vec::new();
-        let mut sequence = 41u64;
-        let mut order = 0u64;
-        let mut jobs = Vec::new();
-        let mut candidates: Vec<_> = world
-            .dirty_sections
-            .columns()
-            .map(|((x, z), mask)| (0, x, z, mask))
-            .collect();
-
-        let (submitted, resolved) = submit_mesh_candidates(
-            &mut world,
-            &mut candidates,
-            10,
-            7,
-            0,
-            &settings,
-            &mut meshed,
-            &mut Default::default(),
-            &mut meshing,
-            true,
-            &mut compile_started,
-            &mut uploads,
-            &mut sequence,
-            &mut order,
-            &mut jobs,
-        );
+        let mut pass = MeshPass {
+            meshing: FxHashMap::from_iter([((0, 7, 0), 41)]),
+            compile_started: SectionMap::from_iter([((0, 7, 0), 40)]),
+            sequence: 41,
+            ..Default::default()
+        };
+        let (submitted, resolved) = pass.submit(&mut world, 10, true);
 
         assert_eq!((submitted, resolved), (0, 1));
-        assert!(jobs.is_empty());
-        assert_eq!(uploads.len(), 1);
-        let (key, mesh) = &uploads[0];
+        assert!(pass.jobs.is_empty());
+        assert_eq!(pass.uploads.len(), 1);
+        let (key, mesh) = &pass.uploads[0];
         assert_eq!(*key, (0, 7, 0));
         assert_empty_section_mesh(mesh);
         assert!(
-            !meshing.contains_key(&(0, 7, 0)),
+            !pass.meshing.contains_key(&(0, 7, 0)),
             "the pre-break job's result must be stale on arrival"
         );
-        assert_eq!(compile_started[&(0, 7, 0)], 42);
-        assert!(meshed.contains(&(0, 0)));
+        assert_eq!(pass.compile_started.get(&(0, 7, 0)), Some(&42));
+        assert_eq!(pass.cancelled, [41]);
+        assert!(pass.meshed.contains(&(0, 0)));
         assert!(world.dirty_sections.is_empty());
     }
 
@@ -8172,57 +8482,28 @@ mod tests {
             mask.insert(sy);
         }
         world.dirty_sections.insert_column_mask((0, 0), mask);
-        let settings = air_mesh_settings();
-        let mut meshed = FxHashSet::default();
-        let mut meshing = FxHashMap::default();
-        let mut compile_started: FxHashMap<(i32, i32, i32), u64> = FxHashMap::default();
-        let mut uploads = Vec::new();
-        let mut sequence = 0u64;
-        let mut order = 0u64;
-        let mut jobs = Vec::new();
-        let mut candidates: Vec<_> = world
-            .dirty_sections
-            .columns()
-            .map(|((x, z), mask)| (0, x, z, mask))
-            .collect();
-
-        let (submitted, resolved) = submit_mesh_candidates(
-            &mut world,
-            &mut candidates,
-            10,
-            7,
-            0,
-            &settings,
-            &mut meshed,
-            &mut Default::default(),
-            &mut meshing,
-            true,
-            &mut compile_started,
-            &mut uploads,
-            &mut sequence,
-            &mut order,
-            &mut jobs,
-        );
+        let mut pass = MeshPass::default();
+        let (submitted, resolved) = pass.submit(&mut world, 10, true);
 
         assert_eq!((submitted, resolved), (2, 1));
         let mut job_sections = Vec::new();
-        for job in &jobs {
+        for job in &pass.jobs {
             if let Job::Mesh(x, sy, z, ..) = &job.job {
                 job_sections.push((*x, *sy, *z));
             }
         }
         job_sections.sort();
         assert_eq!(job_sections, vec![(0, 7, 0), (0, 8, 0)]);
-        let mut meshing_keys: Vec<_> = meshing.keys().copied().collect();
+        let mut meshing_keys: Vec<_> = pass.meshing.keys().copied().collect();
         meshing_keys.sort();
         assert_eq!(meshing_keys, vec![(0, 7, 0), (0, 8, 0)]);
-        assert_eq!(uploads.len(), 1);
-        let (key, mesh) = &uploads[0];
+        assert_eq!(pass.uploads.len(), 1);
+        let (key, mesh) = &pass.uploads[0];
         assert_eq!(*key, (0, 9, 0));
         assert_empty_section_mesh(mesh);
-        assert!(compile_started.contains_key(&(0, 9, 0)));
-        assert!(!compile_started.contains_key(&(0, 7, 0)));
-        assert!(meshed.contains(&(0, 0)));
+        assert!(pass.compile_started.contains_key(&(0, 9, 0)));
+        assert!(!pass.compile_started.contains_key(&(0, 7, 0)));
+        assert!(pass.meshed.contains(&(0, 0)));
         assert!(world.dirty_sections.is_empty());
     }
 
@@ -8268,12 +8549,12 @@ mod tests {
         ] {
             let gone: FxHashSet<(i32, i32)> = gone.into_iter().collect();
             let mut meshing: FxHashMap<_, u64> = pending.iter().map(|&k| (k, 1)).collect();
-            let mut started = meshing.clone();
+            let mut started: SectionMap<u64> = pending.iter().map(|&k| (k, 1)).collect();
             let mut waiting = FxHashMap::<_, SectionMask>::default();
             for &(x, sy, z) in &pending {
                 waiting.entry((x, z)).or_default().insert(sy as usize);
             }
-            forget_pending_sections(&mut meshing, &mut started, &mut waiting, &gone, 3);
+            forget_pending_sections(&mut meshing, &mut started, &mut waiting, &gone, 3, |_| {});
             let mut left: Vec<_> = waiting
                 .into_iter()
                 .flat_map(|((x, z), mask)| mask.iter().map(move |sy| (x, sy as i32, z)))
@@ -8288,7 +8569,7 @@ mod tests {
             let mut left: Vec<_> = meshing.into_keys().collect();
             left.sort();
             assert_eq!(left, expected);
-            let mut left: Vec<_> = started.into_keys().collect();
+            let mut left: Vec<_> = started.keys().collect();
             left.sort();
             assert_eq!(left, expected);
         }
@@ -8420,6 +8701,35 @@ mod tests {
     }
 
     #[test]
+    fn extra_meshes_yield_to_generation_for_one_update() {
+        let mut world = air_mesh_world();
+        world
+            .dirty_sections
+            .insert_column_mask((0, 0), SectionMask::below(2));
+        let mut pass = MeshPass::default();
+        pass.submit(&mut world, 2, false);
+        // One ordinary mesh, one extra, and generation at the edge of the view.
+        let restore = lower_extra_mesh_priority(&mut pass.jobs, 1);
+        let mut queue = BinaryHeap::from(pass.jobs);
+        let edge = Job::Generate(24, 0, None);
+        queue.push(Queued {
+            priority: queued_priority(24 * 24, 0, &edge),
+            at: Some((24, 0)),
+            bias: 0,
+            order: 3,
+            job: edge,
+        });
+        assert_eq!(queue.pop().and_then(|job| job.at), Some((0, 0)));
+        assert_eq!(queue.peek().and_then(|job| job.at), Some((24, 0)));
+
+        // On the next update the camera has not moved and the edge is still busy.
+        if restore {
+            rank_again(&mut queue, |x, z| i64::from(x * x + z * z));
+        }
+        assert_eq!(queue.pop().and_then(|job| job.at), Some((0, 0)));
+    }
+
+    #[test]
     fn queued_jobs_follow_the_centre() {
         let forced = HashSet::new();
         let ranges = |center| Ranges {
@@ -8495,14 +8805,15 @@ mod tests {
             order,
             job: Job::Save(Vec::new()),
         };
-        let queued = || {
-            BinaryHeap::from(vec![
+        let queued = || JobQueue {
+            pending: BinaryHeap::from([
                 generate(0, 0, 0, 1),
                 generate(0, 0, 4, 2),
                 generate(1, 0, 8, 3),
                 generate(9, 9, 12, 4),
                 save(5),
-            ])
+            ]),
+            ..Default::default()
         };
         let pops = |mut queue: BinaryHeap<Queued>| {
             std::iter::from_fn(move || queue.pop())
@@ -8516,16 +8827,16 @@ mod tests {
             release_columns(&mut queue, &[(20, 20)].into_iter().collect()),
             0
         );
-        assert_eq!(queue.len(), 5);
+        assert_eq!(queue.pending.len(), 5);
         // Both of (0, 0)'s jobs go, its neighbour's and the save stay.
         let gone: FxHashSet<(i32, i32)> = [(0, 0)].into_iter().collect();
         assert_eq!(release_columns(&mut queue, &gone), 2);
-        assert_eq!(pops(queue), [None, Some((1, 0)), Some((9, 9))]);
+        assert_eq!(pops(queue.pending), [None, Some((1, 0)), Some((9, 9))]);
         // Every column leaving at once: only the jobs without one are left.
         let mut queue = queued();
         let all: FxHashSet<(i32, i32)> = [(0, 0), (1, 0), (9, 9)].into_iter().collect();
         assert_eq!(release_columns(&mut queue, &all), 4);
-        assert_eq!(pops(queue), [None]);
+        assert_eq!(pops(queue.pending), [None]);
     }
 
     /// What the scheduler counts as ready to light: every neighbour a
@@ -8533,7 +8844,7 @@ mod tests {
     /// walk `light_region` makes without its snapshot.
     #[test]
     fn light_readiness_follows_the_region_a_light_job_reads() {
-        let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+        let mut world = World::new(BlockStateId(0), 0);
         let chunk = Arc::new(Chunk::empty(0, 0));
         let nine = (-1..=1).flat_map(|dz| (-1..=1).map(move |dx| (dx, dz)));
         for key in nine {
@@ -8771,6 +9082,58 @@ mod tests {
         }
     }
 
+    /// A decoration that holds back another must have its whole region
+    /// scheduled for generation even at the outer corners of the view.
+    #[test]
+    fn generation_covers_every_pending_decoration_region() {
+        let band = Band {
+            x0: -9,
+            x1: 9,
+            z0: 42,
+            z1: 44,
+            circle: Some(((0, 40), 6)),
+        };
+        for radius in [-1, 2, 8, 16, 32] {
+            let mut f = GenerationFixture::new(radius, true);
+            f.extra.push(((-43, 0), 3));
+            f.forced.insert((43, 0));
+            let input = || {
+                let mut input = f.input();
+                input.ranges.band = Some(&band);
+                input
+            };
+            let generated: FxHashSet<_> = GenerationScan::default()
+                .candidates(input(), usize::MAX)
+                .unwrap()
+                .into_iter()
+                .map(|(_, x, z)| (x, z))
+                .collect();
+            let wait = DecorationWait {
+                ranges: &input().ranges,
+                world: &f.world,
+                decorated: &FxHashSet::default(),
+                protos: &f.protos,
+                generating: &f.generating,
+                failed: &f.failed,
+                saves_beside_final: true,
+            };
+            for z in -36..=48 {
+                for x in -50..=50 {
+                    if wait.waits_for(x, z) {
+                        for dz in -1..=1 {
+                            for dx in -1..=1 {
+                                assert!(
+                                    generated.contains(&(x + dx, z + dz)),
+                                    "incomplete decoration at ({x}, {z}), radius {radius}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Original scheduling scan, without snapshot bookkeeping, for differential
     // correctness and timing. Keep this independent of the production gate.
     fn baseline_candidates(input: GenerationInputs<'_>, capacity: usize) -> Vec<(i64, i32, i32)> {
@@ -8872,7 +9235,7 @@ mod tests {
             assert!(f.assert_same(&mut gate, 6));
             f.fill();
             f.assert_same(&mut gate, 6);
-            f.world = World::new(horizon_world::registry::BlockStateId(0), 1);
+            f.world = World::new(BlockStateId(0), 1);
             assert!(f.assert_same(&mut gate, 6));
         }
     }
@@ -9039,7 +9402,7 @@ mod tests {
     /// no sweep, so waiting again for the same chunk would never end.
     #[test]
     fn a_failed_generation_blocks_the_forced_load_of_its_neighbours() {
-        let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+        let mut world = World::new(BlockStateId(0), 0);
         let blocked = |keys: &[(i32, i32)], world: &World, decorates: bool, x: i32, z: i32| {
             let failed: FxHashSet<(i32, i32)> = keys.iter().copied().collect();
             blocked_by_a_failed_generation(&failed, world, decorates, x, z)
@@ -9069,7 +9432,7 @@ mod tests {
     /// of them are there beside a failure.
     #[test]
     fn an_area_fails_only_when_a_missing_column_is_blocked() {
-        let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+        let mut world = World::new(BlockStateId(0), 0);
         let blocked = |keys: &[(i32, i32)], world: &World, decorates: bool| {
             let failed: FxHashSet<(i32, i32)> = keys.iter().copied().collect();
             area_blocked_by_a_failed_generation(&failed, world, decorates, (10, -5), 2)
@@ -9097,8 +9460,7 @@ mod tests {
     /// work settles, and has failed from then on. Without a failure it loads.
     #[test]
     fn a_failed_load_is_told_from_one_still_in_flight() {
-        use horizon_world::registry::BlockStateId;
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
 
         struct FailsAt(Option<(i32, i32)>);
         impl ChunkGenerator for FailsAt {
@@ -9120,16 +9482,7 @@ mod tests {
         }
 
         horizon_threads::jobs::configure(3);
-        let (_scratch, assets, render, tables, biomes) = crate::mesher::source_tests::fixture();
-        let context = Arc::new(WorkerContext {
-            assets: Arc::new(assets),
-            render: Arc::new(render),
-            tables: Arc::new(tables),
-            biomes: Arc::new(biomes),
-            light: Arc::new(crate::light::tests::tables()),
-            hidden_states: Arc::from([]),
-            part_tables: Default::default(),
-        });
+        let (_scratch, context) = worker_fixture();
         let loaded =
             |world: &World| (-2..=2).all(|z| (-2..=2).all(|x| world.chunks.contains_key(&(x, z))));
         for failing in [None, Some((3, 0))] {
@@ -9254,7 +9607,7 @@ mod tests {
     #[test]
     #[ignore = "reproducible actual generation scheduler benchmark; run with --ignored --nocapture"]
     fn generation_scan_benchmark() {
-        use std::{hint::black_box, time::Instant};
+        use std::hint::black_box;
         let mut f = GenerationFixture::new(32, true);
         f.fill_steady();
         let mut gate = GenerationScan::default();
@@ -9708,7 +10061,7 @@ mod tests {
     fn light_spilling_into_a_saved_neighbour_marks_it_unsaved() {
         use crate::light::tests::{AIR, TORCH, tables, world};
         let tables = tables();
-        let mut w = World::new(horizon_world::registry::BlockStateId(0), 0);
+        let mut w = World::new(BlockStateId(0), 0);
         for (key, chunk) in world(|c| {
             c.set(14, 0, 8, TORCH);
         }) {
@@ -9751,7 +10104,7 @@ mod tests {
     #[test]
     fn a_resent_column_is_relit_only_for_a_horizon_servers_bulk_edit() {
         for relight in [false, true] {
-            let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+            let mut world = World::new(BlockStateId(0), 0);
             let old = resident_column(&mut world, 0x50);
             let mut new = old.clone();
             new.set(1, 10, 1, 2);
@@ -9972,10 +10325,12 @@ mod cover_tests {
 #[cfg(test)]
 mod reload_tests {
     use super::*;
+    use horizon_world::registry::BlockStateId;
+    use std::{sync::atomic::Ordering, time::Duration};
 
     #[test]
     fn reload_marks_every_section_of_loaded_lit_columns() {
-        let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+        let mut world = World::new(BlockStateId(0), 0);
         world.chunks.insert((2, -3), Arc::new(Chunk::empty(2, -3)));
         world.chunks.insert((4, 5), Arc::new(Chunk::empty(4, 5)));
         let lit = FxHashSet::from_iter([(2, -3), (99, 99)]);
@@ -9992,7 +10347,7 @@ mod reload_tests {
 
     #[test]
     fn reload_keeps_existing_work_and_ignores_unloaded_lit_columns() {
-        let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+        let mut world = World::new(BlockStateId(0), 0);
         world.chunks.insert((4, 5), Arc::new(Chunk::empty(4, 5)));
         world.dirty_sections.insert((4, 3, 5));
         let lit = FxHashSet::from_iter([(99, 99)]);
@@ -10045,9 +10400,7 @@ mod reload_tests {
 
     #[test]
     fn disabled_radius_streams_only_ticket_areas_without_origin_work() {
-        use horizon_world::registry::BlockStateId;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::time::{Duration, Instant};
+        use std::sync::atomic::AtomicUsize;
 
         struct PortalLevel {
             portals: Vec<(i32, i32)>,
@@ -10130,16 +10483,7 @@ mod reload_tests {
         assert_eq!(covered_ranges.priority(1, 0), 9);
 
         horizon_threads::jobs::configure(3);
-        let (_scratch, assets, render, tables, biomes) = crate::mesher::source_tests::fixture();
-        let context = Arc::new(WorkerContext {
-            assets: Arc::new(assets),
-            render: Arc::new(render),
-            tables: Arc::new(tables),
-            biomes: Arc::new(biomes),
-            light: Arc::new(crate::light::tests::tables()),
-            hidden_states: Arc::from([]),
-            part_tables: Default::default(),
-        });
+        let (_scratch, context) = worker_fixture();
 
         let make_dim = |portals: Vec<(i32, i32)>| {
             let generator = Arc::new(PortalLevel {
@@ -10214,6 +10558,8 @@ mod reload_tests {
         /// How often (1, 0) was finished from its proto chunk, which waits while `finish_closed`.
         finished: std::sync::atomic::AtomicUsize,
         finish_closed: std::sync::atomic::AtomicBool,
+        /// Whether a look for what somebody saved in (1, 0) fails.
+        unreadable: std::sync::atomic::AtomicBool,
         /// The thread that ticks: it reads nothing from the save.
         tick: std::thread::ThreadId,
     }
@@ -10227,6 +10573,7 @@ mod reload_tests {
                 closed: std::sync::atomic::AtomicBool::new(closed),
                 finished: Default::default(),
                 finish_closed: Default::default(),
+                unreadable: Default::default(),
                 tick: std::thread::current().id(),
             }
         }
@@ -10269,7 +10616,6 @@ mod reload_tests {
             chunk.entities.extend(stored);
         }
         fn load(&self, x: i32, z: i32) -> Option<Chunk> {
-            use std::sync::atomic::Ordering;
             assert_ne!(
                 std::thread::current().id(),
                 self.tick,
@@ -10286,6 +10632,10 @@ mod reload_tests {
             }
             Some(chunk)
         }
+        fn load_again(&self, x: i32, z: i32) -> (Option<Chunk>, bool) {
+            let unread = (x, z) == (1, 0) && self.unreadable.load(Ordering::SeqCst);
+            (self.load(x, z).filter(|_| !unread), unread)
+        }
         /// As high as its X.
         fn lod_surface(&self, _: &mut (), x: i32, _z: i32) -> Option<crate::lod::Surface> {
             Some(crate::lod::Surface {
@@ -10300,16 +10650,7 @@ mod reload_tests {
     /// A streamer of `level` that holds chunk (1, 0) as the level says, and has it asked for.
     fn streamer_of(level: &Arc<SharedLevel>) -> Streaming {
         horizon_threads::jobs::configure(3);
-        let (_scratch, assets, render, tables, biomes) = crate::mesher::source_tests::fixture();
-        let context = Arc::new(WorkerContext {
-            assets: Arc::new(assets),
-            render: Arc::new(render),
-            tables: Arc::new(tables),
-            biomes: Arc::new(biomes),
-            light: Arc::new(crate::light::tests::tables()),
-            hidden_states: Arc::from([]),
-            part_tables: Default::default(),
-        });
+        let (_scratch, context) = worker_fixture();
         let mut streaming = Streaming::new(level.clone(), context, 2);
         streaming.mesh = false;
         streaming.radius = -1;
@@ -10326,6 +10667,18 @@ mod reload_tests {
             }
         })));
         streaming
+    }
+
+    /// A column whose proto chunk is still being made counts as begun, and so do a proto chunk out
+    /// on a job and a decorated column.
+    #[test]
+    fn begun_columns_are_those_generating_the_proto_chunks_and_the_decorated_ones() {
+        let mut streaming = streamer_of(&Arc::new(SharedLevel::new(None, None, false)));
+        streaming.generating.insert((1, 2));
+        streaming.protos.insert((3, 4), None);
+        streaming.decorated.insert((5, 6));
+        let begun: Vec<_> = streaming.columns_begun().collect();
+        assert_eq!(begun, [(1, 2), (3, 4), (5, 6)]);
     }
 
     /// On a 5-chunk X repeat the square out to 3 round the origin is stored at X 0..=4, and X 4 only as raw
@@ -10372,8 +10725,6 @@ mod reload_tests {
         until: impl Fn(&Streaming, &SharedLevel) -> bool,
         then: Tenure,
     ) -> u32 {
-        use horizon_world::registry::BlockStateId;
-        use std::time::{Duration, Instant};
         let level = Arc::new(SharedLevel::new(saved, hold, closed));
         let mut streaming = streamer_of(&level);
         let mut world = World::new(BlockStateId(0), 0);
@@ -10401,7 +10752,6 @@ mod reload_tests {
     /// over since: it is read again.
     #[test]
     fn a_read_from_before_a_hand_over_is_not_used_after_it() {
-        use std::sync::atomic::Ordering;
         let tenure = |since, open| Tenure { since, open };
         for (name, hold, then) in [
             ("somebody else's", None, tenure(3, true)),
@@ -10435,9 +10785,6 @@ mod reload_tests {
     /// entities saved for it alone join the ones it was generated with, as the last holder left them.
     #[test]
     fn a_chunk_generated_across_a_hand_over_is_checked_off_the_tick_and_not_generated_again() {
-        use horizon_world::registry::BlockStateId;
-        use std::sync::atomic::Ordering;
-        use std::time::{Duration, Instant};
         let held = |since| Some(Tenure { since, open: true });
         for (name, saved, reads) in [("nobody saved it", None, 1), ("somebody did", Some(42), 2)] {
             let level = Arc::new(SharedLevel::new(None, held(2), false));
@@ -10486,13 +10833,133 @@ mod reload_tests {
         }
     }
 
+    /// A chunk is a stand-in when the look for what another holder saved in it fails: as it is
+    /// finished from its proto chunk, and as it is checked after changing hands once finished. It
+    /// brings only the entities stored for it, not the ones generation placed.
+    #[test]
+    fn a_generated_chunk_is_a_stand_in_when_the_look_for_a_saved_one_fails() {
+        let held = |since| Some(Tenure { since, open: true });
+        for (name, fails_finishing, expected) in [
+            ("both read", None, false),
+            ("finishing", Some(true), true),
+            ("checked after", Some(false), true),
+        ] {
+            let level = Arc::new(SharedLevel::new(None, held(2), false));
+            level.finish_closed.store(true, Ordering::SeqCst);
+            level
+                .unreadable
+                .store(fails_finishing == Some(true), Ordering::SeqCst);
+            *level.entities.lock().unwrap() = vec![entity("stored")];
+            let mut streaming = streamer_of(&level);
+            let mut world = World::new(BlockStateId(0), 0);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut run = |until: &dyn Fn(&World) -> bool| {
+                while !until(&world) {
+                    assert!(Instant::now() < deadline, "{name}: it never came");
+                    let _ = streaming.update(&mut world);
+                    streaming.wait(Duration::from_millis(5));
+                }
+                world.chunks.get(&(1, 0)).map(|chunk| chunk.stand_in)
+            };
+            run(&|_| level.finished.load(Ordering::SeqCst) == 1);
+            level
+                .unreadable
+                .store(fails_finishing == Some(false), Ordering::SeqCst);
+            // It changes hands while it is finished, so it is looked for once more.
+            *level.hold.lock().unwrap() = held(4);
+            level.finish_closed.store(false, Ordering::SeqCst);
+            let got = run(&|w| w.chunks.contains_key(&(1, 0)));
+            assert_eq!(got, Some(expected), "{name}");
+            let (_, entities) = (world.loaded_entities.iter())
+                .find(|(key, _)| *key == (1, 0))
+                .unwrap();
+            assert_eq!(entities.len(), if expected { 1 } else { 2 }, "{name}");
+        }
+    }
+
+    struct ReleaseGuard {
+        release: Arc<(Mutex<bool>, Condvar)>,
+    }
+    impl ReleaseGuard {
+        fn release(&self) {
+            let (lock, cvar) = &*self.release;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+    }
+    impl Drop for ReleaseGuard {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+
+    fn block_column_job(entered: &(Mutex<bool>, Condvar), release: &(Mutex<bool>, Condvar)) {
+        {
+            let (lock, cvar) = entered;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let (lock, cvar) = release;
+        let mut released = lock.lock().unwrap();
+        while !*released {
+            released = cvar.wait(released).unwrap();
+        }
+    }
+
+    fn isolate_column_job(
+        streaming: &mut Streaming,
+        world: &mut World,
+        entered: &(Mutex<bool>, Condvar),
+        job: &str,
+    ) {
+        let _ = streaming.update(world);
+
+        // Wait until the target job is actively running on a worker thread.
+        {
+            let (lock, cvar) = entered;
+            let mut started = lock.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !*started {
+                let left = deadline.saturating_duration_since(Instant::now());
+                assert!(!left.is_zero(), "{job}(1, 0) did not start in time");
+                let (guard, _) = cvar.wait_timeout(started, left).unwrap();
+                started = guard;
+            }
+        }
+
+        // Cancel unstarted sibling jobs still sitting in the queue (required on 1-worker
+        // pools where `(1, 0)` occupies the sole worker) and drain any sibling jobs already
+        // running on other workers, so `(1, 0)` is the sole in-flight job when released.
+        streaming.extra.clear();
+        {
+            let mut queue = streaming.shared.queue.lock().unwrap();
+            for queued in queue.pending.drain() {
+                if let Job::Generate(x, z, _) = queued.job {
+                    streaming.generating.remove(&(x, z));
+                }
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let _ = streaming.update(world);
+            if streaming.generating.iter().all(|&k| k == (1, 0))
+                && streaming.pending() == 0
+                && !streaming.has_done()
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "neighbor jobs did not drain before releasing {job}(1, 0)"
+            );
+            streaming.wait(Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn receive_generated_ignores_stale_disk_chunk_adopted_while_in_flight() {
         use horizon_core::nbt::Tag;
-        use horizon_world::registry::BlockStateId;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::{Condvar, Mutex};
-        use std::time::{Duration, Instant};
+        use std::sync::atomic::AtomicBool;
 
         struct GatedLoad {
             entered: Arc<(Mutex<bool>, Condvar)>,
@@ -10511,16 +10978,7 @@ mod reload_tests {
             }
             fn load(&self, x: i32, z: i32) -> Option<Chunk> {
                 if (x, z) == (1, 0) {
-                    {
-                        let (lock, cvar) = &*self.entered;
-                        *lock.lock().unwrap() = true;
-                        cvar.notify_all();
-                    }
-                    let (lock, cvar) = &*self.release;
-                    let mut released = lock.lock().unwrap();
-                    while !*released {
-                        released = cvar.wait(released).unwrap();
-                    }
+                    block_column_job(&self.entered, &self.release);
                     let mut stale = Chunk::empty(1, 0);
                     stale.set(0, 64, 0, 99);
                     stale
@@ -10542,16 +11000,7 @@ mod reload_tests {
         }
 
         horizon_threads::jobs::configure(3);
-        let (_scratch, assets, render, tables, biomes) = crate::mesher::source_tests::fixture();
-        let context = Arc::new(WorkerContext {
-            assets: Arc::new(assets),
-            render: Arc::new(render),
-            tables: Arc::new(tables),
-            biomes: Arc::new(biomes),
-            light: Arc::new(crate::light::tests::tables()),
-            hidden_states: Arc::from([]),
-            part_tables: Default::default(),
-        });
+        let (_scratch, context) = worker_fixture();
 
         let entered = Arc::new((Mutex::new(false), Condvar::new()));
         let release = Arc::new((Mutex::new(false), Condvar::new()));
@@ -10563,22 +11012,6 @@ mod reload_tests {
         });
         let owns_one = Arc::new(AtomicBool::new(false));
         let owns_one_cb = owns_one.clone();
-
-        struct ReleaseGuard {
-            release: Arc<(Mutex<bool>, Condvar)>,
-        }
-        impl ReleaseGuard {
-            fn release(&self) {
-                let (lock, cvar) = &*self.release;
-                *lock.lock().unwrap() = true;
-                cvar.notify_all();
-            }
-        }
-        impl Drop for ReleaseGuard {
-            fn drop(&mut self) {
-                self.release();
-            }
-        }
 
         let mut streaming = Streaming::new(generator, context, 2);
         // Declared after `streaming` so unwind always opens `release` before
@@ -10598,48 +11031,7 @@ mod reload_tests {
         })));
 
         let mut world = World::new(BlockStateId(0), 0);
-        let _ = streaming.update(&mut world);
-
-        // Wait until `load(1, 0)` is actively running on a worker thread.
-        {
-            let (lock, cvar) = &*entered;
-            let mut started = lock.lock().unwrap();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !*started {
-                let left = deadline.saturating_duration_since(Instant::now());
-                assert!(!left.is_zero(), "load(1, 0) did not start in time");
-                let (guard, _) = cvar.wait_timeout(started, left).unwrap();
-                started = guard;
-            }
-        }
-
-        // Cancel unstarted sibling jobs still sitting in the queue (required on 1-worker
-        // pools where `(1, 0)` occupies the sole worker) and drain any sibling jobs already
-        // running on other workers, so `(1, 0)` is the sole in-flight job when released.
-        streaming.extra.clear();
-        {
-            let mut queue = streaming.shared.queue.lock().unwrap();
-            for queued in queue.drain() {
-                if let Job::Generate(x, z, _) = queued.job {
-                    streaming.generating.remove(&(x, z));
-                }
-            }
-        }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let _ = streaming.update(&mut world);
-            if streaming.generating.iter().all(|&k| k == (1, 0))
-                && streaming.pending() == 0
-                && !streaming.has_done()
-            {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "neighbor jobs did not drain before releasing load(1, 0)"
-            );
-            streaming.wait(Duration::from_millis(5));
-        }
+        isolate_column_job(&mut streaming, &mut world, &entered, "load");
 
         // Simulate `absorb_region`: live column `(1, 0)` is installed and adopted,
         // `(1, 0)` stays in range, and ownership flips to this region while `load(1, 0)`
@@ -10695,10 +11087,7 @@ mod reload_tests {
 
     #[test]
     fn done_proto_ignores_column_adopted_while_in_flight() {
-        use horizon_world::registry::BlockStateId;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::{Condvar, Mutex};
-        use std::time::{Duration, Instant};
+        use std::sync::atomic::AtomicBool;
 
         struct GatedProto {
             entered: Arc<(Mutex<bool>, Condvar)>,
@@ -10710,16 +11099,7 @@ mod reload_tests {
             fn worker(&self) {}
             fn proto(&self, _: &mut (), x: i32, z: i32) -> Proto {
                 if (x, z) == (1, 0) {
-                    {
-                        let (lock, cvar) = &*self.entered;
-                        *lock.lock().unwrap() = true;
-                        cvar.notify_all();
-                    }
-                    let (lock, cvar) = &*self.release;
-                    let mut released = lock.lock().unwrap();
-                    while !*released {
-                        released = cvar.wait(released).unwrap();
-                    }
+                    block_column_job(&self.entered, &self.release);
                     self.finished.store(true, Ordering::Release);
                 }
                 Box::new((x, z))
@@ -10731,16 +11111,7 @@ mod reload_tests {
         }
 
         horizon_threads::jobs::configure(3);
-        let (_scratch, assets, render, tables, biomes) = crate::mesher::source_tests::fixture();
-        let context = Arc::new(WorkerContext {
-            assets: Arc::new(assets),
-            render: Arc::new(render),
-            tables: Arc::new(tables),
-            biomes: Arc::new(biomes),
-            light: Arc::new(crate::light::tests::tables()),
-            hidden_states: Arc::from([]),
-            part_tables: Default::default(),
-        });
+        let (_scratch, context) = worker_fixture();
 
         let entered = Arc::new((Mutex::new(false), Condvar::new()));
         let release = Arc::new((Mutex::new(false), Condvar::new()));
@@ -10750,22 +11121,6 @@ mod reload_tests {
             release: release.clone(),
             finished: finished.clone(),
         });
-
-        struct ReleaseGuard {
-            release: Arc<(Mutex<bool>, Condvar)>,
-        }
-        impl ReleaseGuard {
-            fn release(&self) {
-                let (lock, cvar) = &*self.release;
-                *lock.lock().unwrap() = true;
-                cvar.notify_all();
-            }
-        }
-        impl Drop for ReleaseGuard {
-            fn drop(&mut self) {
-                self.release();
-            }
-        }
 
         let mut streaming = Streaming::new(generator, context, 2);
         // Declared after `streaming` so unwind always opens `release` before
@@ -10779,48 +11134,7 @@ mod reload_tests {
         streaming.extra = vec![((1, 0), 0)];
 
         let mut world = World::new(BlockStateId(0), 0);
-        let _ = streaming.update(&mut world);
-
-        // Wait until `proto(1, 0)` is actively running on a worker thread.
-        {
-            let (lock, cvar) = &*entered;
-            let mut started = lock.lock().unwrap();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !*started {
-                let left = deadline.saturating_duration_since(Instant::now());
-                assert!(!left.is_zero(), "proto(1, 0) did not start in time");
-                let (guard, _) = cvar.wait_timeout(started, left).unwrap();
-                started = guard;
-            }
-        }
-
-        // Cancel unstarted sibling jobs still sitting in the queue (required on 1-worker
-        // pools where `(1, 0)` occupies the sole worker) and drain any sibling jobs already
-        // running on other workers, so `(1, 0)` is the sole in-flight job when released.
-        streaming.extra.clear();
-        {
-            let mut queue = streaming.shared.queue.lock().unwrap();
-            for queued in queue.drain() {
-                if let Job::Generate(x, z, _) = queued.job {
-                    streaming.generating.remove(&(x, z));
-                }
-            }
-        }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let _ = streaming.update(&mut world);
-            if streaming.generating.iter().all(|&k| k == (1, 0))
-                && streaming.pending() == 0
-                && !streaming.has_done()
-            {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "neighbor jobs did not drain before releasing proto(1, 0)"
-            );
-            streaming.wait(Duration::from_millis(5));
-        }
+        isolate_column_job(&mut streaming, &mut world, &entered, "proto");
 
         // Adopt `(1, 0)` into `world.chunks` while its proto generation is in flight,
         // keeping `(1, 0)` in range so only the `world.chunks` guard drops `Done::Proto`.
@@ -10870,16 +11184,7 @@ mod reload_tests {
             }
         }
 
-        let (_scratch, assets, render, tables, biomes) = crate::mesher::source_tests::fixture();
-        let context = Arc::new(WorkerContext {
-            assets: Arc::new(assets),
-            render: Arc::new(render),
-            tables: Arc::new(tables),
-            biomes: Arc::new(biomes),
-            light: Arc::new(crate::light::tests::tables()),
-            hidden_states: Arc::from([]),
-            part_tables: Default::default(),
-        });
+        let (_scratch, context) = worker_fixture();
         let mut streaming = Streaming::new(Arc::new(NoopGen), context, 1);
 
         for i in 0..1024 {
@@ -10892,7 +11197,7 @@ mod reload_tests {
         streaming.failed.clear();
         streaming
             .decoration_order
-            .reassign((0, 0), 16, |_, _| false);
+            .reassign((0, 0), 16, &LevelAlias::NONE, |_, _| false);
         streaming.decoration_order.retain(|_, _| false);
 
         let plan_cap = streaming.generation_scan.plan.capacity();
@@ -10912,7 +11217,6 @@ mod reload_tests {
 
     #[test]
     fn a_streamer_and_its_forks_keep_one_generator_worker_per_pool_worker() {
-        use horizon_world::registry::BlockStateId;
         /// The thread each generator worker was made on: a pool worker is one thread.
         #[derive(Default)]
         struct Made(std::sync::Mutex<Vec<std::thread::ThreadId>>);
@@ -10931,16 +11235,7 @@ mod reload_tests {
                 Some(Chunk::empty(x, z))
             }
         }
-        let (_scratch, assets, render, tables, biomes) = crate::mesher::source_tests::fixture();
-        let context = Arc::new(WorkerContext {
-            assets: Arc::new(assets),
-            render: Arc::new(render),
-            tables: Arc::new(tables),
-            biomes: Arc::new(biomes),
-            light: Arc::new(crate::light::tests::tables()),
-            hidden_states: Arc::from([]),
-            part_tables: Default::default(),
-        });
+        let (_scratch, context) = worker_fixture();
         let generator = Arc::new(Made::default());
         let mut level = Streaming::new(generator.clone(), context, 2);
         level.mesh = false;
@@ -10948,11 +11243,11 @@ mod reload_tests {
         let regions: Vec<_> = (0..8).map(|_| level.fork()).collect();
         for mut streaming in regions {
             let mut world = World::new(BlockStateId(0), 0);
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
             while !world.chunks.contains_key(&(3, 3)) || !world.chunks.contains_key(&(-3, -3)) {
                 assert!(std::time::Instant::now() < deadline, "columns not loaded");
                 let _ = streaming.update(&mut world);
-                std::thread::sleep(std::time::Duration::from_millis(1));
+                std::thread::sleep(Duration::from_millis(1));
             }
         }
         let made = generator.0.lock().unwrap();
@@ -10962,7 +11257,6 @@ mod reload_tests {
 
     #[test]
     fn decorated_mark_of_a_column_that_left_the_world_is_dropped_on_the_next_update() {
-        use horizon_world::registry::BlockStateId;
         struct NoopGen;
         impl ChunkGenerator for NoopGen {
             type Worker = ();
@@ -10975,16 +11269,7 @@ mod reload_tests {
                 Chunk::empty(x, z)
             }
         }
-        let (_scratch, assets, render, tables, biomes) = crate::mesher::source_tests::fixture();
-        let context = Arc::new(WorkerContext {
-            assets: Arc::new(assets),
-            render: Arc::new(render),
-            tables: Arc::new(tables),
-            biomes: Arc::new(biomes),
-            light: Arc::new(crate::light::tests::tables()),
-            hidden_states: Arc::from([]),
-            part_tables: Default::default(),
-        });
+        let (_scratch, context) = worker_fixture();
         let mut streaming = Streaming::new(Arc::new(NoopGen), context, 1);
         streaming.mesh = false;
         streaming.radius = -1;

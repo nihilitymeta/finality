@@ -1792,6 +1792,16 @@ impl Creative {
     /// persists (its static selectedTab). selectTab on the reopened screen
     /// takes the oldTab != tab branch, so it empties and refocuses the box.
     pub fn reopen(&mut self) {
+        // A mod may have changed its tooltip text while the screen was closed,
+        // even when the catalog and language stayed the same.
+        let cache = self
+            .lines_cache
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner());
+        if matches!(cache, Some((_, true, _))) {
+            *cache = None;
+            self.forget_items();
+        }
         self.search.set_value("");
         self.release();
         self.scroll = 0.0;
@@ -2234,10 +2244,17 @@ fn any<'a>(strings: impl IntoIterator<Item = &'a str>, text: &str) -> bool {
 /// `ItemStack.isSameItemSameComponents`, the count left out, as the
 /// tabs' `ItemStackLinkedSet` compares: no components and empty ones match.
 fn same_components(a: &ItemStack, b: &ItemStack) -> bool {
-    let none = crate::item_data::StackData::default();
     a.item == b.item
         && a.damage == b.damage
-        && a.data().unwrap_or(&none) == b.data().unwrap_or(&none)
+        && match (a.data(), b.data()) {
+            (None, None) => true,
+            (Some(left), Some(right)) => left == right,
+            // A creative tooltip checks thousands of unrelated items. Only
+            // a mixed pair of the same item needs an empty patch to compare.
+            (Some(data), None) | (None, Some(data)) => {
+                *data == crate::item_data::StackData::default()
+            }
+        }
 }
 /// `CreativeModeInventoryScreen.getTooltipFromContainerItem`: the plain
 /// tooltip only for a category tab's own grid slots (`CustomCreativeSlot`);
@@ -2577,6 +2594,11 @@ mod tests {
             ["minecraft:building_blocks", "minecraft:natural_blocks"]
         );
         assert_eq!(ids(&stack("dirt", 1)), ["minecraft:natural_blocks"]);
+        let mut patched = stack("dirt", 1);
+        patched.data_mut();
+        assert_eq!(ids(&patched), ["minecraft:natural_blocks"]);
+        patched.data_mut().repair_cost = 1;
+        assert!(ids(&patched).is_empty());
         // A stack no tab holds: other components, or no creative item.
         let mut damaged = stack("oak_log", 1);
         damaged.damage = 3;

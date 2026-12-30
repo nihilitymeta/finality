@@ -2,7 +2,7 @@
 
 Finality is a standalone public repo sharing Git history with `horizon-rust/horizon`.
 
-- **Current upstream base commit:** `0342a42bd8` (Minecraft 26.4.1, protocol 779, data version 5141; 25 December 2026)
+- **Current upstream base commit:** `66610a21ef` (Minecraft 26.4.1, protocol 779, data version 5141; 30 December 2026)
 - **Original upstream `AGENTS.md`:** archived at [`UPSTREAM_AGENTS.md`](UPSTREAM_AGENTS.md)
 - **Upstream reference docs:** left untouched in `docs/` to avoid merge conflicts during syncs
 
@@ -59,7 +59,7 @@ Keep this table up to date whenever a Finality change edits a file outside `crat
 | `crates/horizon-command/src/vanilla.rs` | Adds `register_finality_inspect` for the client's chat (servers do not have the command) and names it in `is_session_tool` |
 | `crates/horizon-client/src/game/interface/finality_ui.rs` | Finality-owned `Game` glue for `/inspect`, NBT reads/authoritative `data modify` edits, crosshair lookup, panel op/action sync, and cursor focus toggling |
 | `crates/horizon-client/src/game/administration/commands/mod.rs` | Widens `mod data;` visibility to `pub(in crate::game) mod data;` for `DataRef` reuse |
-| `crates/horizon-client/src/mod_content.rs` | Uses `t.backing_template()` when building `entity_types_json` |
+| `crates/horizon-client/src/mod_content.rs` | Uses `t.backing_template()` when building `entity_types_json` and the attribute rows |
 | `crates/horizon-client/src/mod_content/entity_sounds.rs` | Writes `template: t.backing_template()` and `blank_ai: true` (when `t.is_blank_ai()`) in `mod_entity_row` |
 | `crates/horizon-client/src/mod_content/entity_sounds_tests.rs` | Adds `blank_ai: false` to two existing struct literals |
 | `crates/horizon-client/src/mobs.rs` | Tracks `BLANK_AI_TYPES` side table and clears `mob.ai.goals` / `mob.ai.targets` before `part_goals::attach` |
@@ -83,6 +83,7 @@ Keep this table up to date whenever a Finality change edits a file outside `crat
 | `launcher/src/lib.rs` | Registers the Finality-owned `finality_build` and `finality_update` modules |
 | `launcher/src/launcher_play.rs` | `get_finality()`: downloads the newest Finality release and starts the normal import consent. `install_newest()`: installs Finality when nothing is installed, and leaves upstream's versions alone while it is played |
 | `launcher/src/launcher_setup.rs` | Starts the Finality launcher update check (`finality_update::start_background_update`) beside the startup cleanup |
+| `launcher/src/instances.rs` | Picking a Finality build always pins it: Latest is upstream's newest Nightly |
 | `launcher/src/frame.rs`, `launcher/src/glass_settings.rs`, `launcher/src/blocks_chrome.rs` | The launcher version line shows `finality_update::version_label()` (the Finality release tag) |
 | `launcher/src/glass_versions.rs`, `launcher/src/blocks_versions.rs` | A **Get Finality** button beside **Import a game build…**; no base named for a build that has none |
 | `launcher/src/launcher_messages.rs` | What is installed after a check for updates is up to `install_newest()` |

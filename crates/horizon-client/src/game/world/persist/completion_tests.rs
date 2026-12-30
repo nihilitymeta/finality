@@ -1,29 +1,6 @@
+use super::with_unticked_save as with_game;
 use super::*;
 use crate::game::commands::Target;
-use horizon_client::motion::PlayerMotion;
-fn with_game(test: impl FnOnce(&mut Game<'_>)) {
-    crate::game::native_entity_refs::tests::with_game(|game| {
-        game.options.game_dir = Some(
-            std::path::PathBuf::from(std::env::var_os("HORIZON_HOME").unwrap())
-                .join(format!("h161-{:?}", std::thread::current().id())),
-        );
-        game.build_registries();
-        game.set_allow_commands(true);
-        game.world
-            .chunks
-            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-        game.block_ticks
-            .add_empty_chunk(ChunkPos::new(0, 0))
-            .unwrap();
-        assert!(game.run_command("forceload add 0 0"));
-        game.player = Some(PlayerMotion::new(game.motion, Vec3::new(2.5, 200.0, 2.5)).unwrap());
-        game.load_ticking_neighbourhood(0, 0);
-        game.creative = true;
-        let time = game.world.game_time;
-        test(game);
-        assert_eq!(game.world.game_time, time);
-    });
-}
 
 #[test]
 #[ignore = "daily"]
@@ -292,7 +269,8 @@ fn nested_nonmob_tree_dismount_remove_and_root_vehicle() {
         assert_eq!(wrapper.get("Entity"), Some(&body));
         // Pinned EntityType.PIG passenger attachment, Entity's default zero
         // rider attachment, and ArmorStand's 1.975F height. This exercises the
-        // seating phase directly without pretending a non-ticking chunk ticked.
+        // seating phase directly: riders are seated once their root has ticked.
+        g.creatures.ticked.insert(root);
         g.sync_riders();
         let seat = 200.0 + f64::from(0.86875_f32);
         assert_eq!(
@@ -1115,5 +1093,56 @@ fn off_level_boat_keeps_pending_leash_in_saves_and_transfers() {
         let (transferred, _) = g.take_vehicle_tree_transfer(id).unwrap();
         assert_eq!(transferred.get("leash"), Some(&expected));
         assert_eq!(saved.get("leash"), Some(&expected));
+    });
+}
+
+/// `ItemStack.CODEC` leaves out what it cannot decode as an entity loads; a mob whose record has
+/// to stay as saved keeps it.
+#[test]
+#[ignore = "daily"]
+fn saved_items_are_decoded_only_as_their_entity_loads() {
+    with_game(|game| {
+        let record = |kind: &str, uuid: i32, at: &str, components: &str| {
+            horizon_core::nbt::parse_snbt(&format!(
+                r#"{{id:"{kind}",{at}UUID:[I;161,26,3,{uuid}],equipment:{{head:{{id:"minecraft:bat_spawn_egg",count:3{components}}}}}}}"#
+            ))
+            .unwrap()
+            .0
+        };
+        let old = r#",components:{"minecraft:entity_data":{id:"Bat"}}"#;
+        let pos = "Pos:[4.5d,200.0d,4.5d],";
+        game.spawn_loaded_entity((0, 0), record("minecraft:armor_stand", 700, pos, old), None);
+        let stand = game.armor_stands.last().expect("the stand loads").id;
+        let saved = game.command_target_nbt(Target::Stand(stand)).unwrap();
+        assert_eq!(
+            saved.get("equipment"),
+            record("minecraft:armor_stand", 700, pos, "").get("equipment")
+        );
+
+        // Of two riders, the one whose UUID is taken does not load and stays as saved.
+        let riders = [700, 703].map(|uuid| record("minecraft:armor_stand", uuid, pos, old));
+        let pig = passenger_record("pig", 702, riders.to_vec());
+        game.spawn_loaded_entity((0, 0), pig, None);
+        let pig = id(game, 702).expect("the pig loads");
+        let saved = game.command_target_nbt(Target::Mob(pig)).unwrap();
+        let Some(Tag::List(riders)) = saved.get("Passengers") else {
+            panic!("both riders are saved");
+        };
+        for (rider, components) in [(700, old), (703, "")] {
+            let saved = riders
+                .iter()
+                .find(|tag| entity_nbt::uuid(tag) == Some([161, 26, 3, rider]))
+                .expect("a saved rider");
+            assert_eq!(
+                saved.get("equipment"),
+                record("minecraft:armor_stand", rider, pos, components).get("equipment")
+            );
+        }
+
+        // A mob without a position waits for chunk (0, 0).
+        game.world.chunks.remove(&(0, 0));
+        let waiting = record("minecraft:zombie", 701, "", old);
+        game.spawn_loaded_entity((3, 3), waiting.clone(), None);
+        assert_eq!(game.persist.unknown.get(&(3, 3)), Some(&vec![waiting]));
     });
 }

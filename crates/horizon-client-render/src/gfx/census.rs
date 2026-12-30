@@ -25,6 +25,16 @@ pub struct GpuBlock {
 }
 
 impl Renderer {
+    /// Terrain buffers still in host-visible fallback memory, including sorted indices.
+    pub fn host_terrain_bytes(&self) -> u64 {
+        self.arena.host_bytes()
+            + self
+                .translucent_arena
+                .as_ref()
+                .map_or(0, arena::Arena::host_bytes)
+            + self.sorted_indices.host_bytes()
+    }
+
     /// Sections with GPU buffers, for soak tests watching residency.
     pub fn resident_sections(&self) -> usize {
         self.sections.len()
@@ -207,10 +217,11 @@ impl Renderer {
 
 #[cfg(test)]
 mod tests {
-    /// Shared blocks stay at or under 16 MiB, so a block a few long-lived buffers hold is
-    /// small, and a larger buffer gets a block of its own size (#15723).
+    /// Small buffers must not pin a large shared block when a shader pack unloads.
+    /// Larger buffers still get their own allocation (#15723, #29413).
     #[test]
     fn larger_buffers_get_their_own_block_and_shared_blocks_stay_small() {
+        let _guard = crate::gfx::test_gpu::lock();
         let Some(adapter) = crate::gfx::test_gpu::adapter() else {
             return;
         };
@@ -231,8 +242,12 @@ mod tests {
                 mapped_at_creation: false,
             })
         };
-        // Six-MiB buffers: enough of them to open the largest shared block size.
-        let buffers: Vec<_> = (0..12).map(|_| buffer(6)).chain([buffer(40)]).collect();
+        // Fill several shared blocks before allocating targets larger than one block.
+        let buffers: Vec<_> = (0..8)
+            .map(|_| buffer(2))
+            .chain((0..12).map(|_| buffer(6)))
+            .chain([buffer(40)])
+            .collect();
         let Some(report) = device.generate_allocator_report() else {
             // Metal and OpenGL have none.
             crate::gfx::test_gpu::skip_or_fail("adapter provides no allocator report");
@@ -241,7 +256,7 @@ mod tests {
         for block in &report.blocks {
             let inside = &report.allocations[block.allocations.clone()];
             assert!(
-                block.size <= 16 << 20 || inside.len() == 1,
+                block.size <= 4 << 20 || inside.len() == 1,
                 "a {} MiB block shared by {} allocations",
                 block.size >> 20,
                 inside.len()

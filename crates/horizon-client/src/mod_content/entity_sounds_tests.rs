@@ -19,6 +19,8 @@ fn a_living_mod_types_row_is_its_templates_with_its_attributes() {
         height: None,
         allowed_in_peaceful: None,
         blank_ai: false,
+        is_pushable: None,
+        do_push: None,
         baby: None,
         experience_multiplier: None,
     };
@@ -61,6 +63,8 @@ fn a_living_mod_types_declared_box_replaces_its_templates() {
         height,
         allowed_in_peaceful: None,
         blank_ai: false,
+        is_pushable: None,
+        do_push: None,
         baby: None,
         experience_multiplier: None,
     };
