@@ -162,7 +162,12 @@ impl LuauRuntime {
             self.forget_modules(&b, &affected);
             let old_windows = self.unload(&mut b, &affected);
             b.bundle.replace(next, |script| wanted.contains(&unit_of(&sets, script)));
-            b.bundle.package_order = next.package_order.clone();
+            // In load order. A mod whose archive is missing right now keeps its place while its scripts are in use:
+            // it may be among the affected, and runs again below.
+            let order = self.packages.iter().map(|package| &package.mod_id).filter(|&id| {
+                next.package_order.contains(id) || b.bundle.modules.values().any(|script| script.mod_id == *id)
+            });
+            b.bundle.package_order = order.cloned().collect();
             b.failed.retain(|unit, _| !affected.contains(unit));
             b.stopped.retain(|unit| !affected.contains(unit));
             b.warned.clear();

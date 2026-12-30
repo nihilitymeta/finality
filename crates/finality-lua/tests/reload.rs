@@ -283,3 +283,31 @@ fn archives_reload_when_added_replaced_or_removed() {
     assert_eq!(ok(rt.reload_if_changed()), ["demo"]);
     assert_eq!(logs(&rt), ["new"]);
 }
+
+#[test]
+fn a_mod_whose_archive_is_missing_survives_the_reload_of_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |id: &str| dir.path().join(format!("{id}.hmod"));
+    write_archive(&path("a"), r#"require("@modkit").mod("a"):entity("x:cow"):on_tick(function() end)"#);
+    write_archive(&path("b"), r#"require("@modkit").mod("b"):entity("x:cow"):on_hurt(function() end)"#);
+    let package = |id: &str| ScriptPackage { mod_id: id.into(), path: path(id) };
+    let mut rt = LuauRuntime::new(vec![package("a"), package("b")]).unwrap();
+
+    // Someone replaces a's archive, and reloads b before the new one is there.
+    let away = dir.path().join("away");
+    fs::rename(path("a"), &away).unwrap();
+    assert_eq!(ok(rt.reload(Some("b"), None)), ["a", "b"], "they share an entity");
+    fs::rename(&away, path("a")).unwrap();
+    assert!(ok(rt.reload_if_changed()).is_empty());
+    {
+        let b = rt.bridge().lock().unwrap();
+        let cow = &b.registry.entities["x:cow"];
+        assert!(!cow.on_tick.is_empty() && !cow.on_hurt.is_empty());
+    }
+
+    // One that stays away is unloaded by the next check.
+    fs::remove_file(path("a")).unwrap();
+    rt.reload_if_changed().unwrap();
+    assert_eq!(rt.reload_targets(), [("b".to_owned(), vec![])]);
+    assert!(rt.bridge().lock().unwrap().registry.entities["x:cow"].on_tick.is_empty());
+}
