@@ -24,7 +24,7 @@ use mod_api::{
 use std::{
     cell::Cell,
     sync::{
-        Arc, Condvar, Mutex, Weak,
+        Arc, Condvar, Mutex, MutexGuard, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -463,6 +463,32 @@ struct Running {
     lending: Arc<AtomicUsize>,
     /// The last top-level call to take `group`: who a refused caller waited on.
     holder: Mutex<Option<Holder>>,
+    /// How many calls wait on `free`. Changed and read only with `holder` locked.
+    waiting: AtomicUsize,
+    /// Signalled when `group` is let go, for a call that waits for it with `holder` unlocked.
+    free: Condvar,
+}
+
+/// The longest a waiting call goes without looking whether its group is free.
+const GROUP_RECHECK: Duration = Duration::from_millis(1);
+#[cfg(test)]
+thread_local! {
+    /// [`GROUP_RECHECK`] for this thread's calls: a long one makes a lost wake a hang.
+    static TEST_RECHECK: Cell<Duration> = const { Cell::new(GROUP_RECHECK) };
+}
+
+/// A held group. Its fields drop in order: the group is let go, then a waiting call wakes, also
+/// when the holder unwinds.
+struct Held<'a> {
+    group: MutexGuard<'a, Group<State>>,
+    _wake: WakeWaiter<'a>,
+}
+
+struct WakeWaiter<'a>(&'a Running);
+impl Drop for WakeWaiter<'_> {
+    fn drop(&mut self) {
+        self.0.wake_waiter();
+    }
 }
 
 /// A top-level call holding a group: its mod, export, thread and when it took the lock.
@@ -486,6 +512,31 @@ impl Holder {
 }
 
 impl Running {
+    /// Wakes one waiting call, once `group` was let go. A call that found the group held kept
+    /// `holder` locked from then until it waited, so locking `holder` here cannot miss it. The
+    /// woken call either takes the group, and wakes the next one after, or finds it held again.
+    fn wake_waiter(&self) {
+        let holder = self.holder.lock().unwrap_or_else(|e| e.into_inner());
+        let waiting = self.waiting.load(Ordering::Relaxed) != 0;
+        drop(holder);
+        if waiting {
+            self.free.notify_one();
+        }
+    }
+    /// Lets go of `holder` until the group may be free, at most [`GROUP_RECHECK`].
+    fn wait<'a>(&self, holder: MutexGuard<'a, Option<Holder>>) -> MutexGuard<'a, Option<Holder>> {
+        #[cfg(not(test))]
+        let longest = GROUP_RECHECK;
+        #[cfg(test)]
+        let longest = TEST_RECHECK.get();
+        self.waiting.fetch_add(1, Ordering::Relaxed);
+        let (holder, _) = self
+            .free
+            .wait_timeout(holder, longest)
+            .unwrap_or_else(|e| e.into_inner());
+        self.waiting.fetch_sub(1, Ordering::Relaxed);
+        holder
+    }
     /// Why a caller that waited `waited` for this group is refused, naming the call holding it.
     fn busy(holder: Option<&Holder>, waited: Duration) -> String {
         match holder {
@@ -1284,6 +1335,8 @@ impl WasmMod {
             }
         } else if let Ok(mut group) = self.running.group.try_lock() {
             drop(std::mem::take(&mut group.store.data_mut().cx.held));
+            drop(group);
+            self.running.wake_waiter();
         }
     }
     #[cfg(any(test, feature = "runtime-fixture"))]
@@ -1480,6 +1533,8 @@ impl WasmMod {
             group: Mutex::new(group),
             poisoned: AtomicBool::new(false),
             holder: Mutex::new(None),
+            waiting: AtomicUsize::new(0),
+            free: Condvar::new(),
         });
         running
             .group
@@ -1596,19 +1651,23 @@ impl WasmMod {
         if resumed.is_none() {
             // Start the busy timeout on contention, not on the uncontended hot path.
             let mut start: Option<Instant> = None;
+            // Publish the holder under the same mutex used by contention snapshots.
+            // This closes the gap between taking the group and naming its current call.
+            let mut holder = self
+                .running
+                .holder
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             loop {
-                // Publish the holder under the same mutex used by contention snapshots.
-                // This closes the gap between taking the group and naming its current call.
-                let mut holder = self
-                    .running
-                    .holder
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let mut hold = |group| {
+                    locked = Some(Held {
+                        group,
+                        _wake: WakeWaiter(&self.running),
+                    });
+                };
                 match self.running.group.try_lock() {
-                    Ok(group) => locked = Some(group),
-                    Err(std::sync::TryLockError::Poisoned(e)) => {
-                        locked = Some(e.into_inner());
-                    }
+                    Ok(group) => hold(group),
+                    Err(std::sync::TryLockError::Poisoned(e)) => hold(e.into_inner()),
                     Err(std::sync::TryLockError::WouldBlock) => {
                         // A nested cross-group caller may never wait or become retryable:
                         // doing either can retain the enclosing group's loan indefinitely.
@@ -1652,8 +1711,7 @@ impl WasmMod {
                     });
                     break;
                 }
-                drop(holder);
-                std::thread::sleep(Duration::from_millis(1));
+                holder = self.running.wait(holder);
             }
         }
         // Deferred releases run only on a top-level call: a resumed nested call is still
@@ -1662,7 +1720,8 @@ impl WasmMod {
         let mut store = match resumed.as_mut() {
             Some(resumed) => resumed.context(),
             None => {
-                let store = &mut locked.as_mut().expect("group locked without a loan").store;
+                let held = locked.as_mut().expect("group locked without a loan");
+                let store = &mut held.group.store;
                 let budget = if class == CallClass::Load {
                     horizon_mod_runtime::MAX_GUEST_CALL_BUDGET_MILLIS
                 } else {

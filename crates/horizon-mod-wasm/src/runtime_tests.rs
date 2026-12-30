@@ -8,6 +8,12 @@ mod payload_busy;
 #[path = "runtime_tests/nested_worker.rs"]
 mod nested_worker;
 
+#[path = "runtime_tests/store_wait.rs"]
+mod store_wait;
+
+#[path = "runtime_tests/store_wait_bench.rs"]
+mod store_wait_bench;
+
 #[path = "runtime_tests/calls.rs"]
 mod calls;
 

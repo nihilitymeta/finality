@@ -1,0 +1,2 @@
+# How long a call waits for a wasm mod another thread is in (Finality).
+horizon-mod-wasm runtime::runtime_tests::store_wait::a_hook_is_refused_after_five_seconds_and_a_worker_waits_on lib daily slow
