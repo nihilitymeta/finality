@@ -6,7 +6,7 @@
 //! the same entity type. Everything else keeps its timers, windows, commands and module state.
 
 use crate::runtime::{LuauRuntime, SharedBridge};
-use crate::scripts::{LoadedScript, ScriptBundle, load_bundle};
+use crate::scripts::{LoadedScript, ScriptBundle, load_bundle, load_bundle_cached};
 use mlua::{RegistryKey, Value};
 use std::collections::BTreeSet;
 
@@ -63,7 +63,7 @@ impl LuauRuntime {
     /// Reloads whatever changed on disk. Each edit is tried once, so a broken file is reported
     /// once and not on every check.
     pub fn reload_if_changed(&mut self) -> Result<ReloadReport, String> {
-        let next = load_bundle(&self.packages);
+        let next = load_bundle_cached(&self.packages, &mut self.archive_cache);
         let changed = {
             let b = self.bridge().lock().unwrap();
             let mut changed = BTreeSet::new();
@@ -162,6 +162,12 @@ impl LuauRuntime {
             self.forget_modules(&b, &affected);
             let old_windows = self.unload(&mut b, &affected);
             b.bundle.replace(next, |script| wanted.contains(&unit_of(&sets, script)));
+            // In load order. A mod whose archive is missing right now keeps its place while its scripts are in use:
+            // it may be among the affected, and runs again below.
+            let order = self.packages.iter().map(|package| &package.mod_id).filter(|&id| {
+                next.package_order.contains(id) || b.bundle.modules.values().any(|script| script.mod_id == *id)
+            });
+            b.bundle.package_order = order.cloned().collect();
             b.failed.retain(|unit, _| !affected.contains(unit));
             b.stopped.retain(|unit| !affected.contains(unit));
             b.warned.clear();
