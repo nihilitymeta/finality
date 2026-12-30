@@ -752,6 +752,7 @@ impl Game<'_> {
                     self.craft_grid[..4].fill(None);
                     self.player_equipment_changed(&before);
                     self.apply_equipment();
+                    self.send_creative_slots_set(0..self.creative_stacks().len());
                 } else {
                     self.carried = None;
                 }

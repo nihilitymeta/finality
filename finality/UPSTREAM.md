@@ -65,6 +65,9 @@ Keep this table up to date whenever a Finality change edits a file outside `crat
 | `crates/horizon-client/src/mobs.rs` | Tracks `BLANK_AI_TYPES` side table and clears `mob.ai.goals` / `mob.ai.targets` before `part_goals::attach` |
 | `crates/horizon-client/src/game/modding/mods/mod.rs` | Passes `t.backing_template().to_owned()` to `tracking::register_templates` |
 | `crates/horizon-game/src/lib.rs` | Registers `request_inspect_entity`, the JSON panel bridges and the UI asset loader between `horizon_client` and `horizon_mod_host`, and the entity attachment snapshot bridge |
+| `crates/horizon-client/src/game/interface/menu_clicks.rs`, `crates/horizon-client/src/game/network/remote/player_state.rs`, `crates/horizon-client/src/game/network/remote/mod.rs` | What a menu click predicts counts as synced, so it is never sent as a creative edit, also when the menu closes in the same tick. Adds `send_creative_slots_set` and the module of `finality_creative_close_tests.rs` |
+| `crates/horizon-client/src/game/items/creative_hotbar.rs`, `crates/horizon-client/src/game/interface/creative_screen.rs` | A loaded toolbar and Shift on Destroy Item send all their slots at once, as vanilla does |
+| `crates/horizon-client/src/game/network/remote/finality_creative_close_tests.rs` | Integrated server and packet tests of clicks and closes in one tick, in creative and survival |
 | `crates/horizon-client/src/game/world/persist.rs` | Includes pending script state in entity snapshots and excludes transient body orders |
 | `crates/horizon-client/src/game/mobs/creatures/mod.rs` | Syncs ordered body yaw after positioning riders |
 | `crates/horizon-client/src/mobs/nav.rs` | `Mob::nav_move_straight`: follows a searched path in straight lines, for `mob:navigate_to(..., { straight = true })` |

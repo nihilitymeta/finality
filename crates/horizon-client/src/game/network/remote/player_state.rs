@@ -213,6 +213,8 @@ impl Game<'_> {
             // A server's open menu takes clicks, which it applies itself: what
             // this client predicts for them isn't an edit to send (it would
             // overwrite the server's stacks whenever the prediction is wrong).
+            // `menu_session` marks a click's slots as synced, as the menu may
+            // be closed again by now.
             let in_menu = r.menu.as_ref().is_some();
             let stacks = creative_sync_stacks(&self.inventory, &self.offhand, &self.armor);
             for (i, stack) in stacks.into_iter().enumerate() {
@@ -312,6 +314,22 @@ impl Game<'_> {
             self.send_creative_slot(slot, stack);
         }
     }
+    /// `handleCreativeModeItemAdd` for each of `entries` (of `creative_sync_stacks`), changed or
+    /// not: a loaded toolbar and Shift on Destroy Item set all their slots, also one that this
+    /// client shows as set already and the server doesn't have so (a click it refused).
+    pub(super) fn send_creative_slots_set_body(&mut self, entries: std::ops::Range<usize>) {
+        if !self.creative {
+            return;
+        }
+        let stacks = self.creative_stacks();
+        let Some(r) = self.remote.as_mut() else {
+            return;
+        };
+        r.synced[entries.clone()].clone_from_slice(&stacks[entries.clone()]);
+        for i in entries {
+            self.send_creative_slot(creative_sync_slot(i), stacks[i].clone());
+        }
+    }
     /// Inventory as the server last described it.
     pub(super) fn remote_synced_body(&mut self) {
         let stacks = self.creative_stacks();
@@ -328,6 +346,10 @@ impl Game<'_> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "finality_creative_close_tests.rs"]
+mod finality_creative_close_tests;
 
 #[cfg(test)]
 mod tests {

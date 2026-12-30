@@ -796,6 +796,8 @@ impl Game<'_> {
         for (_, stack, _) in &item_crafted {
             self.tutorial_get_item(Some(stack));
         }
+        let stacks_before =
+            (predicting && self.screen != Screen::Creative).then(|| self.creative_stacks());
         for (i, stack) in after.into_iter().enumerate() {
             if let Some(g) = game_of[i] {
                 *self.slot_mut(g) = stack;
@@ -804,6 +806,11 @@ impl Game<'_> {
         self.carried = carried;
         if !offhand_mapped {
             self.offhand = menu.player_item(40).cloned();
+        }
+        if let Some(before) = stacks_before {
+            // The server applies the click itself: what is predicted for it is never a creative
+            // edit to send, however soon the menu closes and in whichever mode it was made.
+            self.remote_synced_since(&before);
         }
         if !predicting {
             if !brewed_potion_takes.is_empty() {
