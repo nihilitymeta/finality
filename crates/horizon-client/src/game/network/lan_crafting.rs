@@ -155,6 +155,26 @@ fn place_back(menu: &mut Menu, env: &Env, stacks: Vec<ItemStack>) {
     }
 }
 
+/// Whether the inventory state `state` came before `since`. The ids wrap at 32768: the shorter way
+/// round tells.
+fn older_state(state: i32, since: i32) -> bool {
+    (1..0x4000).contains(&(since.wrapping_sub(state) & 0x7FFF))
+}
+
+#[test]
+fn an_older_menu_state_is_told_across_the_wrap() {
+    for (state, since, older) in [
+        (3, 4, true),
+        (32767, 0, true),
+        (32764, 2, true),
+        (4, 4, false),
+        (4, 3, false),
+        (0, 32767, false),
+    ] {
+        assert_eq!(older_state(state, since), older, "{state} before {since}");
+    }
+}
+
 impl Game<'_> {
     /// `LocalPlayer.doLimitedCrafting`: whether limited crafting is active.
     pub fn limited_crafting(&self) -> bool {
@@ -555,7 +575,28 @@ impl Game<'_> {
             }
         }
         self.provenance_click_after(observation, p);
+        self.return_late_cursor(conn, gi, p.state);
         true
+    }
+
+    /// A click the survival screen sent before its client knew that it is creative: the stack it
+    /// left on the cursor goes back at once, as `return_cursor_before_creative` would have.
+    fn return_late_cursor(&mut self, conn: u32, gi: usize, state: i32) {
+        let Some(host) = self.lan.as_mut() else {
+            return;
+        };
+        let late = host.hub.guests.update(gi, |g| {
+            let since = g.creative_since_state.filter(|_| g.creative());
+            let late = since.is_some_and(|since| older_state(state, since));
+            if !late {
+                // The client has seen the change: no older click comes any more.
+                g.creative_since_state = None;
+            }
+            late
+        });
+        if late && !self.guest_window_open(conn) {
+            self.guest_carried_back(gi);
+        }
     }
 
     /// A click on the guest's open furnace, blast furnace, smoker or brewing stand:

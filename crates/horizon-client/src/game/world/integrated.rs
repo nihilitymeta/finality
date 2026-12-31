@@ -1927,7 +1927,7 @@ impl Game<'_> {
         let Some(owner) = self.serving.as_ref().map(|s| s.owner) else {
             return;
         };
-        if let Some(host) = self.lan.as_mut()
+        if let Some(host) = self.lan.as_ref()
             && let Some(conn) = host
                 .hub
                 .guests
@@ -1935,8 +1935,7 @@ impl Game<'_> {
                 .find(|g| g.uuid == owner)
                 .map(|g| g.conn)
         {
-            host.hub
-                .set_game_mode(conn, mode, &self.world, Some(self.collision));
+            self.set_guest_mode(conn, mode);
         }
     }
     /// `IntegratedServer.setWorldAllowCommands`: the owner is an operator

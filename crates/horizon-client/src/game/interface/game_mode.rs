@@ -98,19 +98,20 @@ impl Game<'_> {
         }
     }
 
-    /// `InventoryScreen.containerTick`'s swap and the mode change's: the
-    /// survival inventory left behind becomes the creative one, its carried
-    /// stack put away first, as the creative screen's constructor ran. The
-    /// swap goes through `set_screen`, so a mod may cancel it or open its
-    /// own screen instead; only a creative screen that actually opens puts
-    /// the carried stack away, and what the inventory cannot take drops
-    /// (`Inventory.placeItemBackInInventory`, via `give_or_drop`).
+    /// Both screens use the inventory menu, but the creative screen can
+    /// author slot edits. Never copy the server's cursor into those slots:
+    /// the server returns it on the switch or the next menu close.
     pub(super) fn enter_creative_screen(&mut self) {
         self.set_screen(Screen::Creative);
         if self.screen != Screen::Creative {
             return;
         }
-        if let Some(c) = self.carried.take() {
+        if let Some(remote) = self.remote.as_mut() {
+            if remote.server_cursor {
+                self.carried = None;
+                remote.server_cursor = false;
+            }
+        } else if let Some(c) = self.carried.take() {
             self.give_or_drop(c);
         }
         self.refresh_creative_tabs();
@@ -129,6 +130,7 @@ impl Game<'_> {
         self.screen == Screen::Inventory
             && self.station.is_none()
             && self.container.is_none()
+            && self.remote_menu_type().is_none()
             && !self.mount_active()
             && self.craft_size != 3
             && !self.prompt_open()
@@ -173,6 +175,12 @@ impl Game<'_> {
     pub(super) fn set_mode(&mut self, mode: GameMode) {
         let was_spectator = self.spectator();
         let changed = mode != self.mode;
+        if changed
+            && mode == GameMode::Creative
+            && let Some(conn) = self.lan_acting
+        {
+            self.return_cursor_before_creative(conn);
+        }
         // MultiPlayerGameMode.setLocalMode: the mode it leaves.
         if changed {
             self.previous_mode = Some(self.mode);

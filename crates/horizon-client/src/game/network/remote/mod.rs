@@ -964,6 +964,8 @@ pub(super) struct Remote {
     synced: Vec<Option<ItemStack>>,
     /// `LocalPlayer.dropSpamThrottler`, separate from the server connection's allowance.
     creative_drops: u32,
+    /// The visible cursor is a server copy, not the creative screen's own.
+    pub(in crate::game) server_cursor: bool,
     decode_errors: u32,
     /// Connection-owned `ClientClockManager` state, retained across dimensions.
     pub(super) clocks: HashMap<i32, play::ClockState>,

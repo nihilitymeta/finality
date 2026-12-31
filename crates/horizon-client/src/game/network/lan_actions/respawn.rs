@@ -291,9 +291,8 @@ impl Game<'_> {
                 // A redirect to the mode the player has is no change: nothing is sent.
                 cancel |= to == from;
             }
-            if !cancel && let Some(host) = self.lan.as_mut() {
-                host.hub
-                    .set_game_mode(conn, to.id(), &self.world, Some(self.collision));
+            if !cancel {
+                self.set_guest_mode(conn, to.id());
             }
             // A spectator respawning stays one: no change, so no cause.
             if !cancel && from != to {

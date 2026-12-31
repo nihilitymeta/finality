@@ -229,6 +229,185 @@ fn clicks() -> Vec<(&'static str, &'static str, &'static str, Ops, Held)> {
     ]
 }
 
+fn open_integration(game: &mut Game<'_>, world: &str) {
+    game.settings.render_distance = 2;
+    game.settings.simulation_distance = 2;
+    let options = horizon_client::title::WorldOptions {
+        world_type: horizon_client::save::WorldPreset::Flat,
+        ..Default::default()
+    };
+    game.open_integrated(world, Some(world), Some(1), true, Some(&options))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !game
+        .remote
+        .as_ref()
+        .is_some_and(|r| r.loaded_sent && !r.level_load.is_active())
+        || game.player.is_none()
+    {
+        assert!(Instant::now() < deadline, "the world never loaded");
+        client_tick(game);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    game.integrated.as_ref().unwrap().export_clock(true);
+}
+
+fn cursor_count(game: &Game<'_>) -> u32 {
+    game.carried.as_ref().map_or(0, |stack| stack.count)
+}
+
+/// Windows on both sides still own just one copy. A mode packet can cross a
+/// click already on the wire, and a late cursor update can cross the picker.
+#[test]
+#[ignore = "requires prepared vanilla data"]
+fn mode_changes_do_not_copy_or_lose_a_survival_cursor() {
+    if run_fresh_cases(
+        "game::remote::player_state::finality_creative_close_tests::mode_changes_do_not_copy_or_lose_a_survival_cursor",
+        "FINALITY_CREATIVE_CURSOR_TEST",
+        &["cursor"],
+    ) {
+        return;
+    }
+    with_client_game(|game| {
+        use horizon_client::command::args::GameMode;
+        open_integration(game, "cursor");
+        for (source, button, how) in [
+            (0, 0, "command"),
+            (4, 1, "switcher"),
+            (15, 0, "round trip"),
+            (3, 0, "late left"),
+            (5, 1, "late right"),
+        ] {
+            let slot = if source < 9 {
+                format!("hotbar.{source}")
+            } else {
+                format!("inventory.{}", source - 9)
+            };
+            run(
+                game,
+                vec![
+                    "gamemode survival @a".into(),
+                    format!("item replace entity @a {slot} with {COBBLE} 64"),
+                ],
+            );
+            settle(game);
+            game.open_player_inventory();
+            if how.starts_with("late") {
+                // Server already switched; the client has not read any of
+                // its recovery or mode packets when it sends the old click.
+                run(game, vec!["gamemode creative @a".into()]);
+                assert_eq!(game.screen, Screen::Inventory);
+            }
+            assert!(game.menu_ops(&[(Some(source), button, Input::Pickup)]));
+            let on_cursor = if button == 0 { 64 } else { 32 };
+            assert_eq!(cursor_count(game), on_cursor);
+            if !how.starts_with("late") {
+                settle(game);
+                assert_eq!(
+                    on_server_cursor(game),
+                    (64 - on_cursor, on_cursor, 0),
+                    "{how}"
+                );
+            }
+            match how {
+                "switcher" => game.change_game_mode(GameMode::Creative),
+                "round trip" => run(
+                    game,
+                    vec!["gamemode creative @a".into(), "gamemode survival @a".into()],
+                ),
+                "command" => run(game, vec!["gamemode creative @a".into()]),
+                _ => {}
+            }
+            settle(game);
+            assert_eq!(
+                game.screen,
+                if how == "round trip" {
+                    Screen::Inventory
+                } else {
+                    Screen::Creative
+                },
+                "{how}"
+            );
+            assert_eq!(cursor_count(game), 0, "{how}");
+            assert_eq!(on_server_cursor(game), (64, 0, 0), "{how}: before close");
+            escape(game);
+            settle(game);
+            assert_eq!(on_server_cursor(game), (64, 0, 0), "{how}: after close");
+            assert_eq!(
+                game.inventory
+                    .iter()
+                    .flatten()
+                    .filter(|s| &*s.item == COBBLE)
+                    .map(|s| s.count)
+                    .sum::<u32>(),
+                64,
+                "{how}"
+            );
+            run(game, vec!["clear @a".into()]);
+            settle(game);
+        }
+
+        // Occupy the slot the pickup left empty: the overflow belongs to
+        // the server too. The transition drops the stack once, not on close.
+        server(game, |server| {
+            let host = server.lan.as_mut().unwrap();
+            host.hub.guests.update(0, |g| {
+                g.inventory[..36].fill(stack(DIRT, 64));
+                g.inventory[4] = stack(COBBLE, 64);
+            });
+            host.hub.send_inventory(0);
+        });
+        run(game, vec!["gamemode survival @a".into()]);
+        settle(game);
+        game.open_player_inventory();
+        assert!(game.menu_ops(&[(Some(4), 0, Input::Pickup)]));
+        settle(game);
+        assert_eq!(on_server_cursor(game), (0, 64, 0));
+        run(
+            game,
+            vec![
+                format!("item replace entity @a hotbar.4 with {DIRT} 64"),
+                "gamemode creative @a".into(),
+            ],
+        );
+        settle(game);
+        assert_eq!(cursor_count(game), 0);
+        assert_eq!(on_server_cursor(game), (0, 0, 64));
+        escape(game);
+        settle(game);
+        assert_eq!(on_server_cursor(game), (0, 0, 64));
+
+        server(game, |g| g.dropped.retain(|e| &*e.stack.item != COBBLE));
+
+        // A chest has its own cursor; only its actual close returns it.
+        open_chest(game, "survival", "", "0=minecraft:cobblestone*64");
+        assert!(game.menu_ops(&[(Some(300), 0, Input::Pickup)]));
+        run(game, vec!["gamemode creative @a".into()]);
+        settle(game);
+        assert_eq!(game.screen, Screen::Inventory);
+        assert_eq!(cursor_count(game), 64);
+        assert_eq!(on_server_cursor(game), (0, 64, 0));
+        escape(game);
+        settle(game);
+        assert_eq!(on_server_cursor(game), (64, 0, 0));
+        game.leave_server(None).unwrap();
+    });
+}
+
+fn on_server_cursor(game: &Game<'_>) -> (u32, u32, u32) {
+    fn count(s: &ItemStack) -> u32 {
+        if &*s.item == COBBLE { s.count } else { 0 }
+    }
+    server(game, |g| {
+        let guest = &g.lan.as_ref().unwrap().hub.guests[0];
+        (
+            guest.inventory.iter().flatten().map(count).sum(),
+            guest.carried.as_ref().map_or(0, count),
+            g.dropped.iter().map(|e| count(&e.stack)).sum(),
+        )
+    })
+}
+
 /// The game's own chest, through the integrated server: whatever is clicked, closing the chest in the
 /// same tick ends with the same stacks in creative as in survival, and the client shows them.
 #[test]
@@ -242,26 +421,7 @@ fn a_click_and_a_close_in_one_tick_keep_every_item() {
         return;
     }
     with_client_game(|game| {
-        game.settings.render_distance = 2;
-        game.settings.simulation_distance = 2;
-        let options = horizon_client::title::WorldOptions {
-            world_type: horizon_client::save::WorldPreset::Flat,
-            ..Default::default()
-        };
-        game.open_integrated("close", Some("close"), Some(1), true, Some(&options))
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(120);
-        while !game
-            .remote
-            .as_ref()
-            .is_some_and(|r| r.loaded_sent && !r.level_load.is_active())
-            || game.player.is_none()
-        {
-            assert!(Instant::now() < deadline, "the world never loaded");
-            client_tick(game);
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        game.integrated.as_ref().unwrap().export_clock(true);
+        open_integration(game, "close");
 
         let mut wrong = Vec::new();
         for mode in ["survival", "creative"] {
@@ -581,5 +741,32 @@ fn a_survival_click_is_no_edit_once_in_creative() {
         set_creative(game, true);
         game.remote_send_state(0);
         assert_eq!(sent(game, &mut reader), (vec![], 1));
+    });
+}
+
+/// A mode notification reaches the picker before the returned slot or an
+/// outstanding click's cursor packet; even a click then cannot spend that copy.
+#[test]
+#[ignore = "requires prepared vanilla data"]
+fn creative_click_before_cursor_recovery_cannot_copy_the_stack() {
+    with_game(|game| {
+        let (mut reader, _writer) = connect_menu_test(game);
+        join(game);
+        open_window(game, 12);
+        escape(game);
+        game.set_mode_id(0);
+        set_creative(game, false);
+        game.screen = Screen::Inventory;
+        assert!(game.menu_ops(&[(Some(0), 1, Input::Pickup)]));
+        let held = game.to_network(&game.carried);
+        game.set_mode_id(1);
+        set_creative(game, true);
+        assert_eq!(cursor_count(game), 0);
+        game.handle_packet(C::SetCursorItem(play::SetCursorItem { item: held }))
+            .unwrap();
+        assert!(game.menu_ops(&[(Some(1), 0, Input::Pickup)]));
+        game.remote_send_state(0);
+        assert_eq!(sent(game, &mut reader), (vec![], 1));
+        assert!(game.inventory[1].is_none());
     });
 }
