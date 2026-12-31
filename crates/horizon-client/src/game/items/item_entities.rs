@@ -303,6 +303,14 @@ impl Game<'_> {
             age_is_ticked,
             &|stack| game.borrow().item_merge_limit(stack),
             &|into, from| {
+                // `ItemEntity.isMergable` asks `isAlive`: not one a mod removed, still listed.
+                let removed = |id| {
+                    game.borrow()
+                        .target_removed(&super::commands::Target::Item(id))
+                };
+                if removed(into.id) || removed(from.id) {
+                    return false;
+                }
                 let mut canceled = false;
                 game.borrow_mut().native_item_entity_merge(
                     dimension,

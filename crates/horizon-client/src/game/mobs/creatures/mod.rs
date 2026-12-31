@@ -2115,6 +2115,8 @@ impl Game<'_> {
             self.tick_skeleton_traps();
             self.guardian_bubbles();
             self.villager_reputation_tick();
+            // No mob takes an item that a mod removed while the mobs ticked.
+            self.native_removals_flush();
             self.villager_item_sense();
             self.villager_pickups();
             laps.lap("creature_villagers");
@@ -2288,6 +2290,7 @@ impl Game<'_> {
         self.drain_entity_inside();
         self.tick_fangs();
         laps.lap("creature_projectiles");
+        self.native_removals_flush();
         self.tick_allays();
         self.tick_pandas();
         self.tick_foxes();

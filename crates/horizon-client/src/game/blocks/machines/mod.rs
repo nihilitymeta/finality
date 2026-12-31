@@ -14,6 +14,8 @@ mod contents_changed_tests;
 mod crafter;
 #[cfg(test)]
 mod faces_follow_facing_tests;
+#[cfg(test)]
+mod finality_removed_items_tests;
 pub(in crate::game) mod native_energy;
 pub(in crate::game) mod native_fluids;
 pub(in crate::game) mod native_items;
@@ -2407,6 +2409,8 @@ impl Game<'_> {
                     && hi.z > min[2]
             })
             .filter(|&i| !self.quarantine_holds(&self.dropped[i].stack))
+            // Removed by a mod, and still listed until the next sweep.
+            .filter(|&i| !self.target_removed(&super::commands::Target::Item(self.dropped[i].id)))
             .collect();
         meeting.sort_by_key(|&i| {
             let item = &self.dropped[i];
