@@ -47,7 +47,7 @@ pub(super) enum Event {
     /// The game's description arrived after that search went without it: the page is asked again.
     Described(u64, usize),
     Progress(String, f32),
-    Done(Result<String, String>, bool),
+    Done(Result<String, String>, bool, Option<PathBuf>),
     ConfirmPack {
         title: String,
         reason: String,
@@ -59,7 +59,7 @@ pub(super) enum Event {
     /// A Java mod's check: its jar read, or why it couldn't be.
     Checked((SourceId, String), Result<Box<Check>, String>),
     /// The search generation spans all pages, including when More beats a download.
-    About(Weak<()>, String, Option<horizon::fit::About>),
+    About(Weak<()>, String, Option<Box<horizon::fit::About>>),
     /// Registry files taken down that the launcher turned off.
     TakenDown(Vec<String>),
     /// What the automatic updates did (`horizon::auto`).
@@ -597,10 +597,27 @@ impl Mods {
         self.about.clear();
     }
 
+    pub(super) fn refresh_language(&mut self) {
+        for about in self.about.values_mut().flatten() {
+            about.refresh_language();
+        }
+        self.results_list.reset();
+        if let Some(open) = &self.browse.open {
+            open.version_list.reset();
+        }
+    }
+
     /// One project's answer from the check started as `search`; a replaced check's is dropped.
     fn found_about(&mut self, search: &Weak<()>, id: String, about: Option<horizon::fit::About>) {
         if search.upgrade().is_some() {
-            self.about.insert(id, about);
+            // The search could have started in a different language.
+            self.about.insert(
+                id,
+                about.map(|mut about| {
+                    about.refresh_language();
+                    about
+                }),
+            );
             self.results_list.reset();
         }
     }
@@ -1100,6 +1117,7 @@ impl Launcher {
         let mut to_check = Vec::new();
         let mut loaded = Vec::new();
         let mut done = false;
+        let mut installed_registry_pack = None;
         if self.mods.reload_pending {
             self.reload_installed_async(cx);
         }
@@ -1156,11 +1174,14 @@ impl Launcher {
                         busy.2 = f;
                     }
                 }
-                Event::Done(result, modpack) => {
+                Event::Done(result, modpack, registry_pack) => {
                     done = true;
                     m.busy = None;
                     if let Ok(said) = &result {
                         crate::glass_toast::say(said.clone());
+                        if registry_pack.is_some() {
+                            installed_registry_pack = registry_pack;
+                        }
                     }
                     m.message = Some(result);
                     m.reload_pending = true;
@@ -1235,9 +1256,10 @@ impl Launcher {
                     m.results_list.reset();
                 }
                 Event::Loaded(l) => loaded.push(l),
-                Event::About(search, id, about) => m.found_about(&search, id, about),
+                Event::About(search, id, about) => m.found_about(&search, id, about.map(|a| *a)),
                 Event::AutoUpdated(lines) => {
                     if !lines.is_empty() {
+                        done = true;
                         m.report = Some(lines.join("\n"));
                         m.message = m.report.clone().map(Ok);
                         m.reload_pending = true;
@@ -1245,12 +1267,17 @@ impl Launcher {
                     }
                 }
                 Event::TakenDown(lines) => {
+                    done = true;
                     m.report = Some(lines.join("\n"));
                     m.message = m.report.clone().map(Ok);
                     m.reload_pending = true;
                     m.installed_list.reset();
                 }
             }
+        }
+        if let Some(work) = installed_registry_pack {
+            self.reload_instances();
+            self.open_registry_pack_home(&work);
         }
         // `HORIZON_LAUNCHER_PROJECT=<slug>` (with `HORIZON_LAUNCHER_PAGE=mods`): opens that
         // project's page once a search finds it, for screenshots. Once per run, kept in a flag
@@ -1279,6 +1306,7 @@ impl Launcher {
         }
         self.mods_check(to_check);
         if done {
+            self.recheck_held();
             // Home may already have read these lists before the browser installed a pack.
             self.world_packs.reread();
             self.game_packs.stale();
@@ -1393,7 +1421,10 @@ impl Launcher {
                 if about.as_ref().is_some_and(|a| a.checking) {
                     gaps.push(id.clone());
                 }
-                if tx.send(Event::About(discovery.clone(), id, about)).is_err() {
+                if tx
+                    .send(Event::About(discovery.clone(), id, about.map(Box::new)))
+                    .is_err()
+                {
                     return;
                 }
             }
@@ -1406,7 +1437,10 @@ impl Launcher {
                     break;
                 }
                 let about = browser.as_ref().and_then(|b| b.about(&id, true));
-                if tx.send(Event::About(discovery.clone(), id, about)).is_err() {
+                if tx
+                    .send(Event::About(discovery.clone(), id, about.map(Box::new)))
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -1430,13 +1464,17 @@ impl Launcher {
             let browser = horizon::fit::Browser::new(Some(&instance)).ok();
             let about = browser.as_ref().and_then(|b| b.about(&id, false));
             let gap = about.as_ref().is_some_and(|a| a.checking);
-            let _ = tx.send(Event::About(discovery.clone(), id.clone(), about));
+            let _ = tx.send(Event::About(
+                discovery.clone(),
+                id.clone(),
+                about.map(Box::new),
+            ));
             if let Some(browser) = browser.filter(|_| gap && discovery.strong_count() > 0) {
                 browser.prepare();
                 let _ = tx.send(Event::About(
                     discovery,
                     id.clone(),
-                    browser.about(&id, true),
+                    browser.about(&id, true).map(Box::new),
                 ));
             }
         });
@@ -1534,6 +1572,7 @@ impl Launcher {
                 )
             }),
         });
+        self.recheck_held();
     }
 
     /// Checks the Java mods among `found` that aren't checked yet, a few at a time, on threads:
@@ -1805,7 +1844,7 @@ impl Launcher {
                 .trim()
                 .to_string()),
             };
-            let _ = tx.send(Event::Done(result, false));
+            let _ = tx.send(Event::Done(result, false, None));
         });
     }
 
@@ -1945,6 +1984,7 @@ impl Launcher {
                 }
             };
             let mut modpack = false;
+            let mut registry_pack = None;
             let result = browser::source(source)
                 .ok_or_else(|| trf("{source} isn't set up.", &[("source", source.label())]))
                 .and_then(|source| {
@@ -1993,22 +2033,16 @@ impl Launcher {
                     modpack = p.kind == PackKind::Modpack;
                     if modpack && p.source == SourceId::Horizon {
                         let pack = horizon::pack::install(&p.id, &progress)?;
+                        registry_pack = Some(pack.work.clone());
                         if let Some(url) = &p.icon {
                             horizon_launcher::instances::adopt_icon(
                                 &horizon::pack::home(&pack.work),
                                 url,
                             );
                         }
-                        let mut text = trf(
-                            "Installed {pack} {version} as its own profile with {mods}, each \
-                             checked. Play it from the list above.",
-                            &[
-                                ("pack", &pack.name),
-                                ("version", &pack.version),
-                                ("mods", &pack.mods.join(", ")),
-                            ],
-                        )
-                        .to_string();
+                        let instance = format!("{} {}", pack.name, pack.version);
+                        let mut text =
+                            trf("Installed in {instance}", &[("instance", &instance)]).to_string();
                         if !pack.held_off.is_empty() {
                             text.push_str(&format!(
                                 " {}",
@@ -2136,7 +2170,7 @@ impl Launcher {
                     }
                     Ok(pack_install_notice(p.kind, p.source, &mods))
                 });
-            let _ = tx.send(Event::Done(result, modpack));
+            let _ = tx.send(Event::Done(result, modpack, registry_pack));
         });
     }
 
@@ -2385,6 +2419,7 @@ impl Launcher {
         .map(|e| trf("Removed {name}.", &[("name", &e.title)]));
         if let Ok(said) = &removed {
             crate::glass_toast::say(said.clone());
+            self.instance_mods_changed();
         }
         self.mods.message = Some(removed.clone());
         self.mods.reload_installed();
@@ -3202,7 +3237,7 @@ impl Launcher {
                 right = right.child(install);
             }
             let mut by = Vec::new();
-            by.extend(p.built_for.clone());
+            by.extend(p.built_for());
             if !p.author.is_empty() {
                 by.push(trf("by {author}", &[("author", &p.author)]));
             }

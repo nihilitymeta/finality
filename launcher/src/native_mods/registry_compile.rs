@@ -20,6 +20,9 @@ fn sibling_link_args() -> Vec<String> {
             "-Wl,--disable-new-dtags".into(),
             "-Wl,-rpath,$ORIGIN".into(),
         ]
+    } else if cfg!(target_os = "android") {
+        // Its loader ignores the old tag.
+        vec!["-Wl,-rpath,$ORIGIN".into()]
     } else if cfg!(target_os = "macos") {
         vec!["-Wl,-rpath,@loader_path".into()]
     } else {
@@ -186,11 +189,15 @@ fn stage_shared_libraries(
 }
 
 pub(super) struct Options<'a> {
-    pub consent: Option<&'a dyn Fn(&super::RegistryInventory) -> bool>,
+    pub consent: &'a super::approval::DependencyConsent<'a>,
     pub adapter: &'a Path,
     pub diagnostics: super::Diagnostics,
     pub on_timings: &'a dyn Fn(Option<PathBuf>),
-    /// Gets the mods that take the game's versions of crates they locked at others.
+    /// Told cargo's units done and in all, as its progress bar counts them.
+    pub on_units: &'a dyn Fn(usize, usize),
+    /// Told the steps of copying and patching the game's functions.
+    pub on_step: &'a dyn Fn(super::Step),
+    /// Gets the mods that took other versions than the ones they locked.
     pub moved: &'a std::cell::RefCell<std::collections::BTreeSet<String>>,
 }
 
@@ -501,7 +508,9 @@ pub(super) fn compile(
         projects,
         &sdk,
         options.diagnostics.verbose,
-    )?;
+        options.on_step,
+    )
+    .map_err(Stopped::preparing_patch)?;
     if let Some(patch) = &patch {
         for name in &patch.names {
             let dir = patch.dir.join(name);
@@ -614,9 +623,12 @@ pub(super) fn compile(
     plan.fetch_with_patches(rust, out, &patches, options.diagnostics.verbose)?;
     let metadata = super::registry_inventory::read(rust, out)
         .map_err(|error| plan.explain_resolution(error))?;
-    let lock = super::read_lock(out)?;
+    let mut lock = super::read_lock(out)?;
     let resolved = super::registry_lock::RegistryLock::parse(&lock)?;
     plan.check(&resolved)?;
+    for note in plan.private_changes(&resolved)? {
+        super::append_log(&note)?;
+    }
     let mut game_names = plan.game.game_package_names();
     for registry in patches.values() {
         for name in registry.as_table().expect("validated SDK patches").keys() {
@@ -630,11 +642,11 @@ pub(super) fn compile(
         &plan.game,
     )?;
     let local_macros = metadata.local_macros(&out.join("native-api"))?;
-    let asks = inventory.added_crates > 0 || !local_macros.is_empty();
     inventory.proc_macros.extend(local_macros);
-    if asks && !options.consent.is_some_and(|ask| ask(&inventory)) {
-        return Err(inventory.refusal().into());
-    }
+    inventory.proc_macros.sort_unstable();
+    let asks = inventory.added_crates > 0
+        || !inventory.build_scripts.is_empty()
+        || !inventory.proc_macros.is_empty();
     let shared = stage_shared_libraries(
         out,
         &sdk_root,
@@ -646,9 +658,10 @@ pub(super) fn compile(
     )?;
     if let Some((provider, _)) = &shared {
         // Resolve the new local edges offline. Their addition may not move any pinned
-        // identity or attach new registry edges to the already-approved dependency graph.
+        // identity or attach new registry edges to the validated dependency graph.
         super::registry_inventory::read(rust, out)?;
-        let linked = super::registry_lock::RegistryLock::parse(&super::read_lock(out)?)?;
+        lock = super::read_lock(out)?;
+        let linked = super::registry_lock::RegistryLock::parse(&lock)?;
         if !resolved.unchanged_with_added_local(linked, SHARED) {
             return Err(
                 tr("Sharing registry dependencies changed the pinned package graph").into(),
@@ -662,6 +675,16 @@ pub(super) fn compile(
             },
         );
     }
+    if asks {
+        // Review the final lock consumed by the offline, locked build, including
+        // the shared library package when present.
+        (options.consent)(&inventory, &lock, sdk.commit())?;
+        if super::read_lock(out)? != lock {
+            return Err(
+                tr("Sharing registry dependencies changed the pinned package graph").into(),
+            );
+        }
+    }
     let mut externs = prebuilt::wrapper_externs(&deps)?;
     externs.insert("mod_vocab".into(), prebuilt::library(&deps, "mod_vocab")?);
     for (name, path) in &externs {
@@ -670,6 +693,9 @@ pub(super) fn compile(
     let mut link_args = Vec::new();
     if cfg!(target_os = "linux") {
         link_args.push("-Wl,--disable-new-dtags".into());
+        link_args.push("-Wl,-rpath,$ORIGIN".into());
+    }
+    if cfg!(target_os = "android") {
         link_args.push("-Wl,-rpath,$ORIGIN".into());
     }
     if cfg!(target_os = "macos") {
@@ -701,6 +727,10 @@ pub(super) fn compile(
     if options.diagnostics.timings {
         clear_stale_timing_report(target_dir);
     }
+    // Cargo draws its bar only on a terminal unless told to; into a pipe it needs a width too.
+    command
+        .env("CARGO_TERM_PROGRESS_WHEN", "always")
+        .env("CARGO_TERM_PROGRESS_WIDTH", "80");
     let wrapper = compiler_plan(rust, game, bindings);
     wrapper.configure(&mut command, &out.join("rustc-plan.json"), options.adapter)?;
     let messages = out.join("cargo-messages.jsonl");
@@ -711,10 +741,16 @@ pub(super) fn compile(
         command,
         tr("Compiling registry mod libraries"),
         verbose,
-        |_| {},
+        |line| {
+            for event in super::parse_cargo(line) {
+                if let super::Cargo::Progress(done, total) = event {
+                    (options.on_units)(done, total);
+                }
+            }
+        },
         |stdout| {
             streamed = Some(super::registry_runtime::Outputs::stream(
-                std::io::BufReader::new(stdout),
+                stdout,
                 &mut messages_file,
                 |rendered| {
                     if verbose {
@@ -726,6 +762,9 @@ pub(super) fn compile(
     );
     if options.diagnostics.timings {
         (options.on_timings)(timing_report_path(target_dir));
+    }
+    if matches!(&result, Err(failure) if failure.error == super::CANCELLED) {
+        return Err(super::CANCELLED.to_string().into());
     }
     let outputs = match (streamed.transpose(), &result) {
         (Ok(Some(outputs)), _) => outputs,
@@ -826,7 +865,7 @@ pub(super) fn compile(
             runtime.push(library);
         }
     }
-    if cfg!(target_os = "linux") {
+    if cfg!(any(target_os = "linux", target_os = "android")) {
         super::registry_runtime::shadows(&runtime[sdk_libraries..], &game_libraries)?;
     }
     Ok((binary, runtime))
@@ -1283,13 +1322,19 @@ mod tests {
             &declared,
             &resolution,
             Options {
-                consent: Some(&|inventory| {
+                consent: &|inventory, _, _| {
                     eprintln!("{}\n{}", inventory.label(), inventory.detail());
-                    approve
-                }),
+                    if approve {
+                        Ok(())
+                    } else {
+                        Err(inventory.refusal())
+                    }
+                },
                 adapter: &adapter,
                 diagnostics: super::super::Diagnostics::default(),
                 on_timings: &|_| {},
+                on_units: &|_, _| {},
+                on_step: &|_| {},
                 moved: &Default::default(),
             },
         );

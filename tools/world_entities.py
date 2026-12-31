@@ -69,7 +69,7 @@ def chunks(path):
     try:
         if path.stat().st_size < 8192:
             raise ValueError('truncated region header')
-        for pos, raw in anvil_dump.region_payloads(path):
+        for pos, raw in anvil_dump.region_payloads(path, require_complete_locations=True):
             f = io.BytesIO(raw)
             if f.read(1) != b'\x0a':
                 raise ValueError(f'chunk {pos} has no NBT compound root')

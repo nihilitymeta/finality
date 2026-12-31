@@ -141,6 +141,60 @@ class EntityConservation(unittest.TestCase):
                 self.assertEqual({e['kind']: e['persistent'] for e in counted},
                                  {'marker': True, 'armor_stand': True, 'item': False})
 
+    def test_incomplete_occupied_locations_cannot_publish_a_census(self):
+        def chunk(uuid):
+            kind = b'minecraft:armor_stand'
+            data = (b'\x0a\x00\x00\x09\x00\x08Entities\x0a\x00\x00\x00\x01'
+                    b'\x08\x00\x02id' + struct.pack('>H', len(kind)) + kind
+                    + b'\x0b\x00\x04UUID' + struct.pack('>5I', 4, uuid, 0, 0, 0) + b'\x00\x00')
+            return (struct.pack('>IB', len(data) + 1, 3) + data).ljust(4096, b'\0')
+
+        def run(*args, tool=we.__file__):
+            return subprocess.run([sys.executable, str(tool), *map(str, args)],
+                                  capture_output=True, text=True, timeout=15)
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            world = root / 'world'
+            entities = world / 'entities'
+            entities.mkdir(parents=True)
+            region = entities / 'r.0.0.mca'
+            snapshot = root / 'before.json'
+            after = root / 'after.json'
+            header = bytearray(8192)
+            struct.pack_into('>II', header, 0, 513, 769)
+            region.write_bytes(header + chunk(1) + chunk(2))
+            complete = run('count', world, '--json', snapshot)
+            self.assertEqual(complete.returncode, 0, complete.stderr)
+            before_bytes = snapshot.read_bytes()
+            # A genuinely empty second slot is valid, and the original complete census notices the loss.
+            struct.pack_into('>I', header, 4, 0)
+            region.write_bytes(header + chunk(1) + chunk(2))
+            empty = run('count', world, '--json', after)
+            self.assertEqual(empty.returncode, 0, empty.stderr)
+            comparison = run('compare', snapshot, after)
+            self.assertEqual(comparison.returncode, 1, comparison.stderr)
+            self.assertEqual(json.loads(comparison.stdout)['lost'], 1)
+            for location in (1, 768):
+                with self.subTest(location=location):
+                    struct.pack_into('>I', header, 4, location)
+                    region.write_bytes(header + chunk(1) + chunk(2))
+                    missing = root / f'invalid-{location}.json'
+                    rejected = run('count', world, '--json', missing)
+                    self.assertEqual(rejected.returncode, 1, rejected.stdout + rejected.stderr)
+                    self.assertIn(region.name, rejected.stderr)
+                    self.assertIn('(1, 0)', rejected.stderr)
+                    self.assertFalse(missing.exists())
+                    existing = run('count', world, '--json', snapshot)
+                    self.assertEqual(existing.returncode, 1, existing.stdout + existing.stderr)
+                    self.assertEqual(snapshot.read_bytes(), before_bytes)
+                    # Inspection remains intentionally permissive, unlike a complete census.
+                    listing = run(region, tool=we.anvil_dump.__file__)
+                    self.assertEqual(listing.returncode, 0, listing.stderr)
+                    self.assertEqual(json.loads(listing.stdout), [[0, 0]] if location == 1 else [[0, 0], [1, 0]])
+                    with self.assertRaises(ValueError):
+                        list(we.anvil_dump.region_payloads(region, strict_inline=True))
+
     def test_external_entity_chunks_are_counted_and_missing_sidecars_fail(self):
         tool = Path(we.__file__)
 

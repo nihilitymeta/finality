@@ -533,6 +533,7 @@ fn spawn_test_falling_block(
     at: Vec3,
 ) {
     game.falling.push(Box::new(crate::game::FallingBlock {
+        random: crate::game::FallingBlock::initial_random().0,
         on_ground: false,
         support: Default::default(),
         attachment_lifetime: Default::default(),
@@ -685,13 +686,42 @@ fn check_falling_blocks_and_camera_vehicle_chain() {
                 Some(falling_id as i32),
                 "nearer falling block wins over farther primed TNT"
             );
+            // A falling block consumes the click without resetting attack charge.
+            game.attack_ticks = 20;
+            assert!(game.attack());
+            assert_eq!(game.attack_ticks, 20);
+
+            // The next click must see the moved TNT and reset the charge.
             game.tnts[0].position.z = 4.8;
             assert_eq!(
                 game.pick_entity_hit_at().and_then(|(_, target)| target),
                 Some(tnt_id as i32),
                 "nearer primed TNT wins over farther falling block"
             );
+            assert!(game.attack());
+            assert_eq!(game.attack_ticks, 0);
             game.remove_entity(tnt_id as i32);
+
+            // A block a size answer made wider than the reach is picked by its box,
+            // however far off its position is.
+            game.falling.update(0, |f| {
+                let vanilla = f.vanilla_dims();
+                f.position.z = 15.5;
+                f.size_answer = Some(horizon_client::pose::SizeAnswer {
+                    pose: mod_api::Pose::Standing,
+                    vanilla,
+                    size: Some([22.0, vanilla[1], vanilla[2]]),
+                });
+            });
+            assert_eq!(
+                game.pick_entity_hit_at().and_then(|(_, target)| target),
+                Some(falling_id as i32),
+                "a resized block is picked from beyond the reach"
+            );
+            game.falling.update(0, |f| {
+                f.position.z = 5.5;
+                f.size_answer = None;
+            });
 
             // Occluded by a wall in front.
             game.world.set(0, 65, 4, stone).unwrap();
@@ -843,7 +873,7 @@ fn check_falling_blocks_and_camera_vehicle_chain() {
                         index: 0,
                     },
                 );
-                r.camera = Some(903);
+                r.camera = Some(crate::game::remote_camera::ServerCamera::Entity(903));
             }
             assert_eq!(
                 game.remote_object_hit(true).map(|h| h.id),

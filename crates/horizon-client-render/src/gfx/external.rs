@@ -14,7 +14,7 @@
 //! terrain seen from the light. Vanilla's path never asks, so it never computes shadow
 //! visibility.
 
-use super::prepass_tune::Key;
+use super::tune::Key;
 use glam::{Vec3, Vec4};
 use horizon_shader_api::stages::GROUP;
 
@@ -163,6 +163,10 @@ pub trait ExternalPipeline: Send + std::any::Any {
     fn entity_layers(&self) -> Option<EntityLayers<'_>> {
         None
     }
+    /// Whether this pack opts into replacing the tiled End skybox.
+    fn replaces_end_sky(&self) -> bool {
+        false
+    }
     /// Its sky in the world pass. False when it has none, for the engine's own.
     fn draw_sky(&self, _pass: &mut wgpu::RenderPass<'_>) -> bool {
         false
@@ -217,6 +221,8 @@ pub struct Refused {
 pub struct Capabilities {
     /// It draws a shadow map from the engine's shadow lists ([`ShadowView`]).
     pub shadow: bool,
+    /// Its shadow map can be reused between frames.
+    pub shadow_keepable: bool,
     /// Entities cast into that shadow map (`[shadow] entities_option`): they then draw no
     /// round shadow of vanilla's.
     pub entity_shadow: bool,
@@ -602,6 +608,8 @@ pub struct Near<'a> {
     pub base: u32,
     pub quads: u32,
     pub origin: [f32; 3],
+    /// Packed UV step and fade, shared with the regular terrain draw.
+    pub section_w: f32,
 }
 
 /// Sets the pipeline of the entity stream's ordinary quads, or of the `retained` block

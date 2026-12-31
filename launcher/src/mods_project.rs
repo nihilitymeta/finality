@@ -115,7 +115,7 @@ pub(super) struct Opened {
     details: Option<Result<Arc<Details>, String>>,
     versions: Option<Result<Arc<[ProjectVersion]>, String>>,
     pub(super) pack_review: Option<Result<browser::installed::PackReview, String>>,
-    version_list: cull::Cull,
+    pub(super) version_list: cull::Cull,
     checked_versions: HashMap<String, horizon_port_pack::check::Verdict>,
     /// The gallery image shown large.
     shot: usize,
@@ -252,7 +252,7 @@ impl FilterSections {
 /// Why nothing of `source` loads: this launcher has no way to ask it.
 fn unavailable(source: SourceId) -> String {
     match source {
-        SourceId::CurseForge => tr(browser::CURSEFORGE_SOON).into(),
+        SourceId::CurseForge => tr(browser::CURSEFORGE_UNAVAILABLE).into(),
         _ => trf("{source} isn't set up.", &[("source", source.label())]),
     }
 }

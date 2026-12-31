@@ -26,8 +26,10 @@ pub mod mod_recipes;
 pub mod native_hooks;
 #[cfg(test)]
 mod ragged_pattern_tests;
+mod recipe_list;
 #[cfg(test)]
 mod registration_tests;
+pub use recipe_list::RecipeList;
 mod remainders;
 mod repair_item;
 #[path = "crafting/shapeless_matching.rs"]
@@ -100,7 +102,9 @@ pub(crate) fn template_count(v: &Value) -> Option<u32> {
 }
 impl Template {
     pub(crate) fn parse(v: &Value) -> Option<Self> {
-        let components = v.get("components").map(json_tag);
+        let components = v
+            .get("components")
+            .map(crate::item_data::components_json_to_tag);
         let (damage, extra) = crate::item_data::decode_components(components.as_ref());
         Some(Self {
             item: horizon_world::loot::recipe_result_id(v).map(Arc::from),
@@ -196,17 +200,7 @@ fn assembly_components(stack: &ItemStack) -> Tag {
 }
 /// A JSON recipe value as the NBT a component codec reads.
 pub(crate) fn json_tag(v: &Value) -> Tag {
-    match v {
-        Value::Null => Tag::End,
-        Value::Bool(b) => Tag::Byte(i8::from(*b)),
-        Value::Number(n) => match n.as_i64() {
-            Some(i) => i32::try_from(i).map_or(Tag::Long(i), Tag::Int),
-            None => Tag::Double(n.as_f64().unwrap_or(0.0).to_bits()),
-        },
-        Value::String(s) => Tag::String(s.as_str().into()),
-        Value::Array(a) => Tag::List(a.iter().map(json_tag).collect()),
-        Value::Object(o) => Tag::compound(o.iter().map(|(k, v)| (k.as_str(), json_tag(v)))),
-    }
+    crate::item_data::item_json_to_tag(v)
 }
 #[derive(Clone, Debug)]
 pub enum Recipe {
@@ -1435,8 +1429,8 @@ pub struct Recipes {
     /// Decoded read-only recipes, retained for their serializers when synchronizing.
     pub mod_read_only: Vec<(String, mod_kinds::ModRecipe)>,
     mod_crafting: bool,
-    pub crafting: Vec<(String, Recipe)>,
-    pub cooking: Vec<Cooking>,
+    pub crafting: RecipeList<(String, Recipe)>,
+    pub cooking: RecipeList<Cooking>,
     /// Every effective recipe's file, by recipe type (`minecraft:smelting`,
     /// `mymod:crusher`), in file order: data packs merged, load conditions held.
     pub by_type: HashMap<String, std::sync::Arc<[crate::crafting::RecipeSnapshot]>>,
@@ -1688,9 +1682,25 @@ impl ResolvedSources {
         overlay: &PackOverlay,
         context: &horizon_world::native_load_context::LoadContext,
     ) -> Result<Self> {
+        Self::load_checked(root, overlay, context, Default::default())
+    }
+
+    /// Initial load reuses the mod recipes already read and checked for this overlay.
+    pub fn load_checked(
+        root: &Path,
+        overlay: &PackOverlay,
+        context: &horizon_world::native_load_context::LoadContext,
+        checked: horizon_items::recipe_sources::CheckedRecipes,
+    ) -> Result<Self> {
         let context = context.with_fluid_tags(horizon_items::items::fluid_tag_list(root, overlay)?);
         let mut errors = Vec::new();
-        let mut files = horizon_items::recipe_sources::collect_sources(root, overlay, &mut errors)?;
+        let mut files = horizon_items::recipe_sources::collect_checked_as(
+            root,
+            overlay,
+            &mut errors,
+            checked,
+            shared_file,
+        )?;
         files.retain(|(name, file)| {
             let Some(kind) = file["type"].as_str() else {
                 errors.push(format!(
@@ -1730,11 +1740,15 @@ impl ResolvedSources {
                 .iter()
                 .map(|(name, file)| (name.as_str(), file["type"].as_str())),
         )?;
+        let sources = sources
+            .into_iter()
+            .map(|(name, file)| (name, shared_file(file)))
+            .collect();
         Self::resolve_checked(sources, context, Vec::new())
     }
 
     fn resolve_checked(
-        mut sources: Vec<(String, Value)>,
+        mut sources: Vec<(String, Arc<Value>)>,
         context: &horizon_world::native_load_context::LoadContext,
         errors: Vec<String>,
     ) -> Result<Self> {
@@ -1744,7 +1758,7 @@ impl ResolvedSources {
         let recipes = sources
             .into_iter()
             .filter_map(|(name, file)| {
-                let mut resolved = file.clone();
+                let mut resolved = (*file).clone();
                 let parsed_here = resolved["type"]
                     .as_str()
                     .is_some_and(|t| t.starts_with("minecraft:"));
@@ -1794,7 +1808,6 @@ impl ResolvedSources {
                         );
                     }
                 }
-                let file = shared_file(&name, file);
                 let resolved = if changed {
                     Arc::new(resolved)
                 } else {
@@ -1816,23 +1829,38 @@ impl ResolvedSources {
     }
 }
 
-/// `file`, or the copy another live load already holds: an integrated game
-/// loads the recipes for its window and for its server.
-fn shared_file(name: &str, file: Value) -> Arc<Value> {
-    static FILES: std::sync::Mutex<BTreeMap<String, std::sync::Weak<Value>>> =
+/// The window, server and a reload can all hold different versions of one
+/// recipe. Index by content so a changed file doesn't displace a live version.
+/// A hash can match several files (for example, 0.0 and -0.0). Check each one.
+fn shared_file(file: Value) -> Arc<Value> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    type Candidates = Vec<std::sync::Weak<Value>>;
+    static FILES: std::sync::Mutex<BTreeMap<u64, Candidates>> =
         std::sync::Mutex::new(BTreeMap::new());
+    let mut hash = DefaultHasher::new();
+    file.hash(&mut hash);
+    let key = hash.finish();
     let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(held) = files.get(name).and_then(std::sync::Weak::upgrade)
-        && same_file(&held, &file)
+    if let Some(held) = files
+        .get(&key)
+        .into_iter()
+        .flatten()
+        .filter_map(std::sync::Weak::upgrade)
+        .find(|held| same_file(held, &file))
     {
         return held;
     }
     let file = Arc::new(file);
-    // Now and then, forget the names that nothing holds any more.
+    // Periodically retire entries whose last load has gone away.
     if files.len().is_power_of_two() {
-        files.retain(|_, held| held.strong_count() > 0);
+        files.retain(|_, candidates| {
+            candidates.retain(|held| held.strong_count() > 0);
+            !candidates.is_empty()
+        });
     }
-    files.insert(name.to_owned(), Arc::downgrade(&file));
+    let candidates = files.entry(key).or_insert_with(|| Vec::with_capacity(1));
+    candidates.retain(|held| held.strong_count() > 0);
+    candidates.push(Arc::downgrade(&file));
     file
 }
 
@@ -1890,8 +1918,8 @@ impl Recipes {
         Self {
             mod_read_only: Vec::new(),
             mod_crafting: false,
-            crafting: Vec::new(),
-            cooking: Vec::new(),
+            crafting: Vec::new().into(),
+            cooking: Vec::new().into(),
             by_type: HashMap::new(),
             meta: HashMap::new(),
             items: Default::default(),
@@ -1905,11 +1933,7 @@ impl Recipes {
 
     /// `RecipeManager.byKey`: look up a crafting recipe by its id name.
     pub fn recipe(&self, name: &str) -> Option<&Recipe> {
-        let bare = name.strip_prefix("minecraft:").unwrap_or(name);
-        self.crafting
-            .iter()
-            .find(|(n, _)| n == name || n == bare)
-            .map(|(_, r)| r)
+        self.crafting.hinted(name).map(|(_, recipe)| recipe)
     }
 
     pub fn load(
@@ -2365,8 +2389,8 @@ impl Recipes {
             mod_read_only,
             mod_crafting: !mod_api::__private::parts_installation::crafting_recipe_kinds()
                 .is_empty(),
-            crafting,
-            cooking,
+            crafting: crafting.into(),
+            cooking: cooking.into(),
             by_type: by_type
                 .into_iter()
                 .map(|(kind, files)| (kind, files.into()))
@@ -2476,7 +2500,7 @@ impl Recipes {
         size: usize,
     ) -> bool {
         let name = id.trim_start_matches("minecraft:");
-        let Some((_, recipe)) = self.crafting.iter().find(|(n, _)| n == name) else {
+        let Some(recipe) = self.crafting.exact(name) else {
             return false;
         };
         if let Recipe::Mod(recipe) = recipe {
@@ -2497,10 +2521,10 @@ impl Recipes {
     /// an unknown id, an empty placement when it is impossible to place.
     pub fn placement(&self, id: &str) -> Option<Placement> {
         let name = id.trim_start_matches("minecraft:");
-        if let Some(c) = self.cooking.iter().find(|c| c.id == name) {
+        if let Some(c) = self.cooking.exact(name) {
             return Some(Placement::of(vec![Some(c.ingredient.clone())], None));
         }
-        let (_, recipe) = self.crafting.iter().find(|(n, _)| n == name)?;
+        let recipe = self.crafting.exact(name)?;
         Some(match recipe {
             Recipe::Shaped {
                 width,
@@ -2546,7 +2570,7 @@ impl Recipes {
     /// (`RecipeAccess.byKey`). `id` with or without the `minecraft:` namespace.
     pub fn cooking_recipe(&self, id: &str) -> Option<&Cooking> {
         let id = id.strip_prefix("minecraft:").unwrap_or(id);
-        self.cooking.iter().find(|c| c.id == id)
+        self.cooking.exact(id)
     }
     /// The mod-created sets of this load, with fully qualified keys.
     pub fn custom_property_sets(&self) -> impl Iterator<Item = (&str, &HashSet<String>)> {
@@ -3174,7 +3198,7 @@ pub(crate) mod tests {
                     .get("minecraft:custom_data")
                     .unwrap()
                     .get("rule"),
-                Some(&Tag::Int(1))
+                Some(&Tag::Byte(1))
             );
         }
     }
@@ -3425,12 +3449,12 @@ pub(crate) mod tests {
                 experience: 0.1,
                 time: 200,
             })
-            .collect();
+            .collect::<Vec<_>>();
         Recipes {
             mod_read_only: Vec::new(),
             mod_crafting: false,
-            crafting: Vec::new(),
-            cooking,
+            crafting: Vec::new().into(),
+            cooking: cooking.into(),
             by_type: HashMap::new(),
             meta: HashMap::new(),
             items: Default::default(),
@@ -3441,6 +3465,92 @@ pub(crate) mod tests {
             property_additions: PropertyAdditions::default(),
         }
     }
+    #[test]
+    fn recipe_ids_keep_the_first_matching_spelling_after_edits() {
+        let mut recipes = Recipes::empty();
+        for (id, count) in [
+            ("mod:other", 1),
+            ("oak", 2),
+            ("minecraft:oak", 3),
+            ("oak", 4),
+        ] {
+            recipes.crafting.push((
+                id.into(),
+                Recipe::Shapeless {
+                    ingredients: vec![ingredient(&["minecraft:oak_log"])],
+                    result: Template::parse(
+                        &serde_json::json!({"id":"minecraft:stick","count":count}),
+                    )
+                    .unwrap(),
+                },
+            ));
+        }
+        let grid = [Some(ItemStack::new("minecraft:oak_log", 1))];
+        let check = |recipes: &Recipes| {
+            for id in [
+                "mod:other",
+                "oak",
+                "minecraft:oak",
+                "minecraft:minecraft:oak",
+                "missing",
+            ] {
+                let bare = id.strip_prefix("minecraft:").unwrap_or(id);
+                let first = recipes.crafting.iter().find(|(n, _)| n == id || n == bare);
+                assert_eq!(
+                    recipes.recipe(id).map(std::ptr::from_ref),
+                    first.map(|(_, r)| std::ptr::from_ref(r)),
+                    "{id}"
+                );
+                let (name, stack) = recipes
+                    .find_hinted(lc(), Crafter::NOBODY, &grid, 1, Some(id), &|_| None)
+                    .unwrap();
+                let (expected, recipe) = first.unwrap_or(&recipes.crafting[0]);
+                let Recipe::Shapeless { result, .. } = recipe else {
+                    unreachable!()
+                };
+                assert_eq!(
+                    (name, stack.count),
+                    (expected.as_str(), result.count),
+                    "{id}"
+                );
+            }
+        };
+        check(&recipes);
+        recipes.crafting.swap(1, 2);
+        check(&recipes);
+        recipes.crafting[2].0 = "mod:renamed".into();
+        check(&recipes);
+        assert!(recipes.recipe("mod:renamed").is_some());
+        assert!(recipes.recipe_matches(lc(), "minecraft:minecraft:oak", &grid, 1));
+    }
+
+    #[test]
+    fn cooking_ids_strip_one_prefix_but_placement_strips_all() {
+        let mut recipes = cooking_book();
+        recipes.cooking.truncate(3);
+        for (recipe, id) in recipes
+            .cooking
+            .iter_mut()
+            .zip(["oak", "minecraft:oak", "oak"])
+        {
+            recipe.id = id.into();
+        }
+        for id in ["oak", "minecraft:oak", "minecraft:minecraft:oak", "missing"] {
+            let bare = id.strip_prefix("minecraft:").unwrap_or(id);
+            let expected = recipes.cooking.iter().find(|c| c.id == bare);
+            assert_eq!(
+                recipes.cooking_recipe(id).map(|c| &c.ingredient.items),
+                expected.map(|c| &c.ingredient.items),
+                "{id}"
+            );
+        }
+        let placement = recipes.placement("minecraft:minecraft:oak").unwrap();
+        assert_eq!(
+            placement.ingredients[0].items,
+            recipes.cooking[0].ingredient.items
+        );
+    }
+
     #[test]
     fn only_types_outside_minecraft_are_custom() {
         let kind = |json: &str| {
@@ -3883,8 +3993,8 @@ pub(crate) mod tests {
         let recipes = Recipes {
             mod_read_only: Vec::new(),
             mod_crafting: false,
-            crafting: Vec::new(),
-            cooking: Vec::new(),
+            crafting: Vec::new().into(),
+            cooking: Vec::new().into(),
             by_type: HashMap::new(),
             meta: HashMap::new(),
             items: Default::default(),
@@ -4333,9 +4443,8 @@ mod crafting_remainder_tests {
             title: "Original".into(),
             author: "Author".into(),
             generation: 1,
-            resolved: false,
             pages: vec!["page".into()],
-            page_tags: Vec::new(),
+            ..Default::default()
         });
         let grid = [
             Some(book.clone()),
@@ -4429,13 +4538,55 @@ mod shared_file_tests {
     /// A second load shares an unchanged file, and keeps its own when it differs.
     #[test]
     fn loads_share_unchanged_recipe_files() {
-        let first = shared_file("test:shared", serde_json::json!({"type": "a"}));
-        let same = shared_file("test:shared", serde_json::json!({"type": "a"}));
-        let other = shared_file("test:shared", serde_json::json!({"type": "b"}));
+        let first = shared_file(serde_json::json!({"type": "a"}));
+        let same = shared_file(serde_json::json!({"type": "a"}));
+        let other = shared_file(serde_json::json!({"type": "b"}));
         assert!(Arc::ptr_eq(&first, &same));
         assert_eq!((&first["type"], &other["type"]), (&"a".into(), &"b".into()));
-        let zero = shared_file("test:zero", serde_json::json!({"seconds": [0.0]}));
-        let negative = shared_file("test:zero", serde_json::json!({"seconds": [-0.0]}));
+        let zero = shared_file(serde_json::json!({"seconds": [0.0]}));
+        let negative = shared_file(serde_json::json!({"seconds": [-0.0]}));
         assert!(!Arc::ptr_eq(&zero, &negative));
+        assert!(Arc::ptr_eq(&zero, &shared_file((*zero).clone())));
+        assert!(Arc::ptr_eq(&negative, &shared_file((*negative).clone())));
+    }
+
+    #[test]
+    fn a_reload_can_return_to_a_still_live_recipe() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("data/minecraft/recipe")).unwrap();
+        let context = crate::test_resources::server_load();
+        let load = |result: &str| {
+            let recipe = serde_json::json!({
+                "type": "minecraft:crafting_shapeless",
+                "ingredients": ["minecraft:stone"],
+                "result": {"id": result},
+            });
+            let overlay = PackOverlay {
+                files: &[(
+                    "recipe/example:sample".into(),
+                    vec![recipe.to_string().into_bytes()],
+                )],
+                ..PackOverlay::NONE
+            };
+            ResolvedSources::load(root.path(), &overlay, &context).unwrap()
+        };
+        let window = load("example:original");
+        let server = load("example:replacement");
+        let reload = load("example:original");
+        assert_eq!(
+            server.recipes[0].resolved["result"]["id"],
+            "example:replacement"
+        );
+        assert_eq!(
+            window.recipes[0].resolved["result"]["id"],
+            "example:original"
+        );
+        assert!(Arc::ptr_eq(
+            &window.recipes[0].file,
+            &reload.recipes[0].file
+        ));
+        let released = Arc::downgrade(&server.recipes[0].file);
+        drop(server);
+        assert!(released.upgrade().is_none());
     }
 }

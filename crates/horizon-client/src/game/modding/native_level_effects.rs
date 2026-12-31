@@ -62,7 +62,7 @@ pub(in crate::game) enum PendingLevelEffect {
         at: [f64; 3],
     },
     PlayerSound {
-        target: Target,
+        target: PlayerRef,
         sound: String,
         at: [f64; 3],
         volume: f32,
@@ -146,6 +146,11 @@ impl Game<'_> {
                 pitch,
                 source,
             } => {
+                // A transaction can outlive a guest's acting turn. Resolve the listener
+                // now so the old Target::Player cannot play the cue for the next actor.
+                let Some(target) = self.native_player_sound_target(target) else {
+                    return;
+                };
                 let seed = self.world.random.next_long();
                 self.play_sound_to(target, &sound, at, volume, pitch, source, seed);
             }
@@ -586,7 +591,7 @@ mod tests {
             seed: 0,
             max_players: 4,
             integrated: true,
-            levels: game.level_shapes,
+            levels: game.level_shapes.clone(),
             level_seeds: game.levels.runtime.seeds(),
         };
         let settings = LanSettings {

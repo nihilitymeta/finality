@@ -55,6 +55,7 @@ shared = ["common.wgsl"]   # optional: WGSL put before every stage's file, in or
 [sky]                      # each stage is optional, but a pack has at least one
 file = "sky.wgsl"
 clouds = true              # optional: false, an option id (on while non-zero), or { option = "clouds", values = [1] }
+end_sky = false            # true to draw this sky in place of the End's tiled box; the sky setting still applies
 sun = true                 # optional: false when the pack draws its own sun
 moon = true                # optional: false when the pack draws its own moon
 stars = true               # optional: false when the pack draws its own stars
@@ -76,6 +77,10 @@ files = ["pbr.wgsl"]       # optional, on any stage: WGSL put after `shared`, be
 
 [vertex]                   # needs [material]: where corners of terrain are drawn, for the world and the shadow map; shares the material's module
 file = "vertex.wgsl"
+# VertexInput.quad_uv_center.xy is the mean of the four original UVs where .z is 1
+# (solid section pages and displacement grids). Direct vertex buffers, including
+# translucent terrain, have .z = 0. Keep the original position or use a fallback there.
+# VertexInput.block_emission gives the emitted block light level divided by 15.
 
 [frame]                    # optional
 fog = "pack"               # optional: the pack fogs what its stages draw itself (Horizon does under "engine", the default)

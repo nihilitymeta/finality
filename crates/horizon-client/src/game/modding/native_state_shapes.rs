@@ -15,7 +15,7 @@ use mod_api::{BlockShapeKind, LevelReadError, LevelRef};
 
 pub(super) fn loaded_collision_boxes(
     world: &World,
-    collision: &BlockCollisionRegistry<'_>,
+    collision: &BlockCollisionRegistry,
     pos @ [x, y, z]: [i32; 3],
 ) -> Option<Vec<[f64; 6]>> {
     world
@@ -27,7 +27,7 @@ pub(super) fn loaded_collision_boxes(
 /// Shared by `LevelRef::block_shape` (collision) and `LevelHost::collision_shape`.
 pub(super) fn collision_boxes(
     world: &World,
-    collision: &BlockCollisionRegistry<'_>,
+    collision: &BlockCollisionRegistry,
     state: BlockStateId,
     pos: [i32; 3],
 ) -> Vec<[f64; 6]> {
@@ -140,7 +140,10 @@ impl Game<'_> {
         state: BlockStateId,
         [x, y, z]: [i32; 3],
     ) -> Option<&'w horizon_client::containers::PublishedShapes> {
-        if !self.collision.has_block_entity_shapes(state) {
+        // A ghost has no block entity: the one at its position is the server's block's.
+        if !self.collision.has_block_entity_shapes(state)
+            || world.targeted_ghost_at([x, y, z]) == Some(state)
+        {
             return None;
         }
         match world.block_entities.get(&(x, y, z))? {
