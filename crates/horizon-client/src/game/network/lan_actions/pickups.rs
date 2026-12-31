@@ -127,6 +127,10 @@ impl Game<'_> {
         } else {
             mod_api::TriState::Default
         };
+        // Removed by a mod, in its answer or before, and still listed until the next sweep.
+        if self.target_removed(&crate::game::commands::Target::Item(item_id)) {
+            return (0, None);
+        }
         let d = &mut self.dropped[i];
         if !Self::pickup_decision(&mut d.pickup_delay, d.target, uuid, answer) {
             return (0, None);
