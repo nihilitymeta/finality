@@ -2317,6 +2317,10 @@ impl Game<'_> {
         if let Some(host) = self.lan.as_mut() {
             host.settings.force_game_mode = force;
             host.hub.config.force_game_mode = force;
+            let mode = host.hub.config.default_game_mode;
+            self.return_cursors_before_forced(mode);
+        }
+        if let Some(host) = self.lan.as_mut() {
             enforce_guest_game_mode(host, &self.world, self.collision);
         }
     }

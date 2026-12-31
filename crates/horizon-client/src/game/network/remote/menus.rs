@@ -47,6 +47,18 @@ impl Game<'_> {
         }
     }
 
+    /// A late survival prediction correction (or the server's return packet)
+    /// may arrive after the creative picker opens. It is never an item the
+    /// picker can spend: the server still owns it or has already returned it.
+    pub(super) fn receive_server_cursor(&mut self, stack: Option<ItemStack>) {
+        if self.screen != Screen::Creative {
+            if let Some(remote) = self.remote.as_mut() {
+                remote.server_cursor = stack.is_some();
+            }
+            self.carried = stack;
+        }
+    }
+
     /// Receive an inventory mod-slot snapshot over `horizon:menu_extra` (revision 2).
     pub(in crate::game) fn receive_inventory_extra_snapshot(&mut self, data: &[u8]) {
         let snapshot = match horizon_protocol::menu_extra_inventory::decode_snapshot(data) {
@@ -206,6 +218,9 @@ impl Game<'_> {
             threw = dropped;
             Some(true)
         });
+        if let Some(remote) = self.remote.as_mut() {
+            remote.server_cursor = self.carried.is_some();
+        }
         self.send_clicks(container, sent);
         // The pad's own click, and only the pad's: the mouse's split doesn't buzz.
         if self.input_made_pointer_event()
@@ -633,6 +648,9 @@ impl Game<'_> {
         // are stale the moment the window closes.
         self.craft_grid.fill(None);
         self.carried = None;
+        if let Some(remote) = self.remote.as_mut() {
+            remote.server_cursor = false;
+        }
         self.craft_size = 2;
         if let Some(key) = self.container.take() {
             // Server containers stay renderable but lose their copied slots.
@@ -919,6 +937,9 @@ impl Game<'_> {
         self.mod_screen = None;
         self.craft_grid.fill(None);
         self.carried = None;
+        if let Some(remote) = self.remote.as_mut() {
+            remote.server_cursor = false;
+        }
         self.craft_size = 2;
         if let Some(key) = prior_container
             && let Some(entity) = self.world.block_entities.get_mut(&key)

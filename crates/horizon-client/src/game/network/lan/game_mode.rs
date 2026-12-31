@@ -2,7 +2,10 @@
 //! `enforceGameTypeForPlayers`, `IntegratedServer`'s overrides of them, and the
 //! `/defaultgamemode`, world-options and `/publish` paths that apply them.
 use super::{Game, LanHost};
-use horizon_client::{lan::hub::HubConfig, world::World};
+use horizon_client::{
+    lan::{guest::Guest, hub::HubConfig},
+    world::World,
+};
 use horizon_world::block_collision::BlockCollisionRegistry;
 
 /// `MinecraftServer.getForcedGameType`: the mode the server puts the players
@@ -72,6 +75,57 @@ impl Game<'_> {
         self.enforce_game_type_for_players(self.forced_game_type())
     }
 
+    /// A guest is about to become creative: the stack on the cursor of its own inventory goes back
+    /// as when the menu closes, so that the creative screen, which sets slots on its own, has no
+    /// copy of it. Another open menu keeps its cursor. What this sends goes out before the mode;
+    /// its state id tells the clicks sent before the client knew of the change
+    /// (`return_late_cursor`).
+    pub(in crate::game) fn return_cursor_before_creative(&mut self, conn: u32) {
+        let Some(gi) = self
+            .guest_index(conn)
+            .filter(|_| !self.guest_window_open(conn))
+        else {
+            return;
+        };
+        self.guest_carried_back(gi);
+        self.with_own_items(gi, |host| {
+            host.hub.send_inventory(gi);
+            (host.hub.guests).update(gi, |g| g.creative_since_state = Some(g.menu_state));
+        });
+    }
+
+    /// `Hub::set_game_mode` for a guest outside its turn, after `return_cursor_before_creative`.
+    pub(in crate::game) fn set_guest_mode(&mut self, conn: u32, mode: i32) {
+        self.return_cursors_before(mode, |g| g.conn == conn);
+        if let Some(host) = self.lan.as_mut() {
+            (host.hub).set_game_mode(conn, mode, &self.world, Some(self.collision));
+        }
+    }
+
+    /// `return_cursor_before_creative` for the guests outside their turn that `mode` switches to
+    /// creative, each in its own level, where what doesn't fit drops.
+    fn return_cursors_before(&mut self, mode: i32, switched: impl Fn(&Guest) -> bool) {
+        let Some(host) = self.lan.as_ref().filter(|_| mode == 1) else {
+            return;
+        };
+        let conns: Vec<u32> = (host.hub.guests.iter())
+            .filter(|g| !g.creative() && self.lan_acting != Some(g.conn) && switched(g))
+            .map(|g| g.conn)
+            .collect();
+        for conn in conns {
+            self.as_guest_in_own_level(conn, |g| g.return_cursor_before_creative(conn));
+        }
+    }
+
+    /// The same before the server forces `mode` on its guests (`enforce_guest_game_modes`).
+    pub(in crate::game) fn return_cursors_before_forced(&mut self, mode: i32) {
+        let Some(config) = self.lan.as_ref().map(|host| &host.hub.config) else {
+            return;
+        };
+        let (force, spares_operators) = (config.force_game_mode, config.integrated);
+        self.return_cursors_before(mode, |g| force && !(spares_operators && g.permission >= 2));
+    }
+
     /// `MinecraftServer.getForcedGameType`: the mode the server puts a player
     /// in, when it forces one.
     pub(in crate::game) fn forced_game_type(&self) -> Option<i32> {
@@ -107,6 +161,7 @@ impl Game<'_> {
     /// `/gamemode` changes theirs (`ServerPlayer.setGameMode`), so that the
     /// end of the turn keeps it. How many it switched.
     fn enforce_guest_modes(&mut self, mode: i32) -> i32 {
+        self.return_cursors_before_forced(mode);
         let acting = self.lan_acting.map(|conn| (conn, self.mode_id()));
         let Some(host) = self.lan.as_mut() else {
             return 0;

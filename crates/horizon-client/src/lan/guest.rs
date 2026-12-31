@@ -793,6 +793,9 @@ pub struct Guest {
     /// empty stack a fresh client starts with.
     pub sent_carried: Option<Option<ItemStack>>,
     pub menu_state: i32,
+    /// `menu_state` as the guest became creative: a click on its inventory with an older one was
+    /// sent by the survival screen, before the client knew.
+    pub creative_since_state: Option<i32>,
     /// `lastSentHealth`, `lastSentFood` and `lastFoodSaturationZero`.
     pub sent_health: Option<(f32, i32, bool)>,
     /// The exhaustion the player's client was last sent on `horizon:exhaustion_sync`.
@@ -1405,6 +1408,7 @@ impl Guest {
             menu_sent: vec![None; 46],
             sent_carried: Some(None),
             menu_state: 0,
+            creative_since_state: None,
             sent_health: None,
             sent_exhaustion: None,
             sent_xp: None,
@@ -1840,6 +1844,9 @@ impl Guest {
         if mode != self.game_mode {
             self.previous_game_mode = Some(self.game_mode);
             self.game_mode = mode;
+            if mode != CREATIVE {
+                self.creative_since_state = None;
+            }
             // Guest menu validity runs before the next player attribute tick.
             if let Some(body) = self.motion.as_mut() {
                 body.update_creative_reach(mode == CREATIVE);
