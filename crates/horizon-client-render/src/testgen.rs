@@ -85,6 +85,12 @@ impl ChunkGenerator for TestTerrain {
         chunk.fresh = true;
         chunk
     }
+    /// The column of a chunk past the area, which its finished neighbours are lit against. Without one it is
+    /// asked for again on every pass, and `Streaming::busy` never ends: an idle test world kept the server
+    /// thread and all workers awake.
+    fn light_view(&self, proto: &crate::streaming::Proto) -> Option<Chunk> {
+        proto.downcast_ref::<Chunk>().cloned()
+    }
 }
 impl TestTerrain {
     fn generate(&self, _: &mut (), cx: i32, cz: i32) -> Chunk {
@@ -154,20 +160,30 @@ impl TestTerrain {
 mod tests {
     use super::*;
 
+    const TERRAIN: TestTerrain = TestTerrain {
+        stone: 1,
+        dirt: 2,
+        grass: 3,
+        water: 4,
+        sand: 5,
+        bedrock: 6,
+        log: 7,
+        leaves: 8,
+        short_grass: 9,
+        plains: 10,
+    };
+
+    #[test]
+    fn light_view_keeps_a_test_proto_column() {
+        let proto = TERRAIN.proto(&mut (), 3, -4);
+        let view = TERRAIN.light_view(&proto).expect("a light view");
+        assert_eq!((view.x, view.z), (3, -4));
+        assert_eq!(view.get(5, -64, 5), TERRAIN.bedrock);
+    }
+
     #[test]
     fn far_surface_agrees_with_generated_land_and_water() {
-        let terrain = TestTerrain {
-            stone: 1,
-            dirt: 2,
-            grass: 3,
-            water: 4,
-            sand: 5,
-            bedrock: 6,
-            log: 7,
-            leaves: 8,
-            short_grass: 9,
-            plains: 10,
-        };
+        let terrain = TERRAIN;
         let mut wet = false;
         for (cx, cz) in [(0, 0), (-7, 3), (15, -12), (-21, -8)] {
             let chunk = terrain.generate(&mut (), cx, cz);
